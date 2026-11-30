@@ -156,8 +156,9 @@ enum ModelOrigin {
     /// A user-chosen directory, `FASTPIN_MODELS`, or `models\v6` next to the
     /// executable — a real installation.
     Installed,
-    /// Only `<CARGO_MANIFEST_DIR>/../../models/v6` exists. Debug builds only;
-    /// release builds never present a source-tree path as the default.
+    /// Only `<CARGO_MANIFEST_DIR>/../../models/v6` exists (unusual target
+    /// layouts). The common source-tree run is caught earlier by the exe path
+    /// and reported as installed, because those models are fully usable.
     #[allow(dead_code)]
     DevFallback,
 }
@@ -183,7 +184,7 @@ fn classify(present: bool, origin: ModelOrigin, configured: bool) -> (bool, &'st
         (ModelOrigin::Installed, false) if configured => (false, "该目录缺少模型文件"),
         (ModelOrigin::Installed, false) => (false, "模型缺失，识别不可用"),
         // `cargo run` builds can OCR from the repo, but nothing is installed.
-        (ModelOrigin::DevFallback, true) => (false, "开发目录模型，未安装"),
+        (ModelOrigin::DevFallback, true) => (false, "源码目录模型，未安装"),
         (ModelOrigin::DevFallback, false) => (false, "模型缺失，识别不可用"),
     }
 }
@@ -269,8 +270,8 @@ pub fn default_models_dir() -> Result<PathBuf> {
 }
 
 /// `settings.json` wins, then `FASTPIN_MODELS`, then the install layout the C#
-/// build already uses. A debug-only in-repo fallback keeps `cargo run` usable,
-/// but a release build never reports a source-tree path as its default.
+/// build already uses. A source-tree fallback keeps `cargo run` and locally
+/// built release binaries usable; an installed layout never matches it.
 fn resolve_models_dir() -> Result<(PathBuf, ModelOrigin)> {
     if let Some(dir) = crate::config::get().ocr.models_dir {
         return Ok((dir, ModelOrigin::Installed));
@@ -282,6 +283,12 @@ fn resolve_models_dir() -> Result<(PathBuf, ModelOrigin)> {
     if shipped.is_dir() {
         return Ok((shipped, ModelOrigin::Installed));
     }
+    // 直接从源码树运行 `target\<profile>\FastPin.exe`：仓库根的 models\v6 就是
+    // 现成的模型副本（发布包会把同一份复制到 exe 旁）。只有仓库根同时存在
+    // Cargo.toml 才采用，已安装版本不会把上级目录误当成仓库。
+    if let Some(repo) = repo_models_dir() {
+        return Ok((repo, ModelOrigin::Installed));
+    }
     #[cfg(debug_assertions)]
     {
         let repo = PathBuf::from(REPO_MODELS);
@@ -290,6 +297,23 @@ fn resolve_models_dir() -> Result<(PathBuf, ModelOrigin)> {
         }
     }
     Ok((shipped, ModelOrigin::Installed))
+}
+
+/// 源码树里的模型目录 `<repo>\models\v6`：由 `target\<profile>\FastPin.exe`
+/// 上溯三级得到，并要求仓库根存在 `Cargo.toml`。
+fn repo_models_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    repo_models_from(&exe)
+}
+
+/// [`repo_models_dir`] 的纯路径部分，便于用固定 exe 路径单测。
+fn repo_models_from(exe: &std::path::Path) -> Option<PathBuf> {
+    let root = exe.parent()?.parent()?.parent()?;
+    if !root.join("Cargo.toml").is_file() {
+        return None;
+    }
+    let dir = root.join("models").join("v6");
+    dir.is_dir().then_some(dir)
 }
 
 fn models_dir() -> Result<PathBuf> {
@@ -489,6 +513,23 @@ mod tests {
         assert!(!available);
         assert!(label.contains("未安装"));
         assert!(!classify(false, ModelOrigin::DevFallback, false).0);
+    }
+
+    #[test]
+    fn repo_models_from_requires_a_cargo_workspace_root() {
+        // 用仓库自己的 target 临时目录而不是 %TEMP%：沙箱/共享 TEMP 下
+        // create_dir_all 会遇到权限或残留目录冲突。
+        let root = scratch("repo-models");
+        let models = root.join("models").join("v6");
+        fs::create_dir_all(&models).unwrap();
+        let exe = root.join("target").join("release").join("FastPin.exe");
+
+        // 只有 models\v6 没有 Cargo.toml：不是源码树，不能采用。
+        assert_eq!(repo_models_from(&exe), None);
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        assert_eq!(repo_models_from(&exe), Some(models));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

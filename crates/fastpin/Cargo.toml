@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 # Lock-free publication of hotkey bindings to the WH_KEYBOARD_LL callback.
 arc-swap = "1"
+base64 = "0.22"
 gpui-kit = { version = "=0.11.0", default-features = false, features = ["component", "assets"] }
 gpui-component = { version = "=0.11.0", default-features = false }
 raw-window-handle = "0.6"

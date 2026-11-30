@@ -384,22 +384,67 @@ impl Gpu {
         Ok(())
     }
 
-    /// Small GPU copy + sample. HDR FP16 uses the FP16 detector so exclusive
-    /// black frames are not skipped.
+    /// 近黑检测：沿整张图均匀取 16 条单行条带，每条再横向均匀取 64 点，
+    /// 组成 64×16 的样本图交给 [`crate::black`] 的探测器。以前只读左上角
+    /// 64×64（1080p 下只覆盖 0.2% 画面）：第一帧全黑但左上角恰好有个亮点时
+    /// 会被误判成正常帧，这就是「偶尔复制出黑图、重新截图就好了」的来源。
+    ///
+    /// 读回失败按「不可用」处理（返回 true → 调用方重试 / 走兜底），绝不能像
+    /// 以前那样 fail-open 直接把未知帧当成好帧。
     pub fn texture_is_near_black(&self, ctx: &ID3D11DeviceContext, src: &ID3D11Texture2D) -> bool {
+        const ROWS: u32 = 16;
+        const COLS: u32 = 64;
         let desc = texture_desc(src);
-        let w = desc.Width.clamp(1, 64);
-        let h = desc.Height.clamp(1, 64);
-        match self.read_raw_region(ctx, src, 0, 0, w, h) {
-            Ok((px, ww, hh, stride)) => {
-                if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-                    crate::black::is_near_black_fp16(&px, ww, hh, stride as usize)
-                } else {
-                    crate::black::is_near_black_bgra(&px, ww, hh, stride as usize)
-                }
-            }
-            Err(_) => false,
+        if desc.Width == 0 || desc.Height == 0 {
+            return true;
         }
+        let hdr = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let bpp = if hdr { 8usize } else { 4usize };
+        let cols = desc.Width.min(COLS);
+        let mut packed = vec![0u8; (cols as usize * ROWS as usize) * bpp];
+        for row in 0..ROWS {
+            let y = if ROWS > 1 {
+                row * (desc.Height - 1) / (ROWS - 1)
+            } else {
+                0
+            };
+            // One scanline per strip: 16 small readbacks instead of a full
+            // 4K map, while still covering every row band of the frame.
+            let (px, _, _, _) = match self.read_raw_region(ctx, src, 0, y, desc.Width, 1) {
+                Ok(v) => v,
+                Err(_) => return true,
+            };
+            for col in 0..cols {
+                let x = if cols > 1 {
+                    col * (desc.Width - 1) / (cols - 1)
+                } else {
+                    0
+                } as usize
+                    * bpp;
+                if x + bpp > px.len() {
+                    return true;
+                }
+                let dst = ((row * cols + col) as usize) * bpp;
+                packed[dst..dst + bpp].copy_from_slice(&px[x..x + bpp]);
+            }
+        }
+        let stride = cols as usize * bpp;
+        // 逐条投票而不是整幅求平均：一条亮的任务栏 / 通知不该让其余 15 条
+        // 全黑的失败帧被当成正常画面。允许 2 条例外，避免暗色桌面误判。
+        let mut dark_rows = 0;
+        for row in 0..ROWS {
+            let start = row as usize * stride;
+            let row_px = &packed[start..];
+            let dark = if hdr {
+                crate::black::is_near_black_fp16(row_px, cols, 1, stride)
+            } else {
+                crate::black::is_near_black_bgra(row_px, cols, 1, stride)
+            };
+            if dark {
+                dark_rows += 1;
+            }
+        }
+        dark_rows >= ROWS.saturating_sub(2)
     }
 
     fn read_raw_region(

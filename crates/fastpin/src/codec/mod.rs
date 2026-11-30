@@ -456,6 +456,12 @@ pub fn set_clipboard_dib(pixels: &[u8], width: u32, height: u32, stride: u32) ->
         (*header).biBitCount = 32;
         (*header).biCompression = BI_RGB.0;
         (*header).biSizeImage = image_size;
+        // 截图链路里 alpha 全 0 是异常（会让 Paste 目标显示黑图）；但用户从
+        // 历史/设置里复制的文件可能是有意保留透明度的 PNG，不能一律抹掉。
+        let all_alpha_zero = pixels
+            .chunks_exact(stride as usize)
+            .take(height as usize)
+            .all(|row| (0..width as usize).all(|x| row[x * 4 + 3] == 0));
         let dest = ptr.add(header_size);
         for y in 0..height as usize {
             let src = (height as usize - 1 - y) * stride as usize;
@@ -465,6 +471,15 @@ pub fn set_clipboard_dib(pixels: &[u8], width: u32, height: u32, stride: u32) ->
                 dest.add(dst),
                 packed_stride as usize,
             );
+            // 32bpp BI_RGB 的第 4 字节没有正式的 alpha 语义，但微信 / QQ /
+            // Office 等 Paste 目标会把它当 alpha 用。桌面捕获的 alpha 有时全为 0
+            // （DXGI/WIC 解码链路都可能出现），此时会被渲染成黑图；只在整张图
+            // alpha 全 0 时纠正，保留真实透明图片的半透明通道。
+            if all_alpha_zero {
+                for x in 0..width as usize {
+                    *dest.add(dst + x * 4 + 3) = 0xFF;
+                }
+            }
         }
         let _ = GlobalUnlock(hg);
 
@@ -899,8 +914,10 @@ mod tests {
         assert!(err.to_string().contains('8'), "{err}");
     }
 
-    /// Diagnosis for 'copy-only pastes nothing': the DIB must come back out
-    /// of the clipboard with the same pixels.
+    /// Diagnosis for 'copy-only pastes nothing' / 'pasted image is black': the
+    /// DIB must come back out of the clipboard with the same RGB pixels and an
+    /// opaque alpha byte. The clipboard is process-global, so all DIB assertions
+    /// live in this one test to avoid parallel tests racing for ownership.
     #[test]
     fn clipboard_dib_round_trip() {
         use windows::Win32::System::DataExchange::{
@@ -908,7 +925,10 @@ mod tests {
         };
         use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
-        let pixels: Vec<u8> = vec![1, 2, 3, 255, 5, 6, 7, 255, 9, 10, 11, 255, 13, 14, 15, 255];
+        // Input alpha is zero on purpose: capture/DXGI/WIC paths can produce
+        // that, and a 32bpp CF_DIB with alpha=0 pastes as a black image in
+        // several chat apps. `set_clipboard_dib` must force it to 255.
+        let pixels: Vec<u8> = vec![1, 2, 3, 0, 5, 6, 7, 0, 9, 10, 11, 0, 13, 14, 15, 0];
         set_clipboard_dib(&pixels, 2, 2, 8).expect("set_clipboard_dib");
 
         unsafe {

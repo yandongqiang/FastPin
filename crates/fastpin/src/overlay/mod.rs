@@ -2582,6 +2582,9 @@ impl OverlayView {
     }
 
     fn finish(&mut self, result: OverlayResult, window: &mut Window, cx: &mut Context<Self>) {
+        // 截图会话结束：在途的 OCR / 翻译 / 表格识别回执都必须作废，否则用户
+        // 取消后仍可能弹出面板或打开编辑器。
+        self.invalidate_pending_result();
         self.visible = false;
         // Whatever path ends the capture, the click-through and any poll task
         // must not outlive it.
@@ -2696,6 +2699,7 @@ impl OverlayView {
         match id {
             toolbar::OCR => self.run_ocr(cx),
             toolbar::TRANSLATE => self.run_translate(cx),
+            toolbar::TABLE => self.run_table(cx),
             toolbar::PIN => self.pin(window, cx),
             toolbar::LONG_CAPTURE => self.start_long_capture(window, cx),
             toolbar::SAVE => self.save(window, cx),
@@ -3767,7 +3771,7 @@ impl OverlayView {
         cx.spawn(async move |this, cx| {
             let recognized = task.await;
             let _ = this.update(cx, |this, cx| {
-                if !should_accept_result(gen, this.result_seq) {
+                if !should_accept_result(gen, this.result_seq) || !this.visible {
                     return;
                 }
                 match recognized {
@@ -3785,6 +3789,9 @@ impl OverlayView {
     /// Recognizes first, like the C# button. It does not reuse the last OCR:
     /// inference is ~130 ms, and a cache keyed on nothing would translate the
     /// previous selection after the user reframes.
+    ///
+    /// 本地 OCR 模型没有安装时，直接把原图交给「设置 → 云服务」里的多模态
+    /// 模型翻译：云服务不应该因为缺本机模型就整条链路不可用。
     fn run_translate(&mut self, cx: &mut Context<Self>) {
         if self.busy() {
             return;
@@ -3800,16 +3807,19 @@ impl OverlayView {
         // 同 OCR：先记下序号，回执过期就不写面板。
         let gen = self.result_seq;
         let task = cx.background_spawn(async move {
-            let source = crate::ocr::recognize(&px, w, h, stride)?;
-            if source.trim().is_empty() {
-                return Err(crate::error::Error::new("未识别到文字"));
+            if crate::ocr::models_available() {
+                if let Ok(source) = crate::ocr::recognize(&px, w, h, stride) {
+                    if !source.trim().is_empty() {
+                        return crate::translate::translate(&source);
+                    }
+                }
             }
-            crate::translate::translate(&source)
+            crate::translate::translate_image(&px, w, h, stride)
         });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
-                if !should_accept_result(gen, this.result_seq) {
+                if !should_accept_result(gen, this.result_seq) || !this.visible {
                     return;
                 }
                 match outcome {
@@ -3817,6 +3827,65 @@ impl OverlayView {
                     Err(e) => this.show_panel("翻译失败", e.to_string(), false, cx),
                 }
             });
+        })
+        .detach();
+    }
+
+    /// 表格识别：把选区原图发给配置的视觉模型，识别完成后打开表格编辑窗口。
+    fn run_table(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        let (px, w, h, stride) = match self.selection_pixels(cx) {
+            Ok(pixels) => pixels,
+            Err(e) => {
+                self.show_panel("失败", e, false, cx);
+                return;
+            }
+        };
+        self.show_panel("表格识别", "识别中，可能需要十几秒…".into(), true, cx);
+        let gen = self.result_seq;
+        let task = cx
+            .background_spawn(async move { crate::table_api::recognize_table(&px, w, h, stride) });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            // 只在实体自己的 update 里改状态，不在其中再去更新同一个实体所在的
+            // 窗口：那会触发 gpui 的 double-lease panic（release 下直接 abort）。
+            let recognized = this
+                .update(cx, |this, cx| -> Option<crate::table::TableDoc> {
+                    if !should_accept_result(gen, this.result_seq) || !this.visible {
+                        return None;
+                    }
+                    match outcome {
+                        Ok(doc) => {
+                            // 识别成功后不再停留在这个通知上：面板立刻清掉，
+                            // 窗口的收起和截图会话结束交给下面的 finish() 统一做。
+                            this.panel = None;
+                            this.visible = false;
+                            cx.notify();
+                            Some(doc)
+                        }
+                        Err(e) => {
+                            this.show_panel("表格识别失败", e.to_string(), false, cx);
+                            None
+                        }
+                    }
+                })
+                .ok()
+                .flatten();
+            if let Some(doc) = recognized {
+                // 走与「完成 / 取消」相同的收尾：按 generation 延迟隐藏覆盖层、
+                // 等提交完成、清理长截图穿透、结束截图会话。这里不在实体 update
+                // 内，避免同实体重复借用。
+                cx.update(|cx| {
+                    crate::table_window::show_table_window(doc, cx);
+                    if let Some(handle) = OVERLAY_WINDOW.with(|slot| *slot.borrow()) {
+                        let _ = handle.update(cx, |view, window, cx| {
+                            view.finish(empty_result(), window, cx);
+                        });
+                    }
+                });
+            }
         })
         .detach();
     }

@@ -47,9 +47,13 @@ pub mod platform;
 pub mod scroll_step;
 pub mod settings;
 pub mod smart_selection;
+pub mod table;
+pub mod table_api;
+pub mod table_window;
 pub mod translate;
 pub mod uia;
 pub mod update;
+mod vision;
 
 pub use app::{once_capture, run};
 pub use error::{Error, Result};

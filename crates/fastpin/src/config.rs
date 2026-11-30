@@ -118,7 +118,7 @@ pub struct Translation {
     pub prompt: String,
     pub timeout_seconds: u32,
     /// Explicit, persisted acknowledgement that the API Key may be sent over
-    /// plaintext HTTP. Confirmation is a two-click action in 设置 → 翻译; the
+    /// plaintext HTTP. Confirmation is a two-click action in 设置 → 云服务; the
     /// runtime refuses to send a key over `http://` while this is false.
     pub allow_insecure_http: bool,
 }

@@ -1240,12 +1240,20 @@ impl SettingsView {
         saved
     }
 
-    fn commit_api_key(&mut self, cx: &mut Context<Self>) {
+    /// 「云服务」页的显式保存按钮：文本字段本就随输入自动落盘，按钮额外把
+    /// 尚未失焦的 API Key 提交到凭据库，并给出一次明确的成功回执。
+    fn save_cloud_settings(&mut self, cx: &mut Context<Self>) {
+        if self.commit_api_key(cx) && self.persist(cx) {
+            self.ok("云服务设置已保存");
+        }
+    }
+
+    fn commit_api_key(&mut self, cx: &mut Context<Self>) -> bool {
         let key = self.api_key.read(cx).text().to_string();
         if key == self.saved_api_key {
-            return;
+            return true;
         }
-        match crate::translate::set_api_key(&key) {
+        let saved = match crate::translate::set_api_key(&key) {
             Ok(()) => {
                 let mut saved = true;
                 if key.trim().is_empty() && self.settings.translation.allow_insecure_http {
@@ -1258,10 +1266,15 @@ impl SettingsView {
                     self.ok("API Key 已保存");
                 }
                 // 失败时 persist 已写入「设置保存失败」，不能再覆盖成成功文案。
+                saved
             }
-            Err(e) => self.fail(format!("API Key 保存失败：{e}")),
-        }
+            Err(e) => {
+                self.fail(format!("API Key 保存失败：{e}"));
+                false
+            }
+        };
         cx.notify();
+        saved
     }
 
     /// 清除密钥库成功后，同步凭据缓存与输入框文本。返回的正是要写进
@@ -4895,7 +4908,7 @@ impl SettingsView {
     }
 
     fn page_translate(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // 翻译只用用户自己的 API：接口、模型、目标语言、提示词与超时。
+        // 云服务：翻译、表格识别共用用户自己的 OpenAI 兼容 API。
         let current = self.settings.translation.target_language.clone();
         let language_options = LANGUAGES
             .map(|(code, name)| {
@@ -4947,22 +4960,33 @@ impl SettingsView {
                 )
             });
 
-        let mut rows: Vec<gpui::Div> = vec![
+        let mut rows: Vec<gpui::Div> =
+            vec![
             widgets::stack(
                 "接口地址",
-                "OpenAI 兼容接口，例如 https://api.openai.com/v1；留空则翻译不可用。",
+                "OpenAI 兼容接口，例如 https://api.openai.com/v1；留空则云端翻译与表格识别不可用。",
             )
             .child(self.base_url.clone()),
             widgets::stack("API Key", "保存在 Windows 凭据管理器，不写入配置文件。")
                 .child(self.api_key.clone()),
-            widgets::row("模型", "请求使用的模型名称。").child(widgets::control(
-                div().w(px(INLINE_FIELD_W)).child(self.model.clone()),
-            )),
+            widgets::row("模型", "请求使用的模型名称；翻译与表格识别需要支持图片输入。")
+                .child(widgets::control(
+                    div().w(px(INLINE_FIELD_W)).child(self.model.clone()),
+                )),
             language,
-            widgets::row("请求超时", "秒，5 到 300。按四个阶段分摊，每段至少 2 秒。").child(
-                widgets::control(div().w(px(120.)).child(self.timeout.clone())),
-            ),
+            widgets::row(
+                "请求超时",
+                "秒，5 到 300。文本翻译按四阶段分摊；图片识别与图片翻译至少按 120 秒计算。",
+            )
+            .child(widgets::control(div().w(px(120.)).child(self.timeout.clone()))),
             prompt,
+            widgets::row("保存设置", "设置会随输入自动保存；点击可立即提交 API Key 并落盘。")
+                .child(widgets::control(
+                    widgets::primary_button("cloud-save", "保存设置").on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.save_cloud_settings(cx)),
+                    ),
+                )),
         ];
         // A key on a plaintext endpoint is the one case where the vault is not
         // enough: show a two-click acknowledgement and gate the runtime on it.
@@ -5018,7 +5042,7 @@ impl SettingsView {
             .flex_col()
             .child(widgets::rows(rows))
             .child(widgets::hint(
-                "翻译只用你自己的 API：没有本地翻译模型。接口地址留空时翻译不可用。",
+                "翻译与表格识别使用你配置的云端 API：本地 OCR 模型缺失时会直接让多模态模型读图，不再依赖本机模型。",
             ))
     }
 

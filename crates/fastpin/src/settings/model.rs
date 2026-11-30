@@ -70,7 +70,7 @@ impl Page {
             Page::Pin => "贴图",
             Page::Appearance => "外观",
             Page::Hotkey => "快捷键",
-            Page::Translate => "翻译",
+            Page::Translate => "云服务",
             Page::Resources => "文本识别",
             Page::Data => "数据管理",
             Page::About => "关于",
@@ -87,7 +87,7 @@ impl Page {
             Page::Pin => "贴图的默认行为与编辑工具栏。",
             Page::Appearance => "界面主题与标注外观。",
             Page::Hotkey => "全局快捷键，在任何界面都可以触发。",
-            Page::Translate => "翻译服务的接口、模型与目标语言。",
+            Page::Translate => "翻译、取字与表格识别使用的云端接口配置。",
             Page::Resources => "本地 OCR 识别引擎与模型目录。",
             Page::Data => "数据目录、日志、存储占用与截图历史。",
             Page::About => "版本信息与更新检查。",
@@ -494,11 +494,11 @@ pub const ROWS: &[RowMeta] = &[
         title: "全屏截图",
         desc: "抓取当前显示器并保存 PNG。",
     },
-    // 翻译（只用用户自己的 API）
+    // 云服务（翻译 / 取字 / 表格识别共用用户自己的 API）
     RowMeta {
         page: Page::Translate,
         title: "接口地址",
-        desc: "OpenAI 兼容接口，留空则翻译不可用。",
+        desc: "OpenAI 兼容接口，留空则云端翻译与表格识别不可用。",
     },
     RowMeta {
         page: Page::Translate,
@@ -518,12 +518,17 @@ pub const ROWS: &[RowMeta] = &[
     RowMeta {
         page: Page::Translate,
         title: "超时",
-        desc: "秒，5 到 300。",
+        desc: "秒，5 到 300。图片识别与图片翻译至少按 120 秒计算。",
     },
     RowMeta {
         page: Page::Translate,
         title: "提示词",
         desc: "留空则使用内置的翻译提示词。",
+    },
+    RowMeta {
+        page: Page::Translate,
+        title: "保存设置",
+        desc: "立即保存接口地址、模型名称与 API Key。",
     },
     RowMeta {
         page: Page::Translate,
@@ -1063,7 +1068,7 @@ mod tests {
         }
     }
 
-    /// 翻译页只保留 API 配置：这些行都要能被搜索到，并跳回「翻译」页。
+    /// 云服务页只保留 API 配置：这些行都要能被搜索到，并跳回「云服务」页。
     #[test]
     fn api_translate_rows_are_searchable_on_translate_page() {
         for title in [
@@ -1073,6 +1078,7 @@ mod tests {
             "目标语言",
             "超时",
             "提示词",
+            "保存设置",
             "明文 HTTP 警告",
         ] {
             assert!(
@@ -1082,8 +1088,11 @@ mod tests {
                 "search lost '{title}' on Page::Translate"
             );
         }
-        assert_eq!(Page::Translate.title(), "翻译");
-        assert_eq!(Page::Translate.desc(), "翻译服务的接口、模型与目标语言。");
+        assert_eq!(Page::Translate.title(), "云服务");
+        assert_eq!(
+            Page::Translate.desc(),
+            "翻译、取字与表格识别使用的云端接口配置。"
+        );
         // 本地翻译的旧搜索词必须彻底消失，避免搜到不存在的控件。
         for title in ["默认翻译服务", "我的服务", "安装状态", "本地推理线程数"]
         {

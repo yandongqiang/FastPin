@@ -37,6 +37,7 @@ pub const REDO: &str = "redo";
 pub const CLEAR: &str = "clear";
 pub const OCR: &str = "ocr";
 pub const TRANSLATE: &str = "translate";
+pub const TABLE: &str = "table";
 pub const LONG_CAPTURE: &str = "longCapture";
 pub const PIN: &str = "pin";
 pub const SAVE: &str = "save";
@@ -88,6 +89,7 @@ pub const CUSTOMIZABLE: &[&str] = &[
     CLEAR,
     OCR,
     TRANSLATE,
+    TABLE,
     LONG_CAPTURE,
     PIN,
     SAVE,
@@ -117,6 +119,7 @@ pub const PHASE1_ITEMS: &[&str] = &[
     CLEAR,
     OCR,
     TRANSLATE,
+    TABLE,
     LONG_CAPTURE,
     PIN,
     SAVE,
@@ -281,6 +284,7 @@ pub const TOOLBAR_ICONS: &[&str] = &[
     "toolbar/clear.svg",
     "toolbar/ocr.svg",
     "toolbar/translate.svg",
+    "toolbar/table.svg",
     "toolbar/longCapture.svg",
     "toolbar/pin.svg",
     "toolbar/save.svg",
@@ -337,6 +341,7 @@ pub fn icon_path(id: &str) -> Option<&'static str> {
         CLEAR => "toolbar/clear.svg",
         OCR => "toolbar/ocr.svg",
         TRANSLATE => "toolbar/translate.svg",
+        TABLE => "toolbar/table.svg",
         LONG_CAPTURE => "toolbar/longCapture.svg",
         PIN => "toolbar/pin.svg",
         SAVE => "toolbar/save.svg",
@@ -397,6 +402,7 @@ pub fn label(id: &str) -> &'static str {
         CLEAR => "清空",
         OCR => "取字",
         TRANSLATE => "翻译",
+        TABLE => "表格识别",
         LONG_CAPTURE => "长截图",
         PIN => "钉住",
         SAVE => "保存",

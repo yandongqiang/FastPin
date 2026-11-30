@@ -30,13 +30,19 @@ pub struct WgcPending {
     pool: Option<Direct3D11CaptureFramePool>,
     session: Option<GraphicsCaptureSession>,
     token: i64,
-    rx: mpsc::Receiver<Direct3D11CaptureFrame>,
+    /// Option so `wait_frame` can hand the receiver to `WgcReady` even though
+    /// `WgcPending` implements `Drop` (moving a field out directly is illegal).
+    rx: Option<mpsc::Receiver<Direct3D11CaptureFrame>>,
     hdr: bool,
 }
 
-/// Frame arrived; still owns the pool/session until `into_owned` copies off the GPU context.
+/// Frame arrived; still owns the pool/session until the frame is copied off the
+/// GPU context. A near-black frame can be discarded and the next one taken.
 pub struct WgcReady {
     frame: Option<Direct3D11CaptureFrame>,
+    /// Kept alive after the first frame so a near-black frame can be discarded
+    /// and the next one taken before the capture is committed.
+    rx: mpsc::Receiver<Direct3D11CaptureFrame>,
     pool: Option<Direct3D11CaptureFramePool>,
     session: Option<GraphicsCaptureSession>,
     token: i64,
@@ -65,51 +71,50 @@ pub fn start_monitor(
 }
 
 pub fn wait_frame(mut pending: WgcPending) -> Result<WgcReady> {
-    let frame = pending
+    let rx = pending
         .rx
+        .take()
+        .ok_or_else(|| Error::new("WGC frame channel already taken"))?;
+    let frame = rx
         .recv_timeout(FRAME_WAIT)
         .map_err(|_| Error::new("WGC produced no frame before the deadline"))?;
-    let pool = pending.pool.take();
-    let session = pending.session.take();
-    let token = pending.token;
-    let hdr = pending.hdr;
     Ok(WgcReady {
         frame: Some(frame),
-        pool,
-        session,
-        token,
-        hdr,
+        rx,
+        pool: pending.pool.take(),
+        session: pending.session.take(),
+        token: pending.token,
+        hdr: pending.hdr,
     })
 }
 
 impl WgcReady {
-    pub fn into_owned(mut self, gpu: &Gpu, ctx: &ID3D11DeviceContext) -> Result<WgcFrame> {
-        let frame = self
-            .frame
-            .take()
-            .ok_or_else(|| Error::new("WGC frame already taken"))?;
-        let pool = self
-            .pool
-            .take()
-            .ok_or_else(|| Error::new("WGC pool already taken"))?;
-        let session = self
-            .session
-            .take()
-            .ok_or_else(|| Error::new("WGC session already taken"))?;
-        let token = self.token;
-        let hdr = self.hdr;
-
-        let _ = pool.RemoveFrameArrived(token);
-        session.Close()?;
+    /// Copies the next queued frame into an owned texture. The frame pool and
+    /// capture session stay open, so `capture_for_action` can throw away a
+    /// near-black frame and ask for another one instead of immediately falling
+    /// back to DXGI (whose first present can be black too). Dropping `self`
+    /// closes the session and pool.
+    pub fn next_owned(
+        &mut self,
+        gpu: &Gpu,
+        ctx: &ID3D11DeviceContext,
+        timeout: Duration,
+    ) -> Result<WgcFrame> {
+        let frame = match self.frame.take() {
+            Some(frame) => frame,
+            None => self
+                .rx
+                .recv_timeout(timeout)
+                .map_err(|_| Error::new("WGC produced no further frame before the deadline"))?,
+        };
         let surface = frame.Surface()?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
         let src: ID3D11Texture2D = unsafe { access.GetInterface()? };
         let owned = gpu.copy_to_owned(ctx, &src)?;
         drop(frame);
-        pool.Close()?;
         Ok(WgcFrame {
             texture: owned,
-            hdr,
+            hdr: self.hdr,
         })
     }
 }
@@ -298,7 +303,7 @@ fn start_item(
         pool: Some(pool),
         session: Some(session),
         token,
-        rx,
+        rx: Some(rx),
         hdr,
     })
 }

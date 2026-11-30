@@ -1762,9 +1762,10 @@ dependencies = [
 
 [[package]]
 name = "fastpin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "arc-swap",
+ "base64 0.22.1",
  "chrono",
  "gpui-component",
  "gpui-kit",

@@ -3,6 +3,8 @@ mod dxgi_dup;
 mod monitors;
 mod wgc;
 
+use std::time::Instant;
+
 pub use d3d::{drop_gpu_resources, texture_desc, Gpu, GpuShaders, RestoreGpu};
 pub use monitors::{
     dxgi_allowed, enumerate_monitors, foreground_covers_monitor, monitor_from_foreground,
@@ -190,6 +192,29 @@ pub fn prepare_capture(
     })
 }
 
+/// DuplicateOutput 的第一帧即使 `LastPresentTime != 0` 也可能只是黑帧。近黑就
+/// 再取一次；第二次仍近黑则照常接受——用户可能本来就是暗屏，不能无限重试。
+fn capture_dxgi_checked(
+    gpu: &Gpu,
+    ctx: &ID3D11DeviceContext,
+    mon: &MonitorInfo,
+    want_hdr: bool,
+    overlay_luid: (u32, i32),
+) -> Result<(ID3D11Texture2D, bool)> {
+    let mut attempts = 0;
+    loop {
+        let (tex, hdr) = dxgi_dup::capture_monitor(gpu, ctx, mon, want_hdr, overlay_luid)?;
+        if !gpu.texture_is_near_black(ctx, &tex) || attempts >= 1 {
+            return Ok((tex, hdr));
+        }
+        attempts += 1;
+        crate::perf::log_app(&format!(
+            "capture: monitor ({}, {}) DXGI frame near-black, retrying",
+            mon.x, mon.y
+        ));
+    }
+}
+
 /// `copy_to_owned` / DXGI / composite — must run inside `with_gpu_context`.
 pub fn capture_for_action(
     prepared: PreparedCapture,
@@ -223,14 +248,44 @@ pub fn capture_for_action(
         let hints = &mut exclusive_hints[slot];
         let mut got: Option<(ID3D11Texture2D, bool)> = None;
 
-        if let WgcOutcome::Ready(ready) = std::mem::replace(&mut wgc[slot], WgcOutcome::Missing) {
-            if let Ok(frame) = ready.into_owned(&gpu, ctx) {
-                // A near-black frame means WGC missed an exclusive-fullscreen app
-                // on **this** monitor; the global QUNS flag alone must not decide.
-                if gpu.texture_is_near_black(ctx, &frame.texture) {
-                    hints.wgc_frame_near_black = true;
-                } else {
-                    got = Some((frame.texture, frame.hdr));
+        if let WgcOutcome::Ready(mut ready) = std::mem::replace(&mut wgc[slot], WgcOutcome::Missing)
+        {
+            // 新建的 WGC 会话第一帧经常是黑的。近黑就再取一帧，最多三帧：
+            // 会话/帧池由 `ready` 持有，`drop` 时才关闭，所以后续帧仍可取。
+            let deadline = Instant::now() + FRAME_WAIT.saturating_mul(3);
+            // 帧数也要封顶：高刷屏 + 整屏暗色时只看时间会连续取上百帧，每帧还
+            // 要做 16 次 staging 读回，把热键到覆盖层的路径严重拖慢。
+            let mut frames = 0;
+            loop {
+                if frames >= 3 {
+                    break;
+                }
+                frames += 1;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match ready.next_owned(&gpu, ctx, remaining.min(FRAME_WAIT)) {
+                    Ok(frame) => {
+                        if gpu.texture_is_near_black(ctx, &frame.texture) {
+                            // A near-black frame can mean WGC missed an
+                            // exclusive-fullscreen app on **this** monitor;
+                            // the global QUNS flag alone must not decide.
+                            hints.wgc_frame_near_black = true;
+                            crate::perf::log_app(&format!(
+                                "capture: monitor {idx} WGC frame near-black, retrying"
+                            ));
+                            continue;
+                        }
+                        got = Some((frame.texture, frame.hdr));
+                        break;
+                    }
+                    Err(e) => {
+                        crate::perf::log_app(&format!(
+                            "capture: monitor {idx} WGC frame unavailable: {e}"
+                        ));
+                        break;
+                    }
                 }
             }
         }
@@ -244,7 +299,7 @@ pub fn capture_for_action(
         // cursor-free. This is a platform limitation, not a missed setting.
         if got.is_none() {
             let failure = if dxgi_allowed(mon, overlay_luid) {
-                match dxgi_dup::capture_monitor(&gpu, ctx, mon, want_hdr, overlay_luid) {
+                match capture_dxgi_checked(&gpu, ctx, mon, want_hdr, overlay_luid) {
                     Ok((tex, hdr)) => {
                         used_dxgi = true;
                         got = Some((tex, hdr));

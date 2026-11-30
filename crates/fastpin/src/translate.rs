@@ -32,7 +32,7 @@ pub fn translate(text: &str) -> Result<String> {
     let cfg = config::get().translation;
     if cfg.base_url.trim().is_empty() {
         return Err(Error::new(
-            "翻译未配置：请在 设置 → 翻译 中填写「接口地址」。",
+            "翻译未配置：请在 设置 → 云服务 中填写「接口地址」。",
         ));
     }
     let body = serde_json::json!({
@@ -48,7 +48,7 @@ pub fn translate(text: &str) -> Result<String> {
     let key = api_key()?;
     if !key.is_empty() && is_insecure_http(&cfg.base_url) && !cfg.allow_insecure_http {
         return Err(Error::new(
-            "API Key 将通过明文 HTTP 发送。请先在 设置 → 翻译 中确认此风险。",
+            "API Key 将通过明文 HTTP 发送。请先在 设置 → 云服务 中确认此风险。",
         ));
     }
     let response = post_json(
@@ -59,6 +59,56 @@ pub fn translate(text: &str) -> Result<String> {
     )?;
     message_content(&response)
         .ok_or_else(|| Error::new("翻译接口返回空结果，请检查模型名称与提示词配置。"))
+}
+
+/// 云端视觉翻译：把整张截图交给多模态模型，直接返回译文。
+///
+/// 本地 OCR 模型没有安装时用它兜底——用户只要在「设置 → 云服务」里配置了
+/// 支持图片输入的模型，翻译就不再依赖本机的 ONNX 模型。Blocking，须在后台
+/// 线程调用。
+pub fn translate_image(pixels: &[u8], width: u32, height: u32, stride: u32) -> Result<String> {
+    let cfg = config::get().translation;
+    if cfg.base_url.trim().is_empty() {
+        return Err(Error::new(
+            "翻译未配置：请在 设置 → 云服务 中填写「接口地址」。",
+        ));
+    }
+    let image = crate::vision::image_data_url(pixels, width, height, stride)?;
+    let body = vision_body(&cfg, image);
+
+    let key = api_key()?;
+    if !key.is_empty() && is_insecure_http(&cfg.base_url) && !cfg.allow_insecure_http {
+        return Err(Error::new(
+            "API Key 将通过明文 HTTP 发送。请先在 设置 → 云服务 中确认此风险。",
+        ));
+    }
+    let response = post_json_vision(
+        &endpoint(&cfg.base_url),
+        &key,
+        &body,
+        cfg.timeout_seconds.clamp(5, 300),
+    )?;
+    message_content(&response)
+        .ok_or_else(|| Error::new("翻译接口返回空结果，请检查模型是否支持图片输入。"))
+}
+
+/// OpenAI 兼容的多模态请求体：文本指令 + 图片 data URL。
+fn vision_body(cfg: &config::Translation, image: String) -> String {
+    serde_json::json!({
+        "model": cfg.model,
+        "messages": [
+            { "role": "system", "content": system_prompt(&cfg.prompt, &cfg.target_language) },
+            { "role": "user", "content": [
+                {
+                    "type": "text",
+                    "text": "Translate all readable text in this image. Output only the translation."
+                },
+                { "type": "image_url", "image_url": { "url": image } }
+            ]}
+        ],
+        "temperature": 0.2,
+    })
+    .to_string()
 }
 
 /// Whether the actual request would be plaintext — anything that is not HTTPS.
@@ -288,7 +338,7 @@ pub(crate) fn migrate_legacy_vault() -> Vec<String> {
 }
 
 /// Accept a bare host, a `/v1` root, or the full path — users paste all three.
-fn endpoint(base_url: &str) -> String {
+pub(crate) fn endpoint(base_url: &str) -> String {
     let base = base_url.trim().trim_end_matches('/');
     if base.ends_with("/chat/completions") {
         return base.to_string();
@@ -308,9 +358,25 @@ fn system_prompt(custom: &str, target_language: &str) -> String {
     format!("{base}\nTarget language: {target_language}")
 }
 
+/// `choices[0].message.content` 可能是字符串，也可能是 `[{type:"text",text:"…"}]`
+/// （部分 OpenAI 兼容网关的视觉响应就是这样）；两种都取出来。
+fn content_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Array(parts) => {
+            let joined: String = parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .collect();
+            (!joined.is_empty()).then_some(joined)
+        }
+        _ => None,
+    }
+}
+
 /// `choices[0].message.content`, with the streaming and Responses-API shapes as
 /// fallbacks. Gateways return all three.
-fn message_content(json: &str) -> Option<String> {
+pub(crate) fn message_content(json: &str) -> Option<String> {
     // An HTML error page from a proxy is not worth handing to the JSON parser.
     if json.trim_start().starts_with('<') {
         return None;
@@ -321,7 +387,7 @@ fn message_content(json: &str) -> Option<String> {
         .and_then(|c| c.pointer("/message/content"))
         .or_else(|| first.and_then(|c| c.pointer("/delta/content")))
         .or_else(|| root.get("output_text"))
-        .and_then(|v| v.as_str())?;
+        .and_then(content_text)?;
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_string())
 }
@@ -384,7 +450,44 @@ fn phase_timeout_ms(timeout_seconds: u32) -> i32 {
     per_phase.min(i32::MAX as u64) as i32
 }
 
-fn post_json(url: &str, api_key: &str, body: &str, timeout_seconds: u32) -> Result<String> {
+/// 视觉请求的接收超时：模型要先「看」图再生成答案，首字节可能要等几十秒，
+/// 不能沿用文本请求的四等分预算。至少给 120 秒（与 snow-shot 的翻译请求
+/// 一致），用户把「请求超时」调得更大时按用户值走。
+fn vision_timeout_ms(timeout_seconds: u32) -> i32 {
+    let total_ms = u64::from(timeout_seconds.clamp(5, 300).max(120)).saturating_mul(1000);
+    total_ms.min(i32::MAX as u64) as i32
+}
+
+pub(crate) fn post_json(
+    url: &str,
+    api_key: &str,
+    body: &str,
+    timeout_seconds: u32,
+) -> Result<String> {
+    let ms = phase_timeout_ms(timeout_seconds);
+    post_json_with(url, api_key, body, ms, ms)
+}
+
+/// 图片输入（表格识别 / 云端视觉翻译）专用：连接阶段仍限 15 秒，接收阶段
+/// 用完整的视觉预算，避免服务器还在推理时被判成连接超时。
+pub(crate) fn post_json_vision(
+    url: &str,
+    api_key: &str,
+    body: &str,
+    timeout_seconds: u32,
+) -> Result<String> {
+    let receive = vision_timeout_ms(timeout_seconds);
+    let connect = 15_000.min(receive);
+    post_json_with(url, api_key, body, connect, receive)
+}
+
+fn post_json_with(
+    url: &str,
+    api_key: &str,
+    body: &str,
+    connect_ms: i32,
+    receive_ms: i32,
+) -> Result<String> {
     let wide: Vec<u16> = url.encode_utf16().chain([0]).collect();
     let mut parts = URL_COMPONENTS {
         dwStructSize: std::mem::size_of::<URL_COMPONENTS>() as u32,
@@ -398,7 +501,7 @@ fn post_json(url: &str, api_key: &str, body: &str, timeout_seconds: u32) -> Resu
     // 与设置页的「接口地址」保持同一术语；地址里的用户名密码须脱敏后再回显。
     unsafe { WinHttpCrackUrl(&wide, 0, &mut parts) }.map_err(|_| {
         Error::new(format!(
-            "接口地址无效，请在 设置 → 翻译 中检查地址：{}",
+            "接口地址无效，请在 设置 → 云服务 中检查地址：{}",
             crate::net::redact_url(url)
         ))
     })?;
@@ -430,11 +533,10 @@ fn post_json(url: &str, api_key: &str, body: &str, timeout_seconds: u32) -> Resu
             // 本地网络栈初始化失败，给出可操作的方向。
             return Err(Error::new("网络初始化失败，请检查网络或代理设置后重试"));
         }
-        // 配置值是整个请求的总预算：四段各拿约四分之一（并有 2 s 下限），
-        // 墙钟因此接近配置值；接收超时按块重计时，慢速流仍可能超出。
-        // 设置页的"请求超时"与此语义一致，详见 phase_timeout_ms。
-        let ms = phase_timeout_ms(timeout_seconds);
-        WinHttpSetTimeouts(session.0, ms, ms, ms, ms).map_err(|e| crate::net::winhttp_error(&e))?;
+        // 文本请求四段各拿四分之一（2 s 下限），墙钟接近配置值；视觉请求的
+        // 接收阶段用完整预算，避免模型还在推理时被判超时。详见两个超时函数。
+        WinHttpSetTimeouts(session.0, connect_ms, connect_ms, receive_ms, receive_ms)
+            .map_err(|e| crate::net::winhttp_error(&e))?;
 
         let host_w = nul_terminated_from(&host);
         let connect = Handle(WinHttpConnect(
@@ -551,6 +653,36 @@ fn cracked_scheme(url: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vision_timeout_is_not_quartered() {
+        // 文本请求把 30 s 分成四段，每段 7.5 s。
+        assert_eq!(phase_timeout_ms(30), 7_500);
+        // 视觉请求最少 120 s，接收阶段使用完整预算。
+        assert_eq!(vision_timeout_ms(30), 120_000);
+        assert_eq!(vision_timeout_ms(200), 200_000);
+        // 与设置页的 300 s 上限一致。
+        assert_eq!(vision_timeout_ms(999), 300_000);
+    }
+
+    #[test]
+    fn vision_body_carries_the_image_and_target_language() {
+        let cfg = config::Translation {
+            model: "vision-model".into(),
+            target_language: "zh-CN".into(),
+            ..config::Translation::default()
+        };
+        let image = "data:image/png;base64,AA==".to_string();
+        let body = vision_body(&cfg, image.clone());
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["model"], "vision-model");
+        assert_eq!(
+            value["messages"][1]["content"][1]["image_url"]["url"],
+            image
+        );
+        assert!(body.contains("zh-CN"));
+        assert!(body.contains("Translate all readable text"));
+    }
 
     #[test]
     fn migration_keeps_a_valid_current_key_in_every_legacy_state() {
@@ -738,6 +870,15 @@ mod tests {
     fn reads_the_standard_chat_completion_shape() {
         let json = r#"{"choices":[{"message":{"role":"assistant","content":"  你好世界  "}}]}"#;
         assert_eq!(message_content(json).as_deref(), Some("你好世界"));
+    }
+
+    #[test]
+    fn reads_array_content_parts_from_vision_gateways() {
+        let json = r#"{"choices":[{"message":{"content":[{"type":"text","text":"<table>"},{"type":"text","text":"<tr></tr></table>"}]}}]}"#;
+        assert_eq!(
+            message_content(json).as_deref(),
+            Some("<table><tr></tr></table>")
+        );
     }
 
     #[test]

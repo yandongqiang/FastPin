@@ -27,14 +27,110 @@ const VAULT_ACCOUNT: &str = "apiKey";
 
 const DEFAULT_SYSTEM_PROMPT: &str = "You are a translator. Output only the translation. Keep paragraph structure. Do not explain. Do not translate URLs, file paths, or code. Keep numbers and units.";
 
-/// Blocking. Call it off the UI thread.
-pub fn translate(text: &str) -> Result<String> {
-    let cfg = config::get().translation;
-    if cfg.base_url.trim().is_empty() {
+/// A cloud API resolved from settings plus its vault key. Every cloud feature
+/// (translation, OCR, table / LaTeX / Markdown) goes through this so a saved API
+/// record is used consistently and a plaintext key can never slip past the
+/// acknowledgement guard.
+pub struct CloudApiConfig {
+    pub base_url: String,
+    pub model: String,
+    pub target_language: String,
+    pub prompt: String,
+    pub timeout_seconds: u32,
+    pub allow_insecure_http: bool,
+    pub key: String,
+}
+
+/// Vault resource for one saved API. The legacy/empty id keeps the original
+/// resource so existing keys survive the upgrade. `api-1` is the record the
+/// inline config migrates into, so it keeps the original resource too — that
+/// way an existing key is never orphaned by the upgrade.
+pub fn vault_resource(api_id: &str) -> String {
+    if api_id.is_empty() || api_id == "api-1" {
+        VAULT_RESOURCE.to_string()
+    } else {
+        format!("{VAULT_RESOURCE}.{api_id}")
+    }
+}
+
+/// Reads the key for one saved API from the credential vault.
+pub fn api_key_for(api_id: &str) -> Result<String> {
+    let vault = PasswordVault::new()?;
+    let Ok(cred) = vault.Retrieve(
+        &HSTRING::from(vault_resource(api_id)),
+        &HSTRING::from(VAULT_ACCOUNT),
+    ) else {
+        return Ok(String::new());
+    };
+    cred.RetrievePassword()?;
+    Ok(cred.Password()?.to_string())
+}
+
+/// Replaces the key for one saved API. Empty removes the entry.
+pub fn set_api_key_for(api_id: &str, key: &str) -> Result<()> {
+    set_api_key_in(&vault_resource(api_id), key)
+}
+
+/// Resolve a saved cloud API by id (empty id = first record). Errors carry the
+/// same user-facing settings pointers as the old inline config so nothing is
+/// lost in the migration.
+pub fn resolve_cloud_api(api_id: &str) -> Result<CloudApiConfig> {
+    let settings = config::get();
+    let t = &settings.translation;
+    let api = t
+        .api(api_id)
+        .ok_or_else(|| Error::new("云端识别未配置：请先在 设置 → 云服务 中保存一个 API。"))?;
+    if api.base_url.trim().is_empty() {
         return Err(Error::new(
-            "翻译未配置：请在 设置 → 云服务 中填写「接口地址」。",
+            "云端识别未配置：请在 设置 → 云服务 中填写「接口地址」。",
         ));
     }
+    let key = api_key_for(&api.id)?;
+    if !key.is_empty() && is_insecure_http(&api.base_url) && !api.allow_insecure_http {
+        return Err(Error::new(
+            "API Key 将通过明文 HTTP 发送。请先在 设置 → 云服务 中确认此风险。",
+        ));
+    }
+    Ok(CloudApiConfig {
+        base_url: api.base_url.clone(),
+        model: api.model.clone(),
+        target_language: api.target_language.clone(),
+        prompt: api.prompt.clone(),
+        timeout_seconds: api.timeout_seconds,
+        allow_insecure_http: api.allow_insecure_http,
+        key,
+    })
+}
+
+/// Resolve the API selected for translation. Selecting the local option for
+/// translation is a placeholder: it is deliberately not implemented yet.
+pub fn translation_api() -> Result<CloudApiConfig> {
+    let t = &config::get().translation;
+    if t.provider == config::RecognitionProvider::Local {
+        return Err(Error::new(
+            "本地翻译暂未实现：请在 设置 → 云服务 中选择云端 API。",
+        ));
+    }
+    resolve_cloud_api(&t.api_id)
+}
+
+/// Resolve the cloud API used by on-demand recognition features (table, LaTeX,
+/// Markdown) and by OCR when configured to use the cloud. These features are
+/// always cloud-backed; they use the OCR-selected API when OCR is on cloud,
+/// otherwise the translation-selected API / first saved record.
+pub fn recognition_api() -> Result<CloudApiConfig> {
+    let settings = config::get();
+    if settings.ocr.provider == config::RecognitionProvider::Cloud
+        && !settings.ocr.api_id.is_empty()
+    {
+        return resolve_cloud_api(&settings.ocr.api_id);
+    }
+    resolve_cloud_api(&settings.translation.api_id)
+}
+
+/// Blocking. Call it off the UI thread.
+pub fn translate(text: &str) -> Result<String> {
+    let cfg = translation_api()?;
     let body = serde_json::json!({
         "model": cfg.model,
         "messages": [
@@ -45,15 +141,9 @@ pub fn translate(text: &str) -> Result<String> {
     })
     .to_string();
 
-    let key = api_key()?;
-    if !key.is_empty() && is_insecure_http(&cfg.base_url) && !cfg.allow_insecure_http {
-        return Err(Error::new(
-            "API Key 将通过明文 HTTP 发送。请先在 设置 → 云服务 中确认此风险。",
-        ));
-    }
     let response = post_json(
         &endpoint(&cfg.base_url),
-        &key,
+        &cfg.key,
         &body,
         cfg.timeout_seconds.clamp(5, 300),
     )?;
@@ -67,24 +157,13 @@ pub fn translate(text: &str) -> Result<String> {
 /// 支持图片输入的模型，翻译就不再依赖本机的 ONNX 模型。Blocking，须在后台
 /// 线程调用。
 pub fn translate_image(pixels: &[u8], width: u32, height: u32, stride: u32) -> Result<String> {
-    let cfg = config::get().translation;
-    if cfg.base_url.trim().is_empty() {
-        return Err(Error::new(
-            "翻译未配置：请在 设置 → 云服务 中填写「接口地址」。",
-        ));
-    }
+    let cfg = translation_api()?;
     let image = crate::vision::image_data_url(pixels, width, height, stride)?;
     let body = vision_body(&cfg, image);
 
-    let key = api_key()?;
-    if !key.is_empty() && is_insecure_http(&cfg.base_url) && !cfg.allow_insecure_http {
-        return Err(Error::new(
-            "API Key 将通过明文 HTTP 发送。请先在 设置 → 云服务 中确认此风险。",
-        ));
-    }
     let response = post_json_vision(
         &endpoint(&cfg.base_url),
-        &key,
+        &cfg.key,
         &body,
         cfg.timeout_seconds.clamp(5, 300),
     )?;
@@ -93,7 +172,7 @@ pub fn translate_image(pixels: &[u8], width: u32, height: u32, stride: u32) -> R
 }
 
 /// OpenAI 兼容的多模态请求体：文本指令 + 图片 data URL。
-fn vision_body(cfg: &config::Translation, image: String) -> String {
+fn vision_body(cfg: &CloudApiConfig, image: String) -> String {
     serde_json::json!({
         "model": cfg.model,
         "messages": [
@@ -157,14 +236,18 @@ pub fn api_key() -> Result<String> {
 /// storing a blank one, so `api_key` keeps reporting "no key" the same way it
 /// does before the user ever opens the settings window.
 pub fn set_api_key(key: &str) -> Result<()> {
+    set_api_key_in(VAULT_RESOURCE, key)
+}
+
+/// Shared vault writer: backs up the old credential before removing it and
+/// restores it if writing the new key fails, so a failed save never loses the
+/// user's key. An empty key removes the entry.
+fn set_api_key_in(resource: &str, key: &str) -> Result<()> {
     let vault = PasswordVault::new()?;
-    let resource = HSTRING::from(VAULT_RESOURCE);
+    let resource = HSTRING::from(resource);
     let account = HSTRING::from(VAULT_ACCOUNT);
     let key = key.trim();
 
-    // 先备份旧凭据再删除：Add/CreatePasswordCredential 任一失败都要把旧
-    // Key 放回去，否则设置页只显示“保存失败”，原 Key 却已经没了。
-    // RetrievePassword 把密码读进对象，之后可以直接把同一个对象 Add 回去。
     let old = match vault.Retrieve(&resource, &account) {
         Ok(cred) => {
             cred.RetrievePassword()?;
@@ -667,10 +750,14 @@ mod tests {
 
     #[test]
     fn vision_body_carries_the_image_and_target_language() {
-        let cfg = config::Translation {
+        let cfg = CloudApiConfig {
+            base_url: String::new(),
             model: "vision-model".into(),
             target_language: "zh-CN".into(),
-            ..config::Translation::default()
+            prompt: String::new(),
+            timeout_seconds: 30,
+            allow_insecure_http: false,
+            key: String::new(),
         };
         let image = "data:image/png;base64,AA==".to_string();
         let body = vision_body(&cfg, image.clone());

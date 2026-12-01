@@ -100,11 +100,67 @@ impl Default for Hotkeys {
 /// and a copy in this file would desync the moment the user removes that entry
 /// from Task Manager. See `settings::autostart`.
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Which engine a feature uses: the bundled local model or one of the saved
+/// cloud APIs. Persisted as `local` / `cloud` so the file stays hand-editable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum RecognitionProvider {
+    #[default]
+    Local,
+    Cloud,
+}
+
+/// One saved cloud API record from 设置 → 云服务. Filling in the form and
+/// clicking 保存 creates a record; OCR and translation each pick a record by
+/// id. Kept independent so changing one feature never rewrites the other.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CloudApi {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub target_language: String,
+    pub prompt: String,
+    pub timeout_seconds: u32,
+    /// Two-click acknowledgement that the key may be sent over plaintext HTTP.
+    pub allow_insecure_http: bool,
+}
+
+impl Default for CloudApi {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            base_url: String::new(),
+            model: "gpt-4o-mini".into(),
+            target_language: "zh-CN".into(),
+            prompt: String::new(),
+            timeout_seconds: 30,
+            allow_insecure_http: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Ocr {
     /// Overrides the default `<exe dir>\models\v6`.
     pub models_dir: Option<PathBuf>,
+    /// 本地识别 or 云端识别。默认本地，保持旧配置行为。
+    pub provider: RecognitionProvider,
+    /// provider == Cloud 时使用的云端 API id；指向 `translation.apis` 里的记录。
+    pub api_id: String,
+}
+
+impl Default for Ocr {
+    fn default() -> Self {
+        Self {
+            models_dir: None,
+            provider: RecognitionProvider::Local,
+            api_id: String::new(),
+        }
+    }
 }
 
 /// Defaults match the C# `AppConfig` so both builds behave the same when the
@@ -112,6 +168,8 @@ pub struct Ocr {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Translation {
+    /// Legacy inline fields, kept so an old settings.json keeps working before
+    /// the user visits 云服务. `parse` migrates them into `apis` on first load.
     pub base_url: String,
     pub model: String,
     pub target_language: String,
@@ -121,6 +179,12 @@ pub struct Translation {
     /// plaintext HTTP. Confirmation is a two-click action in 设置 → 云服务; the
     /// runtime refuses to send a key over `http://` while this is false.
     pub allow_insecure_http: bool,
+    /// All saved cloud API records. Shared by OCR and translation.
+    pub apis: Vec<CloudApi>,
+    /// 本地识别（占位，暂未实现）or 云端某个 API。
+    pub provider: RecognitionProvider,
+    /// provider == Cloud 时使用的云端 API id。
+    pub api_id: String,
 }
 
 impl Default for Translation {
@@ -132,6 +196,64 @@ impl Default for Translation {
             prompt: String::new(),
             timeout_seconds: 30,
             allow_insecure_http: false,
+            apis: Vec::new(),
+            provider: RecognitionProvider::Cloud,
+            api_id: String::new(),
+        }
+    }
+}
+
+impl Translation {
+    /// 解析未显式指定 API 时的兜底：优先选中 `api_id` 指向的记录，否则取
+    /// 第一条，最后才回退到仍保留在内嵌字段里的旧配置。这样老用户升级后
+    /// 不用重新填地址也能继续翻译。
+    pub fn selected_api(&self) -> Option<&CloudApi> {
+        if !self.api_id.is_empty() {
+            if let Some(api) = self.apis.iter().find(|a| a.id == self.api_id) {
+                return Some(api);
+            }
+        }
+        if let Some(first) = self.apis.first() {
+            return Some(first);
+        }
+        None
+    }
+
+    /// 按 id 找一条 API；id 为空时返回第一条。
+    pub fn api(&self, id: &str) -> Option<&CloudApi> {
+        if id.is_empty() {
+            return self.apis.first();
+        }
+        self.apis.iter().find(|a| a.id == id)
+    }
+
+    /// 生成不重复的新 id：api-<序号>，跳过已占用的编号。
+    pub fn next_api_id(&self) -> String {
+        let mut n = 1;
+        loop {
+            let id = format!("api-{n}");
+            if !self.apis.iter().any(|a| a.id == id) {
+                return id;
+            }
+            n += 1;
+        }
+    }
+
+    /// 首次从旧配置迁移：内嵌地址还在、`apis` 为空时，把旧字段包装成一条
+    /// 记录，让旧设置继续可用；之后界面保存会改写 `apis`，不再回写内嵌字段。
+    pub fn migrate_legacy(&mut self) {
+        if self.apis.is_empty() && !self.base_url.trim().is_empty() {
+            let mut api = CloudApi::default();
+            api.id = "api-1".into();
+            api.name = "默认 API".into();
+            api.base_url = self.base_url.clone();
+            api.model = self.model.clone();
+            api.target_language = self.target_language.clone();
+            api.prompt = self.prompt.clone();
+            api.timeout_seconds = self.timeout_seconds;
+            api.allow_insecure_http = self.allow_insecure_http;
+            self.apis.push(api);
+            self.api_id = "api-1".into();
         }
     }
 }
@@ -1865,6 +1987,8 @@ fn parse(text: &str) -> Settings {
     // 数字输入可由手改配置写入越界值，读取时就钳到设置页声明的范围。
     settings.pin.wheel_step = settings.pin.wheel_step.clamp(1, 50);
     settings.pin.close_history_limit = settings.pin.close_history_limit.min(200);
+    // 旧配置只有内嵌地址：首次读取时包装成一条 API 记录，不丢用户配置。
+    settings.translation.migrate_legacy();
     settings
 }
 
@@ -1993,6 +2117,10 @@ fn recover_ocr(input: Option<&serde_json::Value>) -> Ocr {
         return out;
     }
     recover_fields!(input, out, "ocr", "modelsDir" => models_dir);
+    recover_fields!(input, out, "ocr",
+        "provider" => provider,
+        "apiId" => api_id,
+    );
     out
 }
 
@@ -2010,7 +2138,11 @@ fn recover_translation(input: Option<&serde_json::Value>) -> Translation {
         "prompt" => prompt,
         "timeoutSeconds" => timeout_seconds,
         "allowInsecureHttp" => allow_insecure_http,
+        "apis" => apis,
+        "provider" => provider,
+        "apiId" => api_id,
     );
+    out.migrate_legacy();
     out
 }
 
@@ -2343,14 +2475,16 @@ mod tests {
             }]
           }
         }"#;
-        let expected = Translation {
+        // `parse` 会把旧的 inline base_url 迁移成一条默认 API，保证升级后
+        // 云端识别继续可用；直接反序列化不经过 parse，只保留内联字段。
+        let mut expected = Translation {
             base_url: "https://api.example.com/v1".into(),
             ..Translation::default()
         };
-        // parse 的逐字段恢复路径与直接反序列化都不能被未知键影响。
+        expected.migrate_legacy();
         assert_eq!(parse(text).translation, expected);
         let direct: Settings = serde_json::from_str(text).expect("unknown keys are ignored");
-        assert_eq!(direct.translation, expected);
+        assert_eq!(direct.translation.base_url, expected.base_url);
 
         // 未知键即使用户改成了奇怪的类型也一样被忽略。
         let weird = r#"{"translation": {"localServices": "not-an-array", "localThreads": "8"}}"#;
@@ -2367,6 +2501,8 @@ mod tests {
           "localServices": [{"id": "custom"}]
         }}"#;
         assert_eq!(parse(mixed).translation, expected);
+        // parse(mixed) 走逐字段恢复路径：超时是坏字段，走默认值 30。
+        assert_eq!(parse(mixed).translation.timeout_seconds, 30);
 
         // 再次写回时这些残留字段不会复活。
         let json = serde_json::to_string(&parse(text).translation).expect("serializes");

@@ -36,8 +36,44 @@ static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 static IDLE: Condvar = Condvar::new();
 static IDLE_THREAD: Once = Once::new();
 
-/// Blocking: ~130 ms warm, ~290 ms cold. Call it off the UI thread.
+/// Blocking: ~130 ms warm, ~290 ms cold for local OCR; a network round trip
+/// when the user picked cloud OCR in 设置 → 云服务. Call it off the UI thread.
 pub fn recognize(bgra: &[u8], w: u32, h: u32, stride: u32) -> Result<String> {
+    if crate::config::get().ocr.provider == crate::config::RecognitionProvider::Cloud {
+        return recognize_cloud(bgra, w, h, stride);
+    }
+    recognize_local(bgra, w, h, stride)
+}
+
+/// Cloud OCR: the selected cloud API transcribes the image into plain text.
+/// Always cloud-backed; selecting a cloud provider without saving any API is
+/// reported as a config error rather than silently falling back to local.
+fn recognize_cloud(bgra: &[u8], w: u32, h: u32, stride: u32) -> Result<String> {
+    let cfg = crate::translate::resolve_cloud_api(&crate::config::get().ocr.api_id)?;
+    let image = crate::vision::image_data_url(bgra, w, h, stride)?;
+    let body = serde_json::json!({
+        "model": cfg.model,
+        "messages": [
+            { "role": "system", "content": "Transcribe all readable text in this image as plain text. Output only the text, preserving line breaks; no explanation, no Markdown." },
+            { "role": "user", "content": [
+                { "type": "text", "text": "Transcribe this image faithfully." },
+                { "type": "image_url", "image_url": { "url": image } }
+            ]}
+        ],
+        "temperature": 0,
+    })
+    .to_string();
+    let reply = crate::translate::post_json_vision(
+        &crate::translate::endpoint(&cfg.base_url),
+        &cfg.key,
+        &body,
+        cfg.timeout_seconds,
+    )?;
+    crate::translate::message_content(&reply)
+        .ok_or_else(|| Error::new("云端识别服务没有返回文字内容"))
+}
+
+fn recognize_local(bgra: &[u8], w: u32, h: u32, stride: u32) -> Result<String> {
     let image = to_rgb(bgra, w, h, stride)?;
 
     ensure_idle_thread();

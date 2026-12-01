@@ -497,6 +497,26 @@ pub const ROWS: &[RowMeta] = &[
     // 云服务（翻译 / 取字 / 表格识别共用用户自己的 API）
     RowMeta {
         page: Page::Translate,
+        title: "API 列表",
+        desc: "已保存的云端 API；选择一条载入子选项，或新增一条。",
+    },
+    RowMeta {
+        page: Page::Translate,
+        title: "API 名称",
+        desc: "这条记录的名称，用于识别引擎下拉中区分；保存后生成一条记录。",
+    },
+    RowMeta {
+        page: Page::Translate,
+        title: "OCR 识别引擎",
+        desc: "本地识别，或选择某条已保存的云端 API 识别图片文字。",
+    },
+    RowMeta {
+        page: Page::Translate,
+        title: "翻译识别引擎",
+        desc: "本地识别为占位（暂未实现），或选择某条已保存的云端 API 翻译。",
+    },
+    RowMeta {
+        page: Page::Translate,
         title: "接口地址",
         desc: "OpenAI 兼容接口，留空则云端翻译与表格识别不可用。",
     },
@@ -1072,6 +1092,10 @@ mod tests {
     #[test]
     fn api_translate_rows_are_searchable_on_translate_page() {
         for title in [
+            "API 列表",
+            "API 名称",
+            "OCR 识别引擎",
+            "翻译识别引擎",
             "接口地址",
             "API Key",
             "模型",

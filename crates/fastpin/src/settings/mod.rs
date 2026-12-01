@@ -25,7 +25,7 @@ use gpui::{
     Subscription, Window, WindowBounds, WindowHandle, WindowOptions,
 };
 
-use crate::config::Settings;
+use crate::config::{CloudApi, RecognitionProvider, Settings};
 use crate::history::{HistoryRecord, HistoryStore};
 use crate::hotkey::{self, Hotkey, HotkeyAction, HotkeyBindings};
 use crate::overlay::{theme, toolbar};
@@ -51,6 +51,8 @@ const RECORDING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Short values sit beside their label rather than stretching the row.
 const INLINE_FIELD_W: f32 = 220.;
+/// 合并的识别引擎下拉里「本地」选项的 id（其余选项为已保存 API 的 id）。
+const ENGINE_LOCAL_KEY: &str = "local";
 /// Gap between the closed dropdown and its option list.
 const DROPDOWN_TOP: f32 = widgets::ROW_MIN_H + 4.;
 
@@ -269,6 +271,10 @@ enum SelectId {
     PinToolbarPosition,
     PinPanelPosition,
     PinZoomMode,
+    // 云服务多 API：识别引擎选择（本地 / 某条已保存 API，合并成一个下拉）。
+    ApiList,
+    OcrProvider,
+    TranslationProvider,
 }
 
 /// 贴图页的布尔开关，共用一套「取反后写回」逻辑。
@@ -544,6 +550,13 @@ pub struct SettingsView {
     /// What is currently in the credential vault, so blurring the field without
     /// touching it does not rewrite the entry on every focus change.
     saved_api_key: String,
+    /// 云服务 API 记录的显示名称；随「保存设置」写入一条记录。
+    api_name: Entity<TextInput>,
+    /// 当前表单正在编辑（或新建）的 API 记录 id。空表示新建。
+    editing_api_id: String,
+    /// 「新增 API」/选中一条记录后是否跳出 API 名称、接口地址、API Key、
+    /// 模型名称等子选项表单。
+    api_editor_open: bool,
     base_url: Entity<TextInput>,
     api_key: Entity<TextInput>,
     model: Entity<TextInput>,
@@ -672,8 +685,21 @@ impl SettingsView {
         let theme_options = theme::available_themes();
         let t = settings.translation.clone();
         let pin_defaults = settings.pin.clone();
-        let saved_api_key = crate::translate::api_key().unwrap_or_default();
+        // 表单字段是「当前正在编辑的 API 记录」的草稿。内联字段保存草稿，
+        // `apis` 保存已确认的记录；点「保存设置」把草稿写入对应记录。
+        let editing_api_id = t
+            .selected_api()
+            .map(|api| api.id.clone())
+            .unwrap_or_default();
+        let saved_api_key = crate::translate::api_key_for(&editing_api_id).unwrap_or_default();
 
+        let api_name = cx.new(|cx| {
+            let name = t
+                .selected_api()
+                .map(|api| api.name.clone())
+                .unwrap_or_default();
+            TextInput::new(cx, name, "例如：主 API / 备用 API", false)
+        });
         let base_url =
             cx.new(|cx| TextInput::new(cx, t.base_url.clone(), "https://api.openai.com/v1", false));
         let api_key = cx.new(|cx| TextInput::new(cx, saved_api_key.clone(), "sk-...", true));
@@ -1016,6 +1042,8 @@ impl SettingsView {
 
         // Every field compares before storing: the inputs notify on cursor moves
         // too, and writing the file on a click would be pure churn.
+        // 表单字段是「当前正在编辑的 API 记录」的草稿：随输入落到内联字段，
+        // 只有点「保存设置」才把草稿写进 `apis` 里的那条记录。
         subscriptions.push(cx.observe(&base_url, |this, input, cx| {
             let value = input.read(cx).text().to_string();
             if this.settings.translation.base_url != value {
@@ -1109,6 +1137,9 @@ impl SettingsView {
             recording_seq: 0,
             autostart: system::autostart_enabled(),
             saved_api_key,
+            api_name,
+            editing_api_id,
+            api_editor_open: false,
             base_url,
             api_key,
             model,
@@ -1240,12 +1271,115 @@ impl SettingsView {
         saved
     }
 
-    /// 「云服务」页的显式保存按钮：文本字段本就随输入自动落盘，按钮额外把
-    /// 尚未失焦的 API Key 提交到凭据库，并给出一次明确的成功回执。
+    /// 「云服务」页的显式保存按钮：把当前表单草稿写成一条 API 记录（新建或
+    /// 更新），并把尚未失焦的 API Key 提交到该记录自己的凭据槽。每点一次生成
+    /// 一条记录；OCR/翻译各自按 id 选用。
     fn save_cloud_settings(&mut self, cx: &mut Context<Self>) {
-        if self.commit_api_key(cx) && self.persist(cx) {
+        if !self.commit_api_key(cx) {
+            return;
+        }
+        let name = self.api_name.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            self.fail("请填写 API 名称");
+            cx.notify();
+            return;
+        }
+        let t = &self.settings.translation;
+        let id = if self.editing_api_id.is_empty() {
+            t.next_api_id()
+        } else {
+            self.editing_api_id.clone()
+        };
+        let record = CloudApi {
+            id: id.clone(),
+            name,
+            base_url: t.base_url.clone(),
+            model: t.model.clone(),
+            target_language: t.target_language.clone(),
+            prompt: t.prompt.clone(),
+            timeout_seconds: t.timeout_seconds,
+            allow_insecure_http: t.allow_insecure_http,
+        };
+        let apis = &mut self.settings.translation.apis;
+        if let Some(existing) = apis.iter_mut().find(|a| a.id == id) {
+            *existing = record;
+        } else {
+            apis.push(record);
+        }
+        self.settings.translation.api_id = id.clone();
+        self.editing_api_id = id;
+        if self.persist(cx) {
             self.ok("云服务设置已保存");
         }
+    }
+
+    /// 把一条已保存的 API 记录载入表单草稿。切换记录不会立刻改 key：key 仍
+    /// 留在各自凭据槽，载入时同步输入框与缓存。
+    fn load_api(&mut self, id: &str, cx: &mut Context<Self>) {
+        let t = &self.settings.translation;
+        let Some(api) = t.api(id) else {
+            return;
+        };
+        let api = api.clone();
+        self.open_select = None;
+        self.editing_api_id = api.id.clone();
+        self.saved_api_key = crate::translate::api_key_for(&api.id).unwrap_or_default();
+        self.http_warn_confirm = false;
+        self.api_name
+            .update(cx, |input, cx| input.set_text(api.name, cx));
+        self.base_url
+            .update(cx, |input, cx| input.set_text(api.base_url.clone(), cx));
+        self.api_key.update(cx, |input, cx| {
+            input.set_text(self.saved_api_key.clone(), cx)
+        });
+        self.model
+            .update(cx, |input, cx| input.set_text(api.model.clone(), cx));
+        self.timeout.update(cx, |input, cx| {
+            input.set_text(api.timeout_seconds.to_string(), cx)
+        });
+        self.prompt
+            .update(cx, |input, cx| input.set_text(api.prompt.clone(), cx));
+        self.settings.translation.base_url = api.base_url.clone();
+        self.settings.translation.model = api.model.clone();
+        self.settings.translation.target_language = api.target_language;
+        self.settings.translation.prompt = api.prompt;
+        self.settings.translation.timeout_seconds = api.timeout_seconds;
+        self.settings.translation.allow_insecure_http = api.allow_insecure_http;
+        // 选中一条已保存记录后跳出它的子选项，便于直接编辑。
+        self.api_editor_open = true;
+        cx.notify();
+    }
+
+    /// 开始新建一条 API：清空草稿表单，id 留空直到点「保存设置」。
+    fn new_api(&mut self, cx: &mut Context<Self>) {
+        self.open_select = None;
+        self.editing_api_id.clear();
+        self.saved_api_key.clear();
+        self.http_warn_confirm = false;
+        let d = CloudApi::default();
+        self.api_name.update(cx, |input, cx| input.set_text("", cx));
+        self.base_url.update(cx, |input, cx| input.set_text("", cx));
+        self.api_key.update(cx, |input, cx| input.set_text("", cx));
+        self.model
+            .update(cx, |input, cx| input.set_text(d.model.clone(), cx));
+        self.timeout.update(cx, |input, cx| {
+            input.set_text(d.timeout_seconds.to_string(), cx)
+        });
+        self.prompt.update(cx, |input, cx| input.set_text("", cx));
+        self.settings.translation.base_url = d.base_url;
+        self.settings.translation.model = d.model;
+        self.settings.translation.prompt = d.prompt;
+        self.settings.translation.timeout_seconds = d.timeout_seconds;
+        self.settings.translation.allow_insecure_http = false;
+        // 点击「新增 API」后跳出 API 名称、接口地址、API Key、模型名称等子选项。
+        self.api_editor_open = true;
+        cx.notify();
+    }
+
+    /// 收起 API 子选项表单（不改动已保存记录）。
+    fn close_api_editor(&mut self, cx: &mut Context<Self>) {
+        self.api_editor_open = false;
+        cx.notify();
     }
 
     fn commit_api_key(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1253,7 +1387,13 @@ impl SettingsView {
         if key == self.saved_api_key {
             return true;
         }
-        let saved = match crate::translate::set_api_key(&key) {
+        // 首次保存（editing_api_id 为空）时按下一条的 id 建槽，与保存记录一致。
+        let id = if self.editing_api_id.is_empty() {
+            self.settings.translation.next_api_id()
+        } else {
+            self.editing_api_id.clone()
+        };
+        let saved = match crate::translate::set_api_key_for(&id, &key) {
             Ok(()) => {
                 let mut saved = true;
                 if key.trim().is_empty() && self.settings.translation.allow_insecure_http {
@@ -1291,8 +1431,14 @@ impl SettingsView {
         let wm = self.settings.screenshot.watermark.text.clone();
         let template = self.settings.screenshot.export.filename_template.clone();
         let key = self.saved_api_key.clone();
+        // 同步当前正在编辑的记录（若选中项变了则跟随 api_id）。
+        if let Some(api) = t.api(&t.api_id) {
+            self.editing_api_id = api.id.clone();
+            self.api_name
+                .update(cx, |input, cx| input.set_text(api.name.clone(), cx));
+        }
         self.base_url
-            .update(cx, |input, cx| input.set_text(t.base_url, cx));
+            .update(cx, |input, cx| input.set_text(t.base_url.clone(), cx));
         self.api_key.update(cx, |input, cx| input.set_text(key, cx));
         self.export_name
             .update(cx, |input, cx| input.set_text(template, cx));
@@ -1458,7 +1604,17 @@ impl SettingsView {
                 if self.page == Page::Translate {
                     // API Key 存在密钥库而非 settings.json，删除是不可逆的外部副作用，
                     // 必须等配置成功落盘后才执行；保存失败时凭据与缓存都保持原样。
-                    if let Err(e) = crate::translate::set_api_key("") {
+                    // 重置会清空整条 API 列表，逐个清掉各记录自己的凭据槽。
+                    let key_err = self
+                        .settings
+                        .translation
+                        .apis
+                        .iter()
+                        .find(|a| a.id == self.editing_api_id)
+                        .map(|a| a.id.clone())
+                        .unwrap_or_else(|| self.editing_api_id.clone());
+                    let key_err = crate::translate::set_api_key_for(&key_err, "");
+                    if let Err(e) = key_err {
                         // 失败提示自带「已重置」语义，不能再叠加成功提示覆盖它。
                         self.fail(format!(
                             "已重置「{}」，但清除 API Key 失败：{e}",
@@ -1517,7 +1673,8 @@ impl SettingsView {
 
             // 配置已成功落盘，此时才执行不可逆的外部副作用：清除密钥库中的
             // 凭据、关闭开机启动。保存失败时两者都保持原样，避免用户数据丢失。
-            let key_error = crate::translate::set_api_key("").err();
+            // 全局重置会清空整条 API 列表；清掉当前（重置前）记录自己的凭据槽。
+            let key_error = crate::translate::set_api_key_for(&self.editing_api_id, "").err();
             let input_text = if key_error.is_none() {
                 Some(Self::clear_api_key_text(&mut self.saved_api_key))
             } else {
@@ -2319,6 +2476,121 @@ impl SettingsView {
         } else {
             cx.notify();
         }
+    }
+
+    /// 下拉里列出所有已保存的 API；空 id（未指向任何记录）显示为「未选择」。
+    fn api_label(&self, id: &str) -> SharedString {
+        if id.is_empty() {
+            return "未选择".into();
+        }
+        self.settings
+            .translation
+            .apis
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| {
+                if a.name.trim().is_empty() {
+                    a.id.clone().into()
+                } else {
+                    format!("{} ({})", a.name, a.id).into()
+                }
+            })
+            .unwrap_or_else(|| "未选择".into())
+    }
+
+    /// 合并的「识别引擎」下拉：第一项为本地，其余每一项是一条已保存的云端
+    /// API；选中本地即 `provider=Local`，选中 API 即 `provider=Cloud` + id。
+    #[allow(clippy::too_many_arguments)]
+    fn api_engine_row(
+        &self,
+        cx: &mut Context<Self>,
+        which: SelectId,
+        header: &'static str,
+        desc: &'static str,
+        provider: RecognitionProvider,
+        api_id: &str,
+        local_label: &'static str,
+        apply: fn(&mut Self, &str, &mut Context<Self>),
+    ) -> gpui::Div {
+        let mut options: Vec<gpui::Stateful<gpui::Div>> = Vec::new();
+        options.push(
+            widgets::select_option(
+                SharedString::from(format!("{which:?}-{ENGINE_LOCAL_KEY}")),
+                local_label,
+                provider == RecognitionProvider::Local,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| apply(this, ENGINE_LOCAL_KEY, cx)),
+            ),
+        );
+        for api in &self.settings.translation.apis {
+            let id = api.id.clone();
+            let label = if api.name.trim().is_empty() {
+                id.clone()
+            } else {
+                format!("{} ({})", api.name, id)
+            };
+            let selected = provider == RecognitionProvider::Cloud && api_id == id;
+            let key = id.clone();
+            options.push(
+                widgets::select_option(
+                    SharedString::from(format!("{which:?}-{id}")),
+                    label,
+                    selected,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| apply(this, &key, cx)),
+                ),
+            );
+        }
+        let current: SharedString = if provider == RecognitionProvider::Local {
+            local_label.into()
+        } else {
+            self.api_label(api_id)
+        };
+        self.select_row(cx, which, header, desc, current, options)
+    }
+
+    /// OCR 识别引擎合并下拉：`local` 选本地识别，其余为某条已保存 API 的 id
+    /// （选中即云端识别 + 该 API）。
+    fn set_ocr_engine(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.open_select = None;
+        let ocr = &mut self.settings.ocr;
+        if key == ENGINE_LOCAL_KEY {
+            if ocr.provider != RecognitionProvider::Local {
+                ocr.provider = RecognitionProvider::Local;
+                self.persist(cx);
+                return;
+            }
+        } else if ocr.provider != RecognitionProvider::Cloud || ocr.api_id != key {
+            ocr.provider = RecognitionProvider::Cloud;
+            ocr.api_id = key.to_string();
+            self.persist(cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    /// 翻译识别引擎合并下拉：`local` 选本地（占位），其余为某条已保存 API 的
+    /// id（选中即云端翻译 + 该 API）。
+    fn set_translation_engine(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.open_select = None;
+        let t = &mut self.settings.translation;
+        if key == ENGINE_LOCAL_KEY {
+            if t.provider != RecognitionProvider::Local {
+                t.provider = RecognitionProvider::Local;
+                self.persist(cx);
+                return;
+            }
+        } else if t.provider != RecognitionProvider::Cloud || t.api_id != key {
+            t.provider = RecognitionProvider::Cloud;
+            t.api_id = key.to_string();
+            self.persist(cx);
+            return;
+        }
+        cx.notify();
     }
 
     fn appearance_label(&self) -> SharedString {
@@ -4960,34 +5232,136 @@ impl SettingsView {
                 )
             });
 
-        let mut rows: Vec<gpui::Div> =
-            vec![
-            widgets::stack(
-                "接口地址",
-                "OpenAI 兼容接口，例如 https://api.openai.com/v1；留空则云端翻译与表格识别不可用。",
-            )
-            .child(self.base_url.clone()),
-            widgets::stack("API Key", "保存在 Windows 凭据管理器，不写入配置文件。")
-                .child(self.api_key.clone()),
-            widgets::row("模型", "请求使用的模型名称；翻译与表格识别需要支持图片输入。")
+        // OCR 识别引擎与使用的 API 合并成一个下拉：本地识别，或某条已保存的
+        // 云端 API（把图片发给多模态模型）。
+        let ocr_provider = self.api_engine_row(
+            cx,
+            SelectId::OcrProvider,
+            "OCR 识别引擎",
+            "本地识别使用内置模型；选择某条已保存的 API 则云端识别，把图片发给多模态模型。",
+            self.settings.ocr.provider,
+            &self.settings.ocr.api_id,
+            "本地识别",
+            Self::set_ocr_engine,
+        );
+
+        // 翻译识别引擎与翻译使用的 API 合并成一个下拉：本地（占位，暂未
+        // 实现），或某条已保存的云端 API。
+        let translation_provider = self.api_engine_row(
+            cx,
+            SelectId::TranslationProvider,
+            "翻译识别引擎",
+            "本地识别为占位（暂未实现）；选择某条已保存的 API 则云端翻译。",
+            self.settings.translation.provider,
+            &self.settings.translation.api_id,
+            "本地识别（占位）",
+            Self::set_translation_engine,
+        );
+
+        // 已保存的 API 列表：点击一条把它的配置载入子选项表单；「新增 API」
+        // 清空表单，填好后点「保存设置」生成一条新记录。
+        let mut api_options: Vec<gpui::Stateful<gpui::Div>> = vec![widgets::select_option(
+            SharedString::from("api-new"),
+            "＋ 新增 API…",
+            self.editing_api_id.is_empty() && !self.api_editor_open,
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.new_api(cx)),
+        )];
+        for api in &self.settings.translation.apis {
+            let id = api.id.clone();
+            api_options.push(
+                widgets::select_option(
+                    SharedString::from(format!("api-{}", id)),
+                    if api.name.trim().is_empty() {
+                        id.clone()
+                    } else {
+                        api.name.clone()
+                    },
+                    self.editing_api_id == id,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| this.load_api(&id, cx)),
+                ),
+            );
+        }
+        let api_list = self.select_row(
+            cx,
+            SelectId::ApiList,
+            "API 列表",
+            "已保存的云端 API；选择一条载入下面的子选项，或新增一条。",
+            if self.editing_api_id.is_empty() {
+                "＋ 新增 API…".into()
+            } else {
+                self.api_label(&self.editing_api_id)
+            },
+            api_options,
+        );
+
+        let mut rows: Vec<gpui::Div> = vec![ocr_provider, translation_provider, api_list];
+
+        // 新增 API / 选中一条记录后跳出 API 名称、接口地址、API Key、模型名称
+        // 等子选项；保存生成或更新一条 API 记录。
+        if self.api_editor_open {
+            rows.push(
+                widgets::stack(
+                    "API 名称",
+                    "这条记录的名称，用于上面两个识别引擎下拉中区分；保存后生成一条记录。",
+                )
+                .child(self.api_name.clone()),
+            );
+            rows.push(
+                widgets::stack(
+                    "接口地址",
+                    "OpenAI 兼容接口，例如 https://api.openai.com/v1；留空则云端翻译与表格识别不可用。",
+                )
+                .child(self.base_url.clone()),
+            );
+            rows.push(
+                widgets::stack("API Key", "保存在 Windows 凭据管理器，不写入配置文件。")
+                    .child(self.api_key.clone()),
+            );
+            rows.push(
+                widgets::row(
+                    "模型名称",
+                    "请求使用的模型名称；翻译与表格识别需要支持图片输入。",
+                )
                 .child(widgets::control(
                     div().w(px(INLINE_FIELD_W)).child(self.model.clone()),
                 )),
-            language,
-            widgets::row(
-                "请求超时",
-                "秒，5 到 300。文本翻译按四阶段分摊；图片识别与图片翻译至少按 120 秒计算。",
-            )
-            .child(widgets::control(div().w(px(120.)).child(self.timeout.clone()))),
-            prompt,
-            widgets::row("保存设置", "设置会随输入自动保存；点击可立即提交 API Key 并落盘。")
+            );
+            rows.push(language);
+            rows.push(
+                widgets::row(
+                    "请求超时",
+                    "秒，5 到 300。文本翻译按四阶段分摊；图片识别与图片翻译至少按 120 秒计算。",
+                )
+                .child(widgets::control(
+                    div().w(px(120.)).child(self.timeout.clone()),
+                )),
+            );
+            rows.push(prompt);
+            rows.push(
+                widgets::row(
+                    "保存设置",
+                    "把上面的表单保存成一条 API 记录（新建或更新当前记录），并提交 API Key。",
+                )
                 .child(widgets::control(
                     widgets::primary_button("cloud-save", "保存设置").on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| this.save_cloud_settings(cx)),
                     ),
+                ))
+                .child(widgets::control(
+                    widgets::button("cloud-editor-close", "收起").on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.close_api_editor(cx)),
+                    ),
                 )),
-        ];
+            );
+        }
         // A key on a plaintext endpoint is the one case where the vault is not
         // enough: show a two-click acknowledgement and gate the runtime on it.
         // 空地址只是「翻译不可用」，不是「正在用明文 HTTP」；is_insecure_http
@@ -5042,7 +5416,7 @@ impl SettingsView {
             .flex_col()
             .child(widgets::rows(rows))
             .child(widgets::hint(
-                "翻译与表格识别使用你配置的云端 API：本地 OCR 模型缺失时会直接让多模态模型读图，不再依赖本机模型。",
+                "可保存多条 API；OCR 识别引擎与翻译识别引擎各自在「本地」和某条 API 之间选择。云端 OCR 会用多模态模型读图；表格识别复用所选 API；翻译的「本地识别」暂未实现，请先选云端 API。",
             ))
     }
 

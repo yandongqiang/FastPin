@@ -1,8 +1,8 @@
 //! Shared image encoding for OpenAI-compatible vision requests.
 //!
-//! Table recognition and cloud translation both send the cropped screenshot as a
-//! PNG `data:` URL. Keeping the encoder here means the two callers cannot drift
-//! on stride handling or base64 framing.
+//! Table recognition, Markdown recognition and cloud translation all send the
+//! cropped screenshot as a PNG `data:` URL. Keeping the encoder here means all
+//! callers cannot drift on stride handling or base64 framing.
 
 use base64::Engine as _;
 

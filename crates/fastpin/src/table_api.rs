@@ -7,7 +7,7 @@
 
 use crate::error::{Error, Result};
 use crate::table::TableDoc;
-use crate::translate::{endpoint, message_content, post_json_vision};
+use crate::translate::{endpoint, message_content, post_json_vision, recognition_api};
 
 /// snow-shot `tableVisionPrompt()` —— 输出单个语义 HTML 表格片段，合并单元格
 /// 用 rowspan/colspan 且左上角只输出一次。移植时保持措辞一致以获得相同行为。
@@ -21,15 +21,14 @@ numbers of every cell, including punctuation. If the image contains no table, ou
 /// Recognize a table in one BGRA image via the configured vision model.
 /// Blocking — call off the UI thread.
 pub fn recognize_table(pixels: &[u8], width: u32, height: u32, stride: u32) -> Result<TableDoc> {
-    let cfg = crate::config::get().translation.clone();
-    if cfg.base_url.trim().is_empty() {
-        return Err(Error::new("请先在「设置 → 云服务」里配置 API 地址与模型"));
-    }
-    if !cfg.allow_insecure_http && crate::translate::is_insecure_http(&cfg.base_url) {
-        return Err(Error::new(
-            "API 地址为明文 HTTP；请在「设置 → 云服务」里确认允许明文传输",
-        ));
-    }
+    let html = recognize_table_html(pixels, width, height, stride)?;
+    crate::table::from_model_output(&html).ok_or_else(|| Error::new("未能从识别结果中解析出表格"))
+}
+
+/// 返回模型给出的原始 HTML 表格片段（用于按需预览、Markdown 转换等）。
+/// Blocking — call off the UI thread.
+pub fn recognize_table_html(pixels: &[u8], width: u32, height: u32, stride: u32) -> Result<String> {
+    let cfg = recognition_api()?;
     let image = crate::vision::image_data_url(pixels, width, height, stride)?;
     let body = serde_json::json!({
         "model": cfg.model,
@@ -44,10 +43,8 @@ pub fn recognize_table(pixels: &[u8], width: u32, height: u32, stride: u32) -> R
     })
     .to_string();
     let url = endpoint(&cfg.base_url);
-    let key = crate::translate::api_key()?;
-    let reply = post_json_vision(&url, &key, &body, cfg.timeout_seconds)?;
-    let html = message_content(&reply).ok_or_else(|| Error::new("识别服务没有返回表格内容"))?;
-    crate::table::from_model_output(&html).ok_or_else(|| Error::new("未能从识别结果中解析出表格"))
+    let reply = post_json_vision(&url, &cfg.key, &body, cfg.timeout_seconds)?;
+    message_content(&reply).ok_or_else(|| Error::new("识别服务没有返回表格内容"))
 }
 
 #[cfg(test)]

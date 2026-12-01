@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::capture::{
     capture_for_action, crop_live_frame, crop_sdr_bgra, drop_gpu_resources, prepare_capture,
-    CapturedDesktop, Gpu, GpuShaders, WgcLive,
+    CapturedDesktop, Gpu, GpuShaders, RestoreGpu, WgcLive,
 };
 use crate::codec::{set_clipboard_dib, write_image_file};
 use crate::error::{Error, Result};
@@ -165,6 +165,28 @@ pub(crate) fn crop_from_app(
         Some(r) => r,
         None => Err(Error::new("GPU context unavailable")),
     }
+}
+
+/// OCR 诊断：从源帧抽几条整行横带统计非零字节，用来区分「源帧全零」与「区域
+/// 拷贝丢内容」。失败返回 None，日志里记 na。
+pub(crate) fn sample_source_nonzero(cx: &mut App, cap: &CapturedDesktop) -> Option<usize> {
+    // TEMP-DIAG (remove): identity of the texture OCR reads, at read time.
+    let d = crate::capture::texture_desc(&cap.sdr_display);
+    crate::perf::log_diag(&format!(
+        "[diag] ocr src tex {}x{} fmt={:?} usage={} bind={} cap_gen={} usable={}",
+        d.Width,
+        d.Height,
+        d.Format,
+        d.Usage.0,
+        d.BindFlags,
+        cap.generation,
+        crate::gpu_lifecycle::is_usable(cap.generation)
+    ));
+    cx.with_gpu_context(|_device, ctx| {
+        let _restore = RestoreGpu::new(ctx);
+        cap.gpu.sample_frame_nonzero(ctx, &cap.sdr_display).ok()
+    })
+    .flatten()
 }
 
 /// Long-capture poll tick: a fresh capture cropped to the polling region.

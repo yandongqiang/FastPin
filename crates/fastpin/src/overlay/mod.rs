@@ -14,7 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     actions, canvas, div, fill, hsla, img, outline, point, prelude::*, px, rgb, rgba, size, white,
@@ -343,6 +343,9 @@ pub struct OverlayView {
     /// OCR / 翻译序号：选区重画或新截图都会推进它，后台任务回执带旧序号时
     /// 直接丢弃，避免上一次截图的识别 / 翻译内容显示在新选区的面板里。
     result_seq: u64,
+    /// 统一识别后台任务是否已发起。与 busy()（过程面板）分开：正常识别不
+    /// 展示过程窗口，只在失败时弹面板；这个标志只防重复点击。
+    recognition_in_flight: bool,
 }
 
 /// OCR / translation output: read-only text plus copy, same as the C# panel.
@@ -350,6 +353,9 @@ struct Panel {
     title: SharedString,
     body: SharedString,
     busy: bool,
+    /// 条码结果额外提供「保存 TXT / 打开链接」，与 snow-shot 的结果栏一致。
+    save_txt: bool,
+    url: Option<String>,
 }
 
 const OCR_TITLE: &str = "文字识别";
@@ -1248,6 +1254,7 @@ impl OverlayView {
             long: None,
             long_seq: 0,
             result_seq: 0,
+            recognition_in_flight: false,
         }
     }
 
@@ -1329,6 +1336,7 @@ impl OverlayView {
             long: None,
             long_seq: 0,
             result_seq: 0,
+            recognition_in_flight: false,
         };
         view.sync_from_cap(window);
         view.register_display_resync(cx, window);
@@ -2697,9 +2705,9 @@ impl OverlayView {
             return;
         }
         match id {
-            toolbar::OCR => self.run_ocr(cx),
+            toolbar::OCR | toolbar::TABLE | toolbar::LATEX => self.run_ocr(cx),
             toolbar::TRANSLATE => self.run_translate(cx),
-            toolbar::TABLE => self.run_table(cx),
+            toolbar::BARCODE => self.run_barcode(cx),
             toolbar::PIN => self.pin(window, cx),
             toolbar::LONG_CAPTURE => self.start_long_capture(window, cx),
             toolbar::SAVE => self.save(window, cx),
@@ -2735,6 +2743,9 @@ impl OverlayView {
         let (mut px, w, h, stride) =
             crate::app::crop_from_app(cx, cap, result.x, result.y, result.w, result.h)
                 .map_err(|e| format!("裁剪选区失败：{e}"))?;
+        // 源帧采样在这里取：裁出全零时，日志能区分「源帧本身全零」与「拷贝丢失」。
+        let src_nonzero = crate::app::sample_source_nonzero(cx, cap);
+        Self::log_raw_px_nonzero(&px, w, h, stride, src_nonzero);
         composite::apply_annotations(
             &mut px,
             w,
@@ -2744,7 +2755,27 @@ impl OverlayView {
             result.y as f64,
             &result.marks,
         );
+        // 诊断：截屏像素是否为空 / 全黑，用于定位「成功/失败交替」的偶发空截屏。
+        let nonzero = px.iter().filter(|&&b| b != 0).count();
+        crate::perf::log_diag(&format!(
+            "ocr px {w}x{h} stride={stride} bytes={} nonzero={nonzero}",
+            px.len()
+        ));
         Ok((px, w, h, stride))
+    }
+
+    /// 原始读回（未合成标注）像素诊断，用于区分「读回空」与「标注把画面清空」。
+    /// `src_nonzero` 是源帧粗采样的非零字节数（取不到时记 na）。
+    fn log_raw_px_nonzero(px: &[u8], w: u32, h: u32, stride: u32, src_nonzero: Option<usize>) {
+        let nonzero = px.iter().filter(|&&b| b != 0).count();
+        let src = match src_nonzero {
+            Some(n) => n.to_string(),
+            None => "na".to_string(),
+        };
+        crate::perf::log_diag(&format!(
+            "ocr raw px {w}x{h} stride={stride} bytes={} nonzero={nonzero} src_nonzero={src}",
+            px.len()
+        ));
     }
 
     /// 选区即将被重画 / 移动：推进识别序号并撤掉旧面板。
@@ -2753,6 +2784,7 @@ impl OverlayView {
     fn invalidate_pending_result(&mut self) {
         self.result_seq = next_result_seq(self.result_seq);
         self.panel = None;
+        self.recognition_in_flight = false;
     }
 
     fn busy(&self) -> bool {
@@ -2760,10 +2792,24 @@ impl OverlayView {
     }
 
     fn show_panel(&mut self, title: &str, body: String, busy: bool, cx: &mut Context<Self>) {
+        self.show_panel_actions(title, body, busy, false, None, cx);
+    }
+
+    fn show_panel_actions(
+        &mut self,
+        title: &str,
+        body: String,
+        busy: bool,
+        save_txt: bool,
+        url: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.panel = Some(Panel {
             title: title.to_string().into(),
             body: body.into(),
             busy,
+            save_txt,
+            url,
         });
         cx.notify();
     }
@@ -3752,36 +3798,116 @@ impl OverlayView {
         .detach();
     }
 
+    /// 统一识别入口：先产出纯文本并自动弹出结果窗口；只有失败（例如模型
+    /// 配置错误）时才在截图内保留过程 / 错误面板。表格、公式、Markdown、
+    /// 翻译都在结果窗口里按需触发，点击前不会发起任何云端请求。
     fn run_ocr(&mut self, cx: &mut Context<Self>) {
         // Inference is ~130 ms; without this a double click queues two of them.
-        if self.busy() {
+        if self.busy() || self.recognition_in_flight {
+            crate::perf::log_diag(&format!(
+                "ocr skip: busy={} in_flight={} panel_busy={} seq={}",
+                self.busy(),
+                self.recognition_in_flight,
+                self.panel.as_ref().is_some_and(|p| p.busy),
+                self.result_seq
+            ));
             return;
         }
-        let (px, w, h, stride) = match self.selection_pixels(cx) {
+        // 截屏可能因 GPU 上下文暂不可用、暂态读回失败而偶发。先丢弃残留面板，
+        // 截屏失败时重试一次，避免「点了识别却没正确截屏，必须重新选择再点」。
+        self.panel = None;
+        // 正常识别不展示过程窗口；只有下面失败分支才会 show_panel。
+        self.recognition_in_flight = true;
+        cx.notify();
+        // 选区重画会推进 result_seq；回执序号不一致时直接丢弃。
+        let gen = self.result_seq;
+        self.ocr_attempt(cx, gen, false);
+    }
+
+    /// 一次「截屏 + 识别」尝试。截屏失败重试一次；识别返回空（但没有报错）时
+    /// 重新截屏 + 识别一次，避免「一次成功下一次不成功」。`retried` 防无限递归；
+    /// `recognition_in_flight` 贯穿整轮尝试，结束时复位。
+    fn ocr_attempt(&mut self, cx: &mut Context<Self>, gen: u64, retried: bool) {
+        let captured = match self.selection_pixels(cx) {
+            Ok(pixels) => Ok(pixels),
+            Err(first) => {
+                // 第二次失败才报错；第一次失败保留第二次的错误信息。
+                self.selection_pixels(cx).map_err(|_| first)
+            }
+        };
+        let (px, w, h, stride) = match captured {
             Ok(pixels) => pixels,
             Err(e) => {
+                crate::perf::log_diag(&format!("ocr capture failed: {e}"));
+                self.recognition_in_flight = false;
                 self.show_panel("失败", e, false, cx);
                 return;
             }
         };
-        self.show_panel(OCR_TITLE, "识别中…".into(), true, cx);
-        // 选区重画会推进 result_seq；回执序号不一致时直接丢弃。
-        let gen = self.result_seq;
-        let task = cx.background_spawn(async move { crate::ocr::recognize(&px, w, h, stride) });
+        let crop = crate::recognition_window::recognition_crop(px, w, h, stride);
+        let task_crop = crop.clone();
+        let task = cx.background_spawn(async move { (task_crop.recognize_text(), task_crop) });
         cx.spawn(async move |this, cx| {
-            let recognized = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if !should_accept_result(gen, this.result_seq) || !this.visible {
-                    return;
+            let (recognized, crop) = task.await;
+            let recognized_len = recognized.as_ref().map(|t| t.trim().len()).unwrap_or(0);
+            // 结果窗口要新建窗口，不能在实体自己的 update 里借用同一个窗口，
+            // 否则 gpui 会 double-lease。先只在 update 里改面板，再回到 App 层。
+            let update = this.update(cx, |this, cx| -> Option<String> {
+                let accept = should_accept_result(gen, this.result_seq) && this.visible;
+                crate::perf::log_diag(&format!(
+                    "ocr done len={recognized_len} accept={accept} gen={gen} seq={} retried={retried} err={}",
+                    this.result_seq,
+                    recognized
+                        .as_ref()
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_default()
+                ));
+                if !accept {
+                    // 无论结果是否被接受，都要释放防重复点击标志。
+                    this.recognition_in_flight = false;
+                    return None;
                 }
                 match recognized {
-                    Ok(text) if text.trim().is_empty() => {
-                        this.show_panel(OCR_TITLE, "未识别到文字".into(), false, cx)
+                    Ok(text) if !text.trim().is_empty() => {
+                        this.recognition_in_flight = false;
+                        this.panel = None;
+                        this.visible = false;
+                        cx.notify();
+                        Some(text)
                     }
-                    Ok(text) => this.show_panel(OCR_TITLE, text, false, cx),
-                    Err(e) => this.show_panel("识别失败", e.to_string(), false, cx),
+                    Ok(_) => {
+                        // 没有报错但识别为空：重新截屏 + 识别一次（应对偶发空读回）。
+                        if !retried {
+                            this.ocr_attempt(cx, gen, true);
+                        } else {
+                            this.recognition_in_flight = false;
+                            this.show_panel(OCR_TITLE, "未识别到文字".into(), false, cx);
+                        }
+                        None
+                    }
+                    Err(e) => {
+                        this.recognition_in_flight = false;
+                        this.show_panel("识别失败", e.to_string(), false, cx);
+                        None
+                    }
                 }
             });
+            // 无论 update 成败，都不能把防重复点击标志留在 set 状态。
+            if update.is_err() {
+                let _ = this.update(cx, |this, _| this.recognition_in_flight = false);
+            }
+            let text = update.ok().flatten();
+            if let Some(text) = text {
+                cx.update(|cx| {
+                    crate::recognition_window::show_recognition_window(text, crop, cx);
+                    if let Some(handle) = OVERLAY_WINDOW.with(|slot| *slot.borrow()) {
+                        let _ = handle.update(cx, |view, window, cx| {
+                            view.finish(empty_result(), window, cx);
+                        });
+                    }
+                });
+            }
         })
         .detach();
     }
@@ -3832,6 +3958,8 @@ impl OverlayView {
     }
 
     /// 表格识别：把选区原图发给配置的视觉模型，识别完成后打开表格编辑窗口。
+    /// 工具栏已统一为「识别」，此方法保留给需要直接打开表格编辑器的调用方。
+    #[allow(dead_code)]
     fn run_table(&mut self, cx: &mut Context<Self>) {
         if self.busy() {
             return;
@@ -3890,6 +4018,109 @@ impl OverlayView {
         .detach();
     }
 
+    /// LaTeX 公式识别：用云服务的视觉模型取得源码后，打开可编辑的公式窗口。
+    /// 工具栏已统一为「识别」，此方法保留给需要直接打开公式窗口的调用方。
+    #[allow(dead_code)]
+    fn run_latex(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        let (px, w, h, stride) = match self.selection_pixels(cx) {
+            Ok(pixels) => pixels,
+            Err(e) => {
+                self.show_panel("失败", e, false, cx);
+                return;
+            }
+        };
+        self.show_panel("公式识别", "识别中，可能需要十几秒…".into(), true, cx);
+        let gen = self.result_seq;
+        let task = cx
+            .background_spawn(async move { crate::latex_api::recognize_latex(&px, w, h, stride) });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let source = this
+                .update(cx, |this, cx| -> Option<String> {
+                    if !should_accept_result(gen, this.result_seq) || !this.visible {
+                        return None;
+                    }
+                    match outcome {
+                        Ok(source) => {
+                            this.panel = None;
+                            cx.notify();
+                            Some(source)
+                        }
+                        Err(e) => {
+                            this.show_panel("公式识别失败", e.to_string(), false, cx);
+                            None
+                        }
+                    }
+                })
+                .ok()
+                .flatten();
+            if let Some(source) = source {
+                cx.update(|cx| {
+                    crate::latex_window::show_latex_window(source, cx);
+                    if let Some(handle) = OVERLAY_WINDOW.with(|slot| *slot.borrow()) {
+                        let _ = handle.update(cx, |view, window, cx| {
+                            view.finish(empty_result(), window, cx);
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 条码 / 二维码识别：完全在本机完成，不调用文字 OCR 模型或云服务。
+    fn run_barcode(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        let (px, w, h, stride) = match self.selection_pixels(cx) {
+            Ok(pixels) => pixels,
+            Err(e) => {
+                self.show_panel("失败", e, false, cx);
+                return;
+            }
+        };
+        self.show_panel("条码识别", "识别中…".into(), true, cx);
+        let gen = self.result_seq;
+        let task = cx.background_spawn(async move { crate::barcode::recognize(&px, w, h, stride) });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if !should_accept_result(gen, this.result_seq) || !this.visible {
+                    return;
+                }
+                match outcome {
+                    Ok(found) if found.is_empty() => this.show_panel(
+                        "条码识别",
+                        "未识别到条码。请完整框选条码并保留白边，放大原图后重试。".into(),
+                        false,
+                        cx,
+                    ),
+                    Ok(found) => {
+                        let body = found
+                            .iter()
+                            .map(|b| b.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let url = if found.len() == 1 {
+                            let text = found[0].text.trim();
+                            (text.starts_with("http://") || text.starts_with("https://"))
+                                .then(|| text.to_string())
+                        } else {
+                            None
+                        };
+                        this.show_panel_actions("条码识别", body, false, true, url, cx);
+                    }
+                    Err(e) => this.show_panel("条码识别失败", e.to_string(), false, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Pins the annotated crop to the screen and ends this capture: the pin
     /// window holds the pixels, so no file or clipboard export runs.
     fn pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3932,6 +4163,63 @@ impl OverlayView {
             return;
         }
         self.show_panel(COPIED_TITLE, body, false, cx);
+    }
+
+    /// 条码识别结果的「保存 TXT」：保存完整正文，不受面板里的局部选择影响。
+    fn save_panel_txt(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = self.panel.as_ref() else {
+            return;
+        };
+        if panel.busy || !panel.save_txt {
+            return;
+        }
+        let body = panel.body.to_string();
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let result = crate::config::screenshot_dir()
+            .map_err(|e| e.to_string())
+            .map(|dir| dir.join(format!("Barcode-{millis}.txt")))
+            .and_then(|path| {
+                std::fs::write(crate::config::extended_path(&path), body.as_bytes())
+                    .map(|_| path)
+                    .map_err(|e| e.to_string())
+            });
+        match result {
+            Ok(path) => self.show_panel(
+                "已保存",
+                crate::config::shell_path(&path).display().to_string(),
+                false,
+                cx,
+            ),
+            Err(e) => self.show_panel("保存失败", e, false, cx),
+        }
+    }
+
+    fn open_panel_url(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = self.panel.as_ref().and_then(|p| p.url.clone()) else {
+            return;
+        };
+        match crate::update::open_external_url(&url) {
+            Ok(()) => self.finish_from_panel(cx),
+            Err(e) => self.show_panel("打开链接失败", e.to_string(), false, cx),
+        }
+    }
+
+    /// 打开链接成功后结束本次截图；不能在实体 update 里再次更新同一窗口，
+    /// 因此把收尾交给下一帧的异步回调。
+    fn finish_from_panel(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |_this, cx| {
+            cx.update(|cx| {
+                if let Some(handle) = OVERLAY_WINDOW.with(|slot| *slot.borrow()) {
+                    let _ = handle.update(cx, |view, window, cx| {
+                        view.finish(empty_result(), window, cx);
+                    });
+                }
+            });
+        })
+        .detach();
     }
 
     /// Pixelated tiles plus the ids of the elements that produced them; an element
@@ -4858,7 +5146,7 @@ impl OverlayView {
                         .text_color(theme::primary_fg()),
                 )
                 .children(copyable.then(|| {
-                    div().flex().flex_row().justify_end().child(
+                    let row = div().flex().flex_row().justify_end().gap(px(8.)).child(
                         div()
                             .id("overlay-panel-copy")
                             .px(px(10.))
@@ -4877,7 +5165,55 @@ impl OverlayView {
                                 }),
                             )
                             .child("复制"),
-                    )
+                    );
+                    let row = if panel.save_txt {
+                        row.child(
+                            div()
+                                .id("overlay-panel-save")
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded_md()
+                                .text_size(px(12.))
+                                .text_color(theme::primary_fg())
+                                .bg(theme::active_background())
+                                .hover(|s| s.bg(theme::accent_hover()))
+                                .cursor(CursorStyle::PointingHand)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.save_panel_txt(cx);
+                                    }),
+                                )
+                                .child("保存 TXT"),
+                        )
+                    } else {
+                        row
+                    };
+                    if panel.url.is_some() {
+                        row.child(
+                            div()
+                                .id("overlay-panel-open")
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded_md()
+                                .text_size(px(12.))
+                                .text_color(theme::primary_fg())
+                                .bg(theme::active_background())
+                                .hover(|s| s.bg(theme::accent_hover()))
+                                .cursor(CursorStyle::PointingHand)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open_panel_url(cx);
+                                    }),
+                                )
+                                .child("打开链接"),
+                        )
+                    } else {
+                        row
+                    }
                 })),
         )
     }

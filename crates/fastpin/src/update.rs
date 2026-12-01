@@ -184,6 +184,31 @@ fn trusted_release_url(url: &str) -> bool {
     host == "github.com"
 }
 
+/// 打开条码识别结果里的网址。只接受完整的 http(s) URL，避免把条码内容里的
+/// 任意字符串交给 ShellExecute（例如 `file:` 协议）。
+pub fn open_external_url(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err(Error::new("只支持打开 http(s) 网址"));
+    }
+    let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+    let target: Vec<u16> = trimmed.encode_utf16().chain([0]).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as usize <= 32 {
+        return Err(Error::new("无法打开链接"));
+    }
+    Ok(())
+}
+
 pub fn open_release_page(url: &str) -> Result<()> {
     if !trusted_release_url(url) {
         return Err(Error::new("发布页地址不可信，已拒绝打开"));

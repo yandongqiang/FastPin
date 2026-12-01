@@ -35,9 +35,13 @@ pub const NUMBER: &str = "number";
 pub const UNDO: &str = "undo";
 pub const REDO: &str = "redo";
 pub const CLEAR: &str = "clear";
+/// 统一识别入口：先输出纯文本，再由识别结果窗口按需触发表格 / 公式 /
+/// Markdown / 翻译。保留老 id 作为别名，历史配置中的按钮不会失效。
 pub const OCR: &str = "ocr";
 pub const TRANSLATE: &str = "translate";
 pub const TABLE: &str = "table";
+pub const LATEX: &str = "latex";
+pub const BARCODE: &str = "barcode";
 pub const LONG_CAPTURE: &str = "longCapture";
 pub const PIN: &str = "pin";
 pub const SAVE: &str = "save";
@@ -89,7 +93,7 @@ pub const CUSTOMIZABLE: &[&str] = &[
     CLEAR,
     OCR,
     TRANSLATE,
-    TABLE,
+    BARCODE,
     LONG_CAPTURE,
     PIN,
     SAVE,
@@ -119,7 +123,7 @@ pub const PHASE1_ITEMS: &[&str] = &[
     CLEAR,
     OCR,
     TRANSLATE,
-    TABLE,
+    BARCODE,
     LONG_CAPTURE,
     PIN,
     SAVE,
@@ -285,6 +289,8 @@ pub const TOOLBAR_ICONS: &[&str] = &[
     "toolbar/ocr.svg",
     "toolbar/translate.svg",
     "toolbar/table.svg",
+    "toolbar/latex.svg",
+    "toolbar/barcode.svg",
     "toolbar/longCapture.svg",
     "toolbar/pin.svg",
     "toolbar/save.svg",
@@ -342,6 +348,8 @@ pub fn icon_path(id: &str) -> Option<&'static str> {
         OCR => "toolbar/ocr.svg",
         TRANSLATE => "toolbar/translate.svg",
         TABLE => "toolbar/table.svg",
+        LATEX => "toolbar/latex.svg",
+        BARCODE => "toolbar/barcode.svg",
         LONG_CAPTURE => "toolbar/longCapture.svg",
         PIN => "toolbar/pin.svg",
         SAVE => "toolbar/save.svg",
@@ -400,9 +408,10 @@ pub fn label(id: &str) -> &'static str {
         UNDO => "撤销",
         REDO => "重做",
         CLEAR => "清空",
-        OCR => "取字",
+        OCR | TABLE => "识别",
         TRANSLATE => "翻译",
-        TABLE => "表格识别",
+        LATEX => "识别",
+        BARCODE => "条码/二维码",
         LONG_CAPTURE => "长截图",
         PIN => "钉住",
         SAVE => "保存",
@@ -1274,6 +1283,18 @@ mod tests {
         for id in PHASE1_ITEMS {
             assert!(!label(id).is_empty(), "{id}");
         }
+    }
+
+    /// OCR / 表格 / 公式三个老 id 现在共享「识别」标签，且表格 / 公式
+    /// 不再作为独立工具栏按钮出现（它们移入识别结果窗口按需触发）。
+    #[test]
+    fn recognition_entries_share_one_label() {
+        assert_eq!(label(OCR), "识别");
+        assert_eq!(label(TABLE), "识别");
+        assert_eq!(label(LATEX), "识别");
+        assert!(!PHASE1_ITEMS.contains(&TABLE));
+        assert!(!PHASE1_ITEMS.contains(&LATEX));
+        assert!(PHASE1_ITEMS.contains(&OCR));
     }
 
     /// The settings page renders one checkbox per CUSTOMIZABLE id; a duplicate

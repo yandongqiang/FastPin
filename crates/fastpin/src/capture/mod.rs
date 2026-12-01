@@ -223,7 +223,7 @@ pub fn capture_for_action(
     ctx: &ID3D11DeviceContext,
     _shaders: &GpuShaders,
 ) -> Result<CapturedDesktop> {
-    let _restore = d3d::RestoreGpu(ctx);
+    let _restore = d3d::RestoreGpu::new(ctx);
     let PreparedCapture {
         gpu,
         monitors,
@@ -383,9 +383,28 @@ pub fn capture_for_action(
     }
     perf.mark("T4");
 
+    // TEMP-DIAG (remove): is the zero introduced before or by the tonemap blit?
+    {
+        let dc = texture_desc(&composite);
+        let n = gpu.sample_frame_nonzero(ctx, &composite).unwrap_or(usize::MAX);
+        crate::perf::log_diag(&format!(
+            "[diag] capture composite {}x{} fmt={:?} any_hdr={any_hdr} nonzero={n}",
+            dc.Width, dc.Height, dc.Format
+        ));
+    }
+
     // 最终 tonemap 作用于整张合成图，只能用一个白点；与 prepare_capture 中的
     // sdr_white 计算保持一致（目标 HDR 屏白点的最大值）。
     let sdr_display = gpu.to_sdr_bgra(ctx, &composite, sdr_white)?;
+    // TEMP-DIAG (remove): source texture handed to the overlay / OCR.
+    {
+        let d = texture_desc(&sdr_display);
+        let n = gpu.sample_frame_nonzero(ctx, &sdr_display).unwrap_or(usize::MAX);
+        crate::perf::log_diag(&format!(
+            "[diag] capture sdr_display {}x{} fmt={:?} usage={} bind={} nonzero={n}",
+            d.Width, d.Height, d.Format, d.Usage.0, d.BindFlags
+        ));
+    }
     perf.mark("T5");
 
     let generation = gpu.generation();
@@ -418,7 +437,7 @@ pub fn crop_sdr_bgra(
             cap.generation
         )));
     }
-    let _restore = d3d::RestoreGpu(ctx);
+    let _restore = d3d::RestoreGpu::new(ctx);
     cap.gpu.read_bgra_region(ctx, &cap.sdr_display, x, y, w, h)
 }
 
@@ -437,7 +456,7 @@ pub fn crop_live_frame(
     w: u32,
     h: u32,
 ) -> Result<(Vec<u8>, u32, u32, u32)> {
-    let _restore = d3d::RestoreGpu(ctx);
+    let _restore = d3d::RestoreGpu::new(ctx);
     let display = gpu.to_sdr_bgra(ctx, frame, sdr_white_nits)?;
     gpu.read_bgra_region(ctx, &display, x, y, w, h)
 }

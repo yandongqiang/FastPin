@@ -1,5 +1,6 @@
 //! Shared D3D11 helpers, GPU copies, HDR tonemap pass, staging readback.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::core::{Interface, PCSTR};
@@ -140,18 +141,57 @@ pub fn drop_gpu_resources() {
     *GPU_SHADERS.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
-pub struct RestoreGpu<'a>(pub &'a ID3D11DeviceContext);
+/// RAII guard for the shared (GPUI) immediate context. It saves the render
+/// target and PS SRV slot 0 it found, clears only those slots for the duration
+/// of the D3D work, and puts them back on drop. `ClearState()` used to be called
+/// here, which wiped shaders/viewports/samplers GPUI still believed were bound.
+pub struct RestoreGpu<'a> {
+    ctx: &'a ID3D11DeviceContext,
+    target: Option<ID3D11RenderTargetView>,
+    srv: Option<ID3D11ShaderResourceView>,
+}
+
+impl<'a> RestoreGpu<'a> {
+    pub fn new(ctx: &'a ID3D11DeviceContext) -> Self {
+        let mut target: Option<ID3D11RenderTargetView> = None;
+        let mut srv: Option<ID3D11ShaderResourceView> = None;
+        unsafe {
+            ctx.OMGetRenderTargets(Some(std::slice::from_mut(&mut target)), None);
+            ctx.PSGetShaderResources(0, Some(std::slice::from_mut(&mut srv)));
+        }
+        Self { ctx, target, srv }
+    }
+}
 
 impl Drop for RestoreGpu<'_> {
     fn drop(&mut self) {
         unsafe {
-            self.0
+            self.ctx
                 .PSSetShaderResources(0, Some(&[None::<ID3D11ShaderResourceView>]));
-            self.0.OMSetRenderTargets(None, None);
-            self.0.ClearState();
+            self.ctx.OMSetRenderTargets(None, None);
+            self.ctx.PSSetShaderResources(0, Some(&[self.srv.take()]));
+            self.ctx.OMSetRenderTargets(Some(&[self.target.take()]), None);
         }
     }
 }
+
+/// CPU-readable staging texture reused across readbacks. Recreated only when
+/// the requested region size (or format) changes.
+struct Staging {
+    tex: ID3D11Texture2D,
+    w: u32,
+    h: u32,
+    format: DXGI_FORMAT,
+    /// Raw `IUnknown` of the device this texture lives on. A staging texture can
+    /// only be copied into by a context on the same device, and that copy fails
+    /// silently, so a cached staging texture must never outlive its device.
+    device: usize,
+}
+
+// TEMP-DIAG (remove): one-shot device-identity log plus a 1 s throttle for the
+// independent readback path (it copies a whole 4K texture per run).
+static DIAG_DEVICE_LOGGED: AtomicBool = AtomicBool::new(false);
+static DIAG_INDEPENDENT_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 #[derive(Clone)]
 pub struct Gpu {
@@ -168,6 +208,9 @@ pub struct Gpu {
     /// a 16-byte buffer per capture per monitor was pure GPU allocation churn.
     /// Shared across clones; a device reset rebuilds `Gpu` with a fresh slot.
     cbuffer: Arc<Mutex<Option<windows::Win32::Graphics::Direct3D11::ID3D11Buffer>>>,
+    /// Private readback staging texture, cached by region size/format so the
+    /// mouse-move magnifier path does not allocate a texture per call.
+    staging: Arc<Mutex<Option<Staging>>>,
 }
 
 impl Gpu {
@@ -181,6 +224,7 @@ impl Gpu {
             ps_white_lift: shaders.ps_white_lift.clone(),
             sampler: shaders.sampler.clone(),
             cbuffer: Arc::new(Mutex::new(None)),
+            staging: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -279,6 +323,16 @@ impl Gpu {
             mode,
             sdr_white_nits,
         )?;
+        // TEMP-DIAG (remove): confirms which blit ran for this capture.
+        crate::perf::log_diag(&format!(
+            "[diag] to_sdr_bgra src={}x{} src_fmt={:?} hdr={hdr} mode={} -> dest {}x{}",
+            desc.Width,
+            desc.Height,
+            desc.Format,
+            if hdr { "tonemap" } else { "ps_copy" },
+            desc.Width,
+            desc.Height
+        ));
         Ok(dest)
     }
 
@@ -314,7 +368,7 @@ impl Gpu {
         mode: BlitMode,
         sdr_white: f32,
     ) -> Result<()> {
-        let _restore = RestoreGpu(ctx);
+        let _restore = RestoreGpu::new(ctx);
         let (dst_x, dst_y, w, h) = dest_rect;
         unsafe {
             let mut srv = None;
@@ -447,6 +501,102 @@ impl Gpu {
         dark_rows >= ROWS.saturating_sub(2)
     }
 
+    // TEMP-DIAG (remove): prove whether the device our resources live on is the
+    // same object as the one behind `ctx`. `CopySubresourceRegion` returns `()`
+    // and drops a cross-device copy silently, so this is the first thing to check
+    // when a readback comes back all zero. Logs once per process.
+    fn diag_log_device(&self, ctx: &ID3D11DeviceContext) {
+        if DIAG_DEVICE_LOGGED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let ctx_ptr = match unsafe { ctx.GetDevice() } {
+            Ok(dev) => dev.as_raw() as usize,
+            Err(_) => 0,
+        };
+        let self_ptr = self.device.as_raw() as usize;
+        let ctx_type = unsafe { ctx.GetType() };
+        crate::perf::log_diag(&format!(
+            "[diag] readback devices: ctx_dev=0x{ctx_ptr:x} self_dev=0x{self_ptr:x} same={} ctx_type={:?}",
+            ctx_ptr == self_ptr,
+            ctx_type
+        ));
+    }
+
+    // TEMP-DIAG (remove): independent readback on a throwaway staging texture
+    // created from `ctx`'s own device. Copies the whole texture with
+    // `CopyResource` (not a boxed `CopySubresourceRegion`) and counts nonzero
+    // bytes. If the cached-staging path returns zero while this returns nonzero,
+    // the copy is the culprit rather than a zeroed source texture. Throttled to
+    // once a second because it stages the full texture.
+    fn diag_independent_readback(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        src: &ID3D11Texture2D,
+    ) -> Option<usize> {
+        let desc = texture_desc(src);
+        if desc.Width == 0 || desc.Height == 0 {
+            return None;
+        }
+        {
+            let mut last = DIAG_INDEPENDENT_AT
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let now = std::time::Instant::now();
+            if let Some(prev) = *last {
+                if now.duration_since(prev) < std::time::Duration::from_secs(1) {
+                    return None;
+                }
+            }
+            *last = Some(now);
+        }
+        let device = unsafe { ctx.GetDevice() }.ok()?;
+        let bpp = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            8
+        } else {
+            4
+        };
+        let staging = create_texture(
+            &device,
+            desc.Width,
+            desc.Height,
+            desc.Format,
+            Default::default(),
+            D3D11_USAGE_STAGING,
+            D3D11_CPU_ACCESS_READ.0 as u32,
+        )
+        .ok()?;
+        unsafe {
+            ctx.CopyResource(&staging, src);
+            ctx.Flush();
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            if ctx
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .is_err()
+            {
+                return None;
+            }
+            let row_pitch = mapped.RowPitch as usize;
+            let size = mapped_bytes(mapped.RowPitch, desc.Height).unwrap_or(0);
+            let mut nonzero = 0usize;
+            if size != 0 && !mapped.pData.is_null() {
+                let slice = std::slice::from_raw_parts(mapped.pData as *const u8, size);
+                let tight = desc.Width as usize * bpp;
+                for row in 0..desc.Height as usize {
+                    let start = row * row_pitch;
+                    if start + tight > size {
+                        break;
+                    }
+                    nonzero += slice[start..start + tight]
+                        .iter()
+                        .filter(|&&b| b != 0)
+                        .count();
+                }
+            }
+            ctx.Unmap(&staging, 0);
+            Some(nonzero)
+        }
+    }
+
     fn read_raw_region(
         &self,
         ctx: &ID3D11DeviceContext,
@@ -457,6 +607,7 @@ impl Gpu {
         h: u32,
     ) -> Result<(Vec<u8>, u32, u32, u32)> {
         self.ensure_current()?;
+        self.diag_log_device(ctx);
         let desc = texture_desc(src);
         // 越界请求必须报错：静默裁剪会产出尺寸不符的图，调用方（尤其是长截图
         // 与显示器热插拔后的裁剪）无从知道画面缺了一块。image_budget 的其它
@@ -467,23 +618,87 @@ impl Gpu {
                 desc.Width, desc.Height
             )));
         }
-        let staging = match create_texture(
-            &self.device,
-            w,
-            h,
-            desc.Format,
-            Default::default(),
-            D3D11_USAGE_STAGING,
-            D3D11_CPU_ACCESS_READ.0 as u32,
-        ) {
-            Ok(tex) => tex,
-            Err(e) => {
-                self.note_failure();
-                return Err(e);
-            }
+        let bpp = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            8
+        } else {
+            4
         };
+        // Reuse one staging texture per region size/format: the magnifier reads
+        // a new rectangle on every mouse-move, and a per-call CreateTexture2D was
+        // GPU allocation churn. The guard is held across copy+map so concurrent
+        // readbacks cannot map the same staging texture.
+        let mut slot = self.staging.lock().unwrap_or_else(|p| p.into_inner());
+        let device_id = self.device.as_raw() as usize;
+        let stale = !matches!(
+            slot.as_ref(),
+            Some(s) if s.w == w && s.h == h && s.format == desc.Format && s.device == device_id
+        );
+        if stale {
+            let tex = match create_texture(
+                &self.device,
+                w,
+                h,
+                desc.Format,
+                Default::default(),
+                D3D11_USAGE_STAGING,
+                D3D11_CPU_ACCESS_READ.0 as u32,
+            ) {
+                Ok(tex) => tex,
+                Err(e) => {
+                    drop(slot);
+                    self.note_failure();
+                    return Err(e);
+                }
+            };
+            *slot = Some(Staging {
+                tex,
+                w,
+                h,
+                format: desc.Format,
+                device: device_id,
+            });
+        }
+        let staging = slot.as_ref().map(|s| s.tex.clone()).expect("staging");
+        // Only the requested crop rectangle is copied, not the whole 4K texture.
+        let (pixels, all_zero) =
+            self.copy_region_and_map(ctx, &staging, src, x, y, w, h, bpp)?;
+        if !all_zero {
+            return Ok((pixels, w, h, (w as usize * bpp) as u32));
+        }
+        // TEMP-DIAG (remove): first crop copy was all zero — record src identity.
+        crate::perf::log_diag(&format!(
+            "[diag] readback zero: region=({x},{y},{w},{h}) src={}x{} fmt={:?}",
+            desc.Width, desc.Height, desc.Format
+        ));
+        // TEMP-DIAG (remove): compare against an independent whole-texture
+        // readback on the context's own device.
+        if let Some(n) = self.diag_independent_readback(ctx, src) {
+            crate::perf::log_diag(&format!("[diag] independent readback nonzero={n}"));
+        }
+        // 共享上下文上区域拷贝偶尔落空（暂存纹理保持初始的全零）。Flush 后
+        // 重试一次；只重试一次，免得真正的全黑画面变成死循环。
+        let (pixels, retry_zero) = self.copy_region_and_map(ctx, &staging, src, x, y, w, h, bpp)?;
+        crate::perf::log_diag(&format!("[diag] readback retry zero={retry_zero}"));
+        Ok((pixels, w, h, (w as usize * bpp) as u32))
+    }
+
+    /// Copy one rectangle into `staging`, commit it, map it back and repack the
+    /// tightly packed rows (the mapped row pitch is 256-byte aligned). Returns
+    /// the pixels plus whether every byte was zero.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_region_and_map(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        staging: &ID3D11Texture2D,
+        src: &ID3D11Texture2D,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        bpp: usize,
+    ) -> Result<(Vec<u8>, bool)> {
         unsafe {
-            let box_ = D3D11_BOX {
+            let src_box = D3D11_BOX {
                 left: x,
                 top: y,
                 front: 0,
@@ -491,28 +706,37 @@ impl Gpu {
                 bottom: y + h,
                 back: 1,
             };
-            ctx.CopySubresourceRegion(&staging, 0, 0, 0, 0, src, 0, Some(&box_));
+            ctx.CopySubresourceRegion(staging, 0, 0, 0, 0, src, 0, Some(&src_box));
+            // 提交拷贝：不 Flush 时 Map 可能读到尚未写入的全零暂存纹理。
+            ctx.Flush();
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            if let Err(e) = ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) {
+            if let Err(e) = ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) {
                 self.note_failure();
                 return Err(e.into());
             }
-            let stride = mapped.RowPitch;
-            let size = match mapped_bytes(stride, h) {
+            let row_pitch = mapped.RowPitch as usize;
+            let size = match mapped_bytes(mapped.RowPitch, h) {
                 Ok(size) => size,
                 Err(e) => {
-                    ctx.Unmap(&staging, 0);
+                    ctx.Unmap(staging, 0);
                     return Err(e);
                 }
             };
             if size == 0 || mapped.pData.is_null() {
-                ctx.Unmap(&staging, 0);
+                ctx.Unmap(staging, 0);
                 return Err(Error::new("readback mapping is empty"));
             }
-            let slice = std::slice::from_raw_parts(mapped.pData as *const u8, size);
-            let pixels = slice.to_vec();
-            ctx.Unmap(&staging, 0);
-            Ok((pixels, w, h, stride))
+            let mapped_slice = std::slice::from_raw_parts(mapped.pData as *const u8, size);
+            let tight = w as usize * bpp;
+            let mut pixels = vec![0u8; tight * h as usize];
+            for row in 0..h as usize {
+                let start = row * row_pitch;
+                pixels[row * tight..(row + 1) * tight]
+                    .copy_from_slice(&mapped_slice[start..start + tight]);
+            }
+            ctx.Unmap(staging, 0);
+            let all_zero = pixels.iter().all(|&b| b == 0);
+            Ok((pixels, all_zero))
         }
     }
 
@@ -528,45 +752,31 @@ impl Gpu {
         if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
             return Err(Error::new("read_bgra expects a BGRA8 texture"));
         }
-        let staging = match create_texture(
-            &self.device,
-            desc.Width,
-            desc.Height,
-            desc.Format,
-            Default::default(),
-            D3D11_USAGE_STAGING,
-            D3D11_CPU_ACCESS_READ.0 as u32,
-        ) {
-            Ok(tex) => tex,
-            Err(e) => {
-                self.note_failure();
-                return Err(e);
-            }
-        };
-        unsafe {
-            ctx.CopyResource(&staging, src);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            if let Err(e) = ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) {
-                self.note_failure();
-                return Err(e.into());
-            }
-            let stride = mapped.RowPitch;
-            let size = match mapped_bytes(stride, desc.Height) {
-                Ok(size) => size,
-                Err(e) => {
-                    ctx.Unmap(&staging, 0);
-                    return Err(e);
-                }
-            };
-            if size == 0 || mapped.pData.is_null() {
-                ctx.Unmap(&staging, 0);
-                return Err(Error::new("readback mapping is empty"));
-            }
-            let slice = std::slice::from_raw_parts(mapped.pData as *const u8, size);
-            let pixels = slice.to_vec();
-            ctx.Unmap(&staging, 0);
-            Ok((pixels, desc.Width, desc.Height, stride))
+        self.read_raw_region(ctx, src, 0, 0, desc.Width, desc.Height)
+    }
+
+    /// 诊断用：从源帧抽 4 条整行横带统计非零字节，用来区分「源帧本身全是 0」
+    /// 与「区域拷贝把内容丢了」。4 行的读回量很小，且横跨整帧而不是只取角落。
+    pub fn sample_frame_nonzero(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        src: &ID3D11Texture2D,
+    ) -> Result<usize> {
+        let desc = texture_desc(src);
+        if desc.Width == 0 || desc.Height == 0 {
+            return Ok(0);
         }
+        let mut nonzero = 0;
+        for i in 0..4u32 {
+            let y = if desc.Height > 1 {
+                i * (desc.Height - 1) / 3
+            } else {
+                0
+            };
+            let (px, _, _, _) = self.read_raw_region(ctx, src, 0, y, desc.Width, 1)?;
+            nonzero += px.iter().filter(|&&b| b != 0).count();
+        }
+        Ok(nonzero)
     }
 
     /// One staging texture, one copy. Called per mouse-move for the magnifier and

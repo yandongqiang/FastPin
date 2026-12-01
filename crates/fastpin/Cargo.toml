@@ -18,6 +18,9 @@ path = "src/main.rs"
 # Lock-free publication of hotkey bindings to the WH_KEYBOARD_LL callback.
 arc-swap = "1"
 base64 = "0.22"
+# 本地二维码识别（rqrr 为纯 Rust，无模型文件、不联网），与 snow-shot 的
+# on-device QR 读取保持一致；一维 EAN/UPC 条码由 crate::barcode 自实现。
+rqrr = { version = "0.10", default-features = false }
 gpui-kit = { version = "=0.11.0", default-features = false, features = ["component", "assets"] }
 gpui-component = { version = "=0.11.0", default-features = false }
 raw-window-handle = "0.6"
@@ -87,6 +90,10 @@ windows = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Animation",
 ] }
+
+[dev-dependencies]
+# 只为条码测试生成 QR 练习图；运行时不需要编码器。
+qrcode = { version = "0.14", default-features = false }
 
 [build-dependencies]
 winres = "0.1"

@@ -407,6 +407,61 @@ impl Gpu {
                 BlitMode::Copy => &self.ps_copy,
             };
             ctx.PSSetShader(ps, None);
+            // GPUI 和我们共用这个 context，它画完一帧后会把自己的混合/深度状态
+            // 留在上面。最后一次若画的是 subpixel 文字，混合状态是双源
+            // SRC1_COLOR 且不写 alpha：我们的 ps_copy 没有第二个输出，结果就是
+            // 新建的全零目标纹理原封不动，整张 sdr_display 全零（diag.log 里
+            // composite nonzero 正常、sdr_display nonzero=0 正是这样）。
+            // 所以每次 blit 都显式设成不混合、全通道写、不做深度测试。
+            // GPUI 每次 draw 前都会通过 set_pipeline_state 重设这两项，不需要恢复。
+            {
+                use windows::Win32::Graphics::Direct3D11::{
+                    D3D11_BLEND_DESC, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO,
+                    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_ALWAYS,
+                    D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
+                    D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_STENCIL_DESC,
+                    D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_STENCIL_OP_KEEP,
+                };
+                let mut bd = D3D11_BLEND_DESC::default();
+                bd.RenderTarget[0].BlendEnable = false.into();
+                bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+                bd.RenderTarget[0].DestBlend = D3D11_BLEND_ZERO;
+                bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+                bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+                bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+                bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+                bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+                let mut blend = None;
+                if let Err(e) = self.device.CreateBlendState(&bd, Some(&mut blend)) {
+                    self.note_failure();
+                    return Err(e.into());
+                }
+                let blend = blend.ok_or_else(|| Error::new("blend state"))?;
+                let op = D3D11_DEPTH_STENCILOP_DESC {
+                    StencilFailOp: D3D11_STENCIL_OP_KEEP,
+                    StencilDepthFailOp: D3D11_STENCIL_OP_KEEP,
+                    StencilPassOp: D3D11_STENCIL_OP_KEEP,
+                    StencilFunc: D3D11_COMPARISON_ALWAYS,
+                };
+                let dd = D3D11_DEPTH_STENCIL_DESC {
+                    DepthEnable: false.into(),
+                    DepthWriteMask: D3D11_DEPTH_WRITE_MASK_ZERO,
+                    DepthFunc: D3D11_COMPARISON_ALWAYS,
+                    StencilEnable: false.into(),
+                    StencilReadMask: D3D11_DEFAULT_STENCIL_READ_MASK as u8,
+                    StencilWriteMask: D3D11_DEFAULT_STENCIL_WRITE_MASK as u8,
+                    FrontFace: op,
+                    BackFace: op,
+                };
+                let mut depth = None;
+                if let Err(e) = self.device.CreateDepthStencilState(&dd, Some(&mut depth)) {
+                    self.note_failure();
+                    return Err(e.into());
+                }
+                let depth = depth.ok_or_else(|| Error::new("depth state"))?;
+                ctx.OMSetBlendState(&blend, None, 0xFFFFFFFF);
+                ctx.OMSetDepthStencilState(&depth, 0);
+            }
             if !matches!(mode, BlitMode::Copy) {
                 // Reuse one dynamic cbuffer and just rewrite sdrWhite; the old
                 // path created (and destroyed) a buffer for every single blit.

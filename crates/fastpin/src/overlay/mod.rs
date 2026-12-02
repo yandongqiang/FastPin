@@ -2761,6 +2761,11 @@ impl OverlayView {
             "ocr px {w}x{h} stride={stride} bytes={} nonzero={nonzero}",
             px.len()
         ));
+        // 读回全零不可能是真实画面：ps_copy / ps_main 都会把 alpha 强制为 1。
+        // 全零只说明截图纹理本身没画进去，不要送进 OCR 显示“未识别到文字”。
+        if px.iter().all(|&b| b == 0) {
+            return Err("截图读取失败：读回的画面为空，请重新截图再试一次".to_string());
+        }
         Ok((px, w, h, stride))
     }
 

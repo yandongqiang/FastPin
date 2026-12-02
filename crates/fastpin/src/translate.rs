@@ -27,6 +27,14 @@ const VAULT_ACCOUNT: &str = "apiKey";
 
 const DEFAULT_SYSTEM_PROMPT: &str = "You are a translator. Output only the translation. Keep paragraph structure. Do not explain. Do not translate URLs, file paths, or code. Keep numbers and units.";
 
+/// 把 Markdown 译文交给文本翻译接口时追加的约束：只翻译可读文字，
+/// Markdown 语法本身（标题、列表、链接、代码块、数学公式）必须原样保留。
+const MARKDOWN_TRANSLATION_HINT: &str = "The input is Markdown. Preserve every Markdown construct and all syntax exactly (headings, lists, links, code fences, tables and $...$/$$...$$ math). Translate only human-readable text outside syntax and code.";
+
+/// 表格用语义 HTML 送文本翻译：`to_html` 带 rowspan/colspan，译文要原样
+/// 保留标签与属性，只翻译单元格文字，才能回灌 `from_html` 而不丢合并格。
+const HTML_TABLE_TRANSLATION_HINT: &str = "The input is an HTML table fragment. Translate only the text inside cells. Keep every tag, attribute, rowspan, colspan and the exact row/column structure. Never output a Markdown table or any commentary.";
+
 /// A cloud API resolved from settings plus its vault key. Every cloud feature
 /// (translation, OCR, table / LaTeX / Markdown) goes through this so a saved API
 /// record is used consistently and a plaintext key can never slip past the
@@ -130,11 +138,31 @@ pub fn recognition_api() -> Result<CloudApiConfig> {
 
 /// Blocking. Call it off the UI thread.
 pub fn translate(text: &str) -> Result<String> {
+    translate_with_hint(text, "")
+}
+
+/// 按 Markdown 原文的结构翻译，保留语法。Blocking，须在后台线程调用。
+pub fn translate_markdown(text: &str) -> Result<String> {
+    translate_with_hint(text, MARKDOWN_TRANSLATION_HINT)
+}
+
+/// 按 HTML 表格结构翻译，保留合并单元格。Blocking，须在后台线程调用。
+pub fn translate_html_table(text: &str) -> Result<String> {
+    translate_with_hint(text, HTML_TABLE_TRANSLATION_HINT)
+}
+
+fn translate_with_hint(text: &str, hint: &str) -> Result<String> {
     let cfg = translation_api()?;
+    let system = system_prompt(&cfg.prompt, &cfg.target_language);
+    let system = if hint.is_empty() {
+        system
+    } else {
+        format!("{system}\n{hint}")
+    };
     let body = serde_json::json!({
         "model": cfg.model,
         "messages": [
-            { "role": "system", "content": system_prompt(&cfg.prompt, &cfg.target_language) },
+            { "role": "system", "content": system },
             { "role": "user", "content": text },
         ],
         "temperature": 0.2,
@@ -939,6 +967,14 @@ mod tests {
             endpoint("  https://api.openai.com/v1/chat/completions  "),
             full
         );
+    }
+
+    #[test]
+    fn format_hints_keep_markdown_and_html_table_structure() {
+        assert!(MARKDOWN_TRANSLATION_HINT.contains("Markdown"));
+        assert!(MARKDOWN_TRANSLATION_HINT.contains("Preserve"));
+        assert!(HTML_TABLE_TRANSLATION_HINT.contains("HTML table"));
+        assert!(HTML_TABLE_TRANSLATION_HINT.contains("rowspan"));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     actions, canvas, div, point, prelude::*, px, size, App, BorderStyle, Bounds, Context,
@@ -26,6 +26,20 @@ const KEY_CONTEXT: &str = "TableWindow";
 const CELL_W: f32 = 120.0;
 const ROW_H: f32 = 28.0;
 const UNDO_LIMIT: usize = 100;
+/// 同一单元格内两次左键按下视为双击的宽松时间窗。
+const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// 判断这次按下是否是同一格的上一次点击后的补击。行列相同即可，不比较
+/// 像素坐标：鼠标轻抖不该让双击失效。
+fn is_repeat_click(
+    last: Option<(usize, usize, Instant)>,
+    cell: (usize, usize),
+    now: Instant,
+) -> bool {
+    last.is_some_and(|(row, col, at)| {
+        (row, col) == cell && now.duration_since(at) <= DOUBLE_CLICK_INTERVAL
+    })
+}
 /// 窗口里除表格外的高度：标题栏（gpui-component `TITLE_BAR_HEIGHT`）+ 工具栏 +
 /// 状态栏 + 表格容器的上下内边距。
 const CHROME_H: f32 = 34.0 + 46.0 + 38.0 + 32.0;
@@ -204,6 +218,8 @@ enum MenuAction {
 
 pub struct TableWindowView {
     focus_handle: FocusHandle,
+    /// 内嵌在识别结果窗口时不画标题栏，工具栏移到内容下方。
+    embedded: bool,
     /// 识别结果（重置目标）。
     baseline: TableDoc,
     doc: TableDoc,
@@ -212,6 +228,9 @@ pub struct TableWindowView {
     selection: Option<TableRange>,
     /// 拖选起点（格子坐标）。
     drag_anchor: Option<(usize, usize)>,
+    /// 上一次左键点击的单元格与时间。Windows 的双击像素容差只有几像素，
+    /// 手抖就会让 GPUI 的 click_count 退回 1；按「同一格 + 时间窗」兜底。
+    last_click: Option<(usize, usize, Instant)>,
     dragging: bool,
     /// 正在编辑的单元格锚点。
     editing: Option<(usize, usize)>,
@@ -224,6 +243,21 @@ pub struct TableWindowView {
 
 impl TableWindowView {
     fn new(cx: &mut Context<Self>, doc: TableDoc, input: Entity<InputState>) -> Self {
+        Self::build(cx, doc, input, false)
+    }
+
+    /// 识别结果窗口内嵌的表格编辑器：状态与编辑逻辑与独立窗口完全一致，
+    /// 只是不画标题栏、工具栏放在表格下方。
+    pub fn new_embedded(cx: &mut Context<Self>, doc: TableDoc, input: Entity<InputState>) -> Self {
+        Self::build(cx, doc, input, true)
+    }
+
+    fn build(
+        cx: &mut Context<Self>,
+        doc: TableDoc,
+        input: Entity<InputState>,
+        embedded: bool,
+    ) -> Self {
         cx.subscribe(&input, |this, _input, event, cx| {
             // 点击别处导致 Input 失焦时自动提交；Esc 取消会先清掉 editing，
             // 因此这里的 Blur 不会重复写入。
@@ -235,12 +269,14 @@ impl TableWindowView {
 
         Self {
             focus_handle: cx.focus_handle(),
+            embedded,
             baseline: doc.clone(),
             doc,
             undo: Vec::new(),
             redo: Vec::new(),
             selection: None,
             drag_anchor: None,
+            last_click: None,
             dragging: false,
             editing: None,
             input,
@@ -251,18 +287,30 @@ impl TableWindowView {
     }
 
     /// 载入新的识别结果：重置撤销栈、选区与编辑状态，基线同步更新。
-    fn replace_doc(&mut self, doc: TableDoc, cx: &mut Context<Self>) {
+    pub fn replace_doc(&mut self, doc: TableDoc, cx: &mut Context<Self>) {
         self.baseline = doc.clone();
         self.doc = doc;
         self.undo.clear();
         self.redo.clear();
         self.selection = None;
         self.drag_anchor = None;
+        self.last_click = None;
         self.dragging = false;
         self.editing = None;
         self.menu_pos = None;
         self.set_status("已载入新的识别结果。");
         cx.notify();
+    }
+
+    /// 识别结果窗口载入新截图时清空内嵌表格，避免旧的识别表格闪现。
+    pub fn clear_doc(&mut self, cx: &mut Context<Self>) {
+        let empty = TableDoc::new(1, 1, false).expect("1x1 表格始终有效");
+        self.replace_doc(empty, cx);
+    }
+
+    /// 供识别结果窗口翻译表格、导出时读取当前文档。
+    pub fn doc(&self) -> &TableDoc {
+        &self.doc
     }
 
     // ---- 编辑原语 ---------------------------------------------------------
@@ -432,7 +480,7 @@ impl TableWindowView {
 
     // ---- 剪贴板 / 导出 ----------------------------------------------------
 
-    fn copy(&mut self, cx: &mut Context<Self>) {
+    pub fn copy(&mut self, cx: &mut Context<Self>) {
         let tsv = table::to_tsv(&self.doc, self.selection);
         match crate::codec::set_clipboard_text(&tsv) {
             Ok(()) => self.set_status("已复制选区到剪贴板。"),
@@ -492,7 +540,7 @@ impl TableWindowView {
         Ok(dir.join(format!("Table-{millis}.{ext}")))
     }
 
-    fn save_xlsx(&mut self, cx: &mut Context<Self>) {
+    pub fn save_xlsx(&mut self, cx: &mut Context<Self>) {
         let Some(bytes) = table::to_xlsx(&self.doc) else {
             self.set_status("表格为空，无法导出。");
             cx.notify();
@@ -623,6 +671,7 @@ impl TableWindowView {
             {
                 self.select_cell(cell.0, cell.1, cx);
             }
+            self.last_click = None;
             self.menu_pos = Some(event.position);
             cx.notify();
             return;
@@ -638,12 +687,18 @@ impl TableWindowView {
         else {
             return;
         };
-        if event.click_count >= 2 {
+        // 原生 click_count 最快，但 Windows 的双击像素容差很小；再加一层
+        // 「同一格 + 时间窗」判断，轻抖鼠标也能稳定进入编辑。
+        let now = Instant::now();
+        let same_cell_again = is_repeat_click(self.last_click, (cell.0, cell.1), now);
+        self.last_click = None;
+        if event.click_count >= 2 || same_cell_again {
             self.begin_edit(cell.0, cell.1, window, cx);
             return;
         }
         self.select_cell(cell.0, cell.1, cx);
         self.drag_anchor = Some(cell);
+        self.last_click = Some((cell.0, cell.1, now));
         self.dragging = true;
     }
 
@@ -663,6 +718,10 @@ impl TableWindowView {
         ) else {
             return;
         };
+        // 已经拖动到别的格子就不是双击意图，避免拖选后下一次单击误入编辑。
+        if anchor != cell {
+            self.last_click = None;
+        }
         let range = TableRange::new(
             anchor.0.min(cell.0),
             anchor.1.min(cell.1),
@@ -740,7 +799,8 @@ impl TableWindowView {
             .items_center()
             .gap(px(6.))
             .bg(theme::surface_solid())
-            .border_b_1()
+            .when(self.embedded, |el| el.border_t_1())
+            .when(!self.embedded, |el| el.border_b_1())
             .border_color(theme::border());
 
         row = row
@@ -798,11 +858,15 @@ impl TableWindowView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.save_csv(cx)),
             ))
-            .child(tool_separator())
-            .child(tool_button("table-close", "关闭", true).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.on_close(&CloseTable, window, cx)),
-            ));
+            // 内嵌时由识别结果窗口负责关闭，避免出现两个「关闭」。
+            .when(!self.embedded, |row| {
+                row.child(tool_separator()).child(
+                    tool_button("table-close", "关闭", true).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.on_close(&CloseTable, window, cx)),
+                    ),
+                )
+            });
         row
     }
 
@@ -1096,6 +1160,17 @@ impl Focusable for TableWindowView {
 
 impl Render for TableWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 内嵌时表格占满剩余空间，操作按钮移到表格下方；独立窗口保持
+        // 标题栏 → 顶部工具栏 → 表格 → 状态栏的原布局。
+        let mut content: Vec<gpui::AnyElement> = Vec::new();
+        if self.embedded {
+            content.push(self.grid(cx).into_any_element());
+            content.push(self.toolbar(cx).into_any_element());
+        } else {
+            content.push(self.titlebar().into_any_element());
+            content.push(self.toolbar(cx).into_any_element());
+            content.push(self.grid(cx).into_any_element());
+        }
         div()
             .size_full()
             .flex()
@@ -1121,9 +1196,7 @@ impl Render for TableWindowView {
             .on_action(cx.listener(Self::on_down))
             .on_action(cx.listener(Self::on_left))
             .on_action(cx.listener(Self::on_right))
-            .child(self.titlebar())
-            .child(self.toolbar(cx))
-            .child(self.grid(cx))
+            .children(content)
             .child(self.footer())
             .children(self.context_menu(window, cx))
     }
@@ -1191,6 +1264,18 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         table::from_tsv(&tsv).unwrap()
+    }
+
+    #[test]
+    fn second_click_on_the_same_cell_is_a_double_click() {
+        let now = Instant::now();
+        let recent = now.checked_sub(Duration::from_millis(120)).unwrap();
+        assert!(is_repeat_click(Some((2, 3, recent)), (2, 3), now));
+        assert!(!is_repeat_click(Some((2, 3, recent)), (2, 4), now));
+        assert!(!is_repeat_click(None, (2, 3), now));
+
+        let stale = now.checked_sub(DOUBLE_CLICK_INTERVAL + Duration::from_millis(1));
+        assert!(!is_repeat_click(Some((2, 3, stale.unwrap())), (2, 3), now));
     }
 
     #[test]

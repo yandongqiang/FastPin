@@ -47,7 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::geom::{Point, Rect};
 use crate::overlay::annotate::{self, TextDraft, TextLayer};
-use crate::overlay::editor::{Element, PressKind, Shape, Tool};
+use crate::overlay::editor::{Element, Shape, Tool};
 use crate::overlay::theme;
 use crate::pin_edit;
 use crate::pin_snap::{
@@ -1722,12 +1722,13 @@ impl PinView {
             e.outline_color_open = false;
             e.session.shape_open = false;
             annotate::commit_text_draft(&mut e.session, &mut e.text);
-            match e.session.pointer_pressed(pt) {
-                PressKind::RequestText => {
-                    e.text = Some(TextDraft::new(pt));
+            let press = e.session.pointer_pressed(pt);
+            match TextDraft::for_press(&e.session, press, pt) {
+                Some(draft) => {
+                    e.text = Some(draft);
                     self.edit_down = None;
                 }
-                PressKind::Capture => self.edit_down = Some(pt),
+                None => self.edit_down = Some(pt),
             }
         }
         refresh_group(cx, group);
@@ -1763,7 +1764,12 @@ impl PinView {
         }
         let group = self.group();
         if let Some(edit) = pin_edit::edit_for_group(group) {
-            edit.borrow_mut().session.pointer_released();
+            // 以前这里丢掉了返回值：贴图里拖出气泡后不会进入文字输入。
+            let e = &mut *edit.borrow_mut();
+            let press = e.session.pointer_released();
+            if let Some(draft) = TextDraft::for_press(&e.session, press, Point { x: 0.0, y: 0.0 }) {
+                e.text = Some(draft);
+            }
         }
         refresh_group(cx, group);
         cx.notify();

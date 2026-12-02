@@ -59,7 +59,7 @@ use crate::overlay::annotate::{
     ToolbarModel,
 };
 use crate::overlay::composite::{CoverageRun, ElementRuns};
-use crate::overlay::editor::{Element, PressKind, Session, Tool};
+use crate::overlay::editor::{Element, Session, Tool};
 use crate::overlay::toolbar::PHASE1_ITEMS;
 use crate::perf::PerfSession;
 use crate::platform::WM_APP_READY_SENTINEL;
@@ -2127,13 +2127,13 @@ impl OverlayView {
             _ if !self.selection.contains(self.mouse) => {
                 self.down = false;
             }
-            _ => match self.editor.pointer_pressed(self.mouse) {
-                PressKind::RequestText => {
+            _ => {
+                let press = self.editor.pointer_pressed(self.mouse);
+                if let Some(draft) = TextDraft::for_press(&self.editor, press, self.mouse) {
                     self.down = false;
-                    self.text_edit = Some(TextDraft::new(self.mouse));
+                    self.text_edit = Some(draft);
                 }
-                PressKind::Capture => {}
-            },
+            }
         }
     }
 
@@ -2408,9 +2408,9 @@ impl OverlayView {
         self.down = false;
         if self.phase == Phase::Active {
             let press = self.editor.pointer_released();
-            if press == PressKind::RequestText {
-                // 对话气泡：拖出主体松开后进入文字输入。
-                self.text_edit = Some(TextDraft::new(self.mouse));
+            // 对话气泡：拖出主体松开后进入文字输入，输入框以该气泡为目标。
+            if let Some(draft) = TextDraft::for_press(&self.editor, press, self.mouse) {
+                self.text_edit = Some(draft);
             }
             return false;
         }
@@ -2507,7 +2507,10 @@ impl OverlayView {
     }
 
     fn cancel_action(&mut self, _: &CancelOverlay, window: &mut Window, cx: &mut Context<Self>) {
-        if self.text_edit.take().is_some() {
+        // 和 Snow Shot 一致：Esc 提交正在输入的文字并结束输入，而不是丢掉。
+        // 只结束输入，不顺带关闭覆盖层；再按一次 Esc 才取消截图。
+        if self.text_edit.is_some() {
+            self.commit_text_draft();
             cx.notify();
             return;
         }

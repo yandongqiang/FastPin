@@ -22,8 +22,9 @@ use gpui::{
 use crate::geom::{Point, Rect};
 use crate::overlay::composite::{element_coverage, spotlight_dim_mask, CoverageRun, ElementRuns};
 use crate::overlay::editor::{
-    badge_font_size, spotlight_dim_argb, ArrowEnds, ArrowHead, BadgeStyle, Element, LineStyle,
-    Session, Shape, SpotlightKind, TextFrame, Tool, TEXT_FONT_SIZE,
+    badge_font_size, element_text_argb, spotlight_dim_argb, text_argb, text_is_bubble, ArrowEnds,
+    ArrowHead, BadgeStyle, Element, LineStyle, PressKind, Session, Shape, SpotlightKind, TextFrame,
+    Tool, TEXT_FONT_SIZE,
 };
 use crate::overlay::{text_raster, theme, toolbar};
 
@@ -39,6 +40,11 @@ pub struct TextDraft {
     /// Byte range of the IME composition (未上屏) text inside `buf`; the next
     /// composition update or result replaces exactly this range.
     pub marked: Option<Range<usize>>,
+    /// 提交时写回的已有元素（刚拖出的气泡）；`None` 表示新建一段文字。
+    /// 目标跟着草稿走：草稿被丢弃，目标也一起消失，不会写进别的元素。
+    pub target: Option<u64>,
+    /// 草稿的文字颜色；`None` 用宿主传进 `TextLayer` 的描边色。
+    pub color: Option<u32>,
 }
 
 impl TextDraft {
@@ -47,6 +53,44 @@ impl TextDraft {
             pt,
             buf: String::new(),
             marked: None,
+            target: None,
+            color: None,
+        }
+    }
+
+    /// 以已有文字元素为目标的草稿：落在元素左上角（与提交后的绘制位置
+    /// 一致），颜色与提交后相同，避免填充气泡里输入时看不见字。
+    pub fn for_element(el: &Element) -> Self {
+        Self {
+            pt: Point {
+                x: el.bounds.x,
+                y: el.bounds.y,
+            },
+            target: Some(el.id),
+            color: Some(element_text_argb(el)),
+            ..Self::new(Point { x: 0.0, y: 0.0 })
+        }
+    }
+
+    /// 按一次按下 / 松开的结果打开输入框；不需要输入时返回 `None`。
+    /// 截图覆盖层和贴图共用，两边行为不再分叉。
+    pub fn for_press(session: &Session, press: PressKind, pt: Point) -> Option<Self> {
+        match press {
+            PressKind::Capture => None,
+            PressKind::RequestText => {
+                let mut draft = Self::new(pt);
+                draft.color = Some(text_argb(
+                    session.stroke_argb(),
+                    session.text_frame,
+                    session.fill_argb(),
+                ));
+                Some(draft)
+            }
+            PressKind::EditText(id) => session
+                .elements
+                .iter()
+                .find(|e| e.id == id)
+                .map(Self::for_element),
         }
     }
 
@@ -284,7 +328,7 @@ pub fn handle_outline_color_toolbar(
 pub fn commit_text_draft(session: &mut Session, text: &mut Option<TextDraft>) {
     if let Some(edit) = text.take() {
         // 对话气泡：先拖出主体，再把输入文字写回该元素；纯文字工具仍新建。
-        if let Some(id) = session.take_pending_text_target() {
+        if let Some(id) = edit.target {
             session.set_text(id, &edit.buf);
         } else {
             session.add_text(edit.pt, &edit.buf);
@@ -320,11 +364,12 @@ pub fn handle_props(session: &mut Session, id: &str) -> bool {
     if let Some(frame) = TextFrame::from_id(id) {
         // 气泡工具和文字工具共用这几个按钮 id；当前工具决定改哪一份默认值。
         // 气泡必须有主体，所以 None 不会写进 bubble_body。
+        // 两边各自只接受自己的选项：气泡必须有主体，文字工具没有云朵。
         if session.tool == Tool::SpeechBubble {
-            if frame != TextFrame::None {
+            if frame.is_bubble_body() {
                 session.bubble_body = frame;
             }
-        } else {
+        } else if frame.is_text_frame() {
             session.text_frame = frame;
         }
         return true;
@@ -382,12 +427,13 @@ pub fn prop_cells(tool: Tool, frame: TextFrame) -> Vec<toolbar::PropCell> {
         );
         cells.push(toolbar::PropCell::WidthSlider);
     } else if tool == Tool::Text {
-        // 文字边框：描边开关/填充/线宽/线型 + 无边框/矩形/椭圆/菱形/对话/思考。
+        // 文字边框：描边开关/填充/线宽/线型 + 无边框/矩形/椭圆/菱形。
+        // 气泡只在气泡工具里建，这里不再给对话/思考，避免同一种气泡两种存法。
         cells.push(Btn(toolbar::PROP_STROKE));
         cells.push(Btn(toolbar::PROP_FILL));
         cells.push(toolbar::PropCell::WidthSlider);
-        // 圆角只作用于矩形/对话气泡主体；其它边框形态拖动它没有效果，直接隐藏。
-        if matches!(frame, TextFrame::Rect | TextFrame::SpeechBubble) {
+        // 圆角只作用于矩形主体；其它边框形态拖动它没有效果，直接隐藏。
+        if frame == TextFrame::Rect {
             cells.push(toolbar::PropCell::CornerSlider);
         }
         cells.push(toolbar::PropCell::OutlineWidthSlider);
@@ -400,25 +446,15 @@ pub fn prop_cells(tool: Tool, frame: TextFrame) -> Vec<toolbar::PropCell> {
             ]
             .map(Btn),
         );
-        cells.extend(
-            [
-                toolbar::PROP_TEXT_NONE,
-                toolbar::PROP_TEXT_RECT,
-                toolbar::PROP_TEXT_ELLIPSE,
-                toolbar::PROP_TEXT_DIAMOND,
-                toolbar::PROP_TEXT_SPEECH,
-                toolbar::PROP_TEXT_THOUGHT,
-            ]
-            .map(Btn),
-        );
+        cells.extend(TextFrame::TEXT.map(|f| Btn(f.id())));
     } else if tool == Tool::SpeechBubble {
         // 对话气泡：描边/填充/线宽/线型 + 四种主体（矩形/椭圆/菱形/思考），尾巴可拖。
         // 只影响之后新建的气泡，已有气泡的形状不变。
         cells.push(Btn(toolbar::PROP_STROKE));
         cells.push(Btn(toolbar::PROP_FILL));
         cells.push(toolbar::PropCell::WidthSlider);
-        // 圆角只作用于矩形/对话气泡主体；其它边框形态拖动它没有效果，直接隐藏。
-        if matches!(frame, TextFrame::Rect | TextFrame::SpeechBubble) {
+        // 圆角只作用于矩形主体；其它边框形态拖动它没有效果，直接隐藏。
+        if frame == TextFrame::Rect {
             cells.push(toolbar::PropCell::CornerSlider);
         }
         cells.push(toolbar::PropCell::OutlineWidthSlider);
@@ -431,15 +467,7 @@ pub fn prop_cells(tool: Tool, frame: TextFrame) -> Vec<toolbar::PropCell> {
             ]
             .map(Btn),
         );
-        cells.extend(
-            [
-                toolbar::PROP_TEXT_RECT,
-                toolbar::PROP_TEXT_ELLIPSE,
-                toolbar::PROP_TEXT_DIAMOND,
-                toolbar::PROP_TEXT_THOUGHT,
-            ]
-            .map(Btn),
-        );
+        cells.extend(TextFrame::BUBBLE.map(|f| Btn(f.id())));
     } else if tool == Tool::Number {
         cells.extend(
             [
@@ -1130,7 +1158,7 @@ fn paint_bubble_tail_handles(window: &mut Window, marks: &[Element], offset: Poi
         else {
             continue;
         };
-        if *frame == TextFrame::None {
+        if !text_is_bubble(*frame, Some(t)) {
             continue;
         }
         for p in [t.tip, t.base1, t.base2] {
@@ -1304,7 +1332,7 @@ pub fn text_layer(layer: TextLayer<'_>) -> impl IntoElement {
                     .left(px(left))
                     .top(px(top))
                     .font_family(text_raster::FONT_FAMILY)
-                    .text_color(argb_color(el.stroke))
+                    .text_color(argb_color(element_text_argb(el)))
                     .text_size(size)
                     .child(text.clone())
                     .into_any_element(),
@@ -1342,7 +1370,7 @@ pub fn text_layer(layer: TextLayer<'_>) -> impl IntoElement {
                 .top(px(top))
                 .min_w(px(40.))
                 .font_family(text_raster::FONT_FAMILY)
-                .text_color(argb_color(stroke))
+                .text_color(argb_color(edit.color.unwrap_or(stroke)))
                 .text_size(size)
                 .occlude()
                 .child(format!("{}|", edit.buf))
@@ -1890,11 +1918,11 @@ mod tests {
             toolbar::PROP_TEXT_RECT,
             toolbar::PROP_TEXT_ELLIPSE,
             toolbar::PROP_TEXT_DIAMOND,
-            toolbar::PROP_TEXT_SPEECH,
-            toolbar::PROP_TEXT_THOUGHT,
         ] {
             assert!(text_cells.contains(&PropCell::Btn(id)), "{id}");
         }
+        // 文字工具不再提供气泡形态：气泡只由气泡工具创建。
+        assert!(!text_cells.contains(&PropCell::Btn(toolbar::PROP_TEXT_THOUGHT)));
         let bubble_cells = prop_cells(Tool::SpeechBubble, TextFrame::Rect);
         for id in [
             toolbar::PROP_TEXT_RECT,
@@ -1905,7 +1933,6 @@ mod tests {
             assert!(bubble_cells.contains(&PropCell::Btn(id)), "{id}");
         }
         assert!(!bubble_cells.contains(&PropCell::Btn(toolbar::PROP_TEXT_NONE)));
-        assert!(!bubble_cells.contains(&PropCell::Btn(toolbar::PROP_TEXT_SPEECH)));
     }
 
     #[test]
@@ -1923,6 +1950,11 @@ mod tests {
         // 气泡不能没有主体：None 按钮对 bubble_body 无效。
         assert!(handle_props(&mut s, toolbar::PROP_TEXT_NONE));
         assert_eq!(s.bubble_body, TextFrame::ThoughtBubble);
+        // 文字工具也不接受云朵主体。
+        s.tool = Tool::Text;
+        assert!(handle_props(&mut s, toolbar::PROP_TEXT_THOUGHT));
+        assert_eq!(s.text_frame, TextFrame::Diamond);
+        s.tool = Tool::SpeechBubble;
 
         let model = PropsModel {
             origin: (0.0, 0.0),
@@ -2046,13 +2078,8 @@ mod tests {
                 "text frame {frame:?}"
             );
         }
-        for frame in [TextFrame::Rect, TextFrame::SpeechBubble] {
-            assert!(
-                prop_cells(Tool::Text, frame).contains(&PropCell::CornerSlider),
-                "text frame {frame:?}"
-            );
-        }
-        // The bubble tool's body is never SpeechBubble; only Rect can round.
+        assert!(prop_cells(Tool::Text, TextFrame::Rect).contains(&PropCell::CornerSlider));
+        // Only a rectangular bubble body can round.
         assert!(prop_cells(Tool::SpeechBubble, TextFrame::Rect).contains(&PropCell::CornerSlider));
         for frame in [
             TextFrame::Ellipse,
@@ -2386,5 +2413,66 @@ mod tests {
             s.set_badge_size(toolbar::badge_radius_for_fraction(f));
             assert_eq!(s.badge_size, want);
         }
+    }
+
+    fn p(x: f64, y: f64) -> Point {
+        Point { x, y }
+    }
+
+    /// 拖出气泡 -> 输入框以该气泡为目标，落在主体左上角。
+    fn drag_bubble(s: &mut Session) -> (u64, Option<TextDraft>) {
+        s.tool = Tool::SpeechBubble;
+        s.pointer_pressed(p(10.0, 10.0));
+        s.pointer_moved(p(150.0, 70.0));
+        let press = s.pointer_released();
+        let id = s.elements.last().expect("bubble added").id;
+        (id, TextDraft::for_press(s, press, p(150.0, 70.0)))
+    }
+
+    #[test]
+    fn bubble_draft_targets_the_new_bubble_at_its_origin() {
+        let mut s = Session::new();
+        let (id, draft) = drag_bubble(&mut s);
+        let mut draft = draft.expect("bubble opens a text field");
+        assert_eq!(draft.target, Some(id));
+        assert_eq!((draft.pt.x, draft.pt.y), (10.0, 10.0));
+        draft.buf.push_str("你好");
+        let mut slot = Some(draft);
+        let before = s.elements.len();
+        commit_text_draft(&mut s, &mut slot);
+        assert_eq!(s.elements.len(), before, "text went into the bubble");
+        assert!(matches!(
+            &s.elements.last().unwrap().shape,
+            Shape::Text { text, .. } if text == "你好"
+        ));
+    }
+
+    /// 回归：以前丢弃气泡输入框（Esc / 右键 / 撤销）会留下 pending 目标，
+    /// 下一段普通文字被写进那个旧气泡并凭空消失。
+    #[test]
+    fn discarded_bubble_draft_does_not_capture_the_next_text() {
+        let mut s = Session::new();
+        let (bubble, draft) = drag_bubble(&mut s);
+        drop(draft); // 宿主丢弃输入框
+        s.tool = Tool::Text;
+        let press = s.pointer_pressed(p(300.0, 300.0));
+        let mut draft = TextDraft::for_press(&s, press, p(300.0, 300.0)).expect("text field");
+        assert_eq!(draft.target, None);
+        draft.buf.push_str("新文字");
+        let mut slot = Some(draft);
+        commit_text_draft(&mut s, &mut slot);
+        let last = s.elements.last().unwrap();
+        assert_ne!(last.id, bubble);
+        assert!(matches!(&last.shape, Shape::Text { text, .. } if text == "新文字"));
+    }
+
+    #[test]
+    fn filled_bubble_draft_uses_the_contrast_colour() {
+        let mut s = Session::new();
+        s.fill_enabled = true;
+        let (id, draft) = drag_bubble(&mut s);
+        let el = s.elements.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(draft.unwrap().color, Some(element_text_argb(el)));
+        assert_ne!(element_text_argb(el), el.fill.unwrap());
     }
 }

@@ -218,9 +218,17 @@ impl BadgeStyle {
     }
 }
 
-/// 文字标注是否带边框。`None` 是原先的纯文字；`Rect` / `Ellipse` / `Diamond`
-/// 把文字框成矩形 / 椭圆 / 菱形，复用元素的 `stroke` / `stroke_width` /
-/// `line_style` / `stroke_enabled` / `fill`，与图形工具的样式保持一致。
+/// 文字标注的主体形状，复用元素的 `stroke` / `stroke_width` / `line_style` /
+/// `stroke_enabled` / `fill`，与图形工具的样式保持一致。
+///
+/// 「是不是气泡」不由这里决定，而由 `Shape::Text::tail` 是否为 `Some` 决定
+/// （见 `text_is_bubble`）：
+/// - 文字工具：`None` / `Rect` / `Ellipse` / `Diamond`，`tail` 恒为 `None`；
+/// - 气泡工具：`Rect` / `Ellipse` / `Diamond` / `ThoughtBubble`，`tail` 恒为
+///   `Some`。`ThoughtBubble`（云朵主体）配圆点尾巴，其余主体配三角尾巴。
+///
+/// 以前还有一个 `SpeechBubble` 变体，和「`Rect` + 尾巴」是同一种东西的两种
+/// 存法，判断逻辑因此散落各处；现已删除，矩形对话气泡只有一种表示。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TextFrame {
     #[default]
@@ -228,21 +236,37 @@ pub enum TextFrame {
     Rect,
     Ellipse,
     Diamond,
-    /// 对话气泡：主体 + 指向对象的尾巴。
-    SpeechBubble,
-    /// 云朵/思考气泡：云朵主体 + 小圆点尾巴。
+    /// 云朵主体；只出现在气泡上，配小圆点尾巴。
     ThoughtBubble,
 }
 
 impl TextFrame {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::None,
         Self::Rect,
         Self::Ellipse,
         Self::Diamond,
-        Self::SpeechBubble,
         Self::ThoughtBubble,
     ];
+    /// 文字工具样式条上的边框选项。
+    pub const TEXT: [Self; 4] = [Self::None, Self::Rect, Self::Ellipse, Self::Diamond];
+    /// 气泡工具样式条上的主体选项。
+    pub const BUBBLE: [Self; 4] = [
+        Self::Rect,
+        Self::Ellipse,
+        Self::Diamond,
+        Self::ThoughtBubble,
+    ];
+
+    /// 文字工具可用的边框。
+    pub fn is_text_frame(self) -> bool {
+        Self::TEXT.contains(&self)
+    }
+
+    /// 气泡工具可用的主体。
+    pub fn is_bubble_body(self) -> bool {
+        Self::BUBBLE.contains(&self)
+    }
 
     pub fn id(self) -> &'static str {
         match self {
@@ -250,7 +274,6 @@ impl TextFrame {
             Self::Rect => super::toolbar::PROP_TEXT_RECT,
             Self::Ellipse => super::toolbar::PROP_TEXT_ELLIPSE,
             Self::Diamond => super::toolbar::PROP_TEXT_DIAMOND,
-            Self::SpeechBubble => super::toolbar::PROP_TEXT_SPEECH,
             Self::ThoughtBubble => super::toolbar::PROP_TEXT_THOUGHT,
         }
     }
@@ -261,7 +284,6 @@ impl TextFrame {
             super::toolbar::PROP_TEXT_RECT => Self::Rect,
             super::toolbar::PROP_TEXT_ELLIPSE => Self::Ellipse,
             super::toolbar::PROP_TEXT_DIAMOND => Self::Diamond,
-            super::toolbar::PROP_TEXT_SPEECH => Self::SpeechBubble,
             super::toolbar::PROP_TEXT_THOUGHT => Self::ThoughtBubble,
             _ => return None,
         })
@@ -273,13 +295,37 @@ impl TextFrame {
             Self::Rect => "矩形边框",
             Self::Ellipse => "椭圆边框",
             Self::Diamond => "菱形边框",
-            Self::SpeechBubble => "对话气泡",
             Self::ThoughtBubble => "云朵气泡",
         }
     }
+}
 
-    pub fn is_bubble(self) -> bool {
-        matches!(self, Self::SpeechBubble | Self::ThoughtBubble)
+/// 文字元素是不是气泡：带尾巴且有主体。`frame == None` 却带尾巴的数据不该
+/// 出现；万一出现也按纯文字处理，不画尾巴、不露手柄。
+pub fn text_is_bubble(frame: TextFrame, tail: Option<&BubbleTail>) -> bool {
+    tail.is_some() && frame != TextFrame::None
+}
+
+/// 文字的实际绘制颜色。带框且开了填充时，填充色和描边色是同一个颜色
+/// （`Session::fill_argb`），直接用描边色画字会和底色融在一起看不见；
+/// 这时按填充亮度取黑或白，透明度沿用描边色。
+pub fn text_argb(stroke: u32, frame: TextFrame, fill: Option<u32>) -> u32 {
+    let Some(fill) = fill.filter(|_| frame != TextFrame::None) else {
+        return stroke;
+    };
+    let r = ((fill >> 16) & 0xFF) as f64;
+    let g = ((fill >> 8) & 0xFF) as f64;
+    let b = (fill & 0xFF) as f64;
+    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    let rgb = if luma > 150.0 { 0x00_0000 } else { 0xFF_FFFF };
+    (stroke & 0xFF00_0000) | rgb
+}
+
+/// 某个文字元素当前应该用的文字颜色。
+pub fn element_text_argb(el: &Element) -> u32 {
+    match &el.shape {
+        Shape::Text { frame, .. } => text_argb(el.stroke, *frame, el.fill),
+        _ => el.stroke,
     }
 }
 
@@ -320,7 +366,7 @@ impl BubbleTail {
         let ry = (bounds.height * 0.5).max(1.0);
         let (base1, base2) = match frame {
             // 矩形/对话气泡：维持原来的 x=0.20W / 0.36W，中点正对尖端。
-            TextFrame::Rect | TextFrame::SpeechBubble | TextFrame::None => (
+            TextFrame::Rect | TextFrame::None => (
                 Point {
                     x: bounds.x + bounds.width * 0.20,
                     y,
@@ -598,7 +644,8 @@ impl Element {
                 // 陈旧数据可能同时带着 tail 和 frame=None；预览不画尾巴，
                 // 命中检测也不能把看不见的手柄暴露出来。
                 self.bounds.contains(p)
-                    || (*frame != TextFrame::None && tail.is_some_and(|t| tail_hit(t, p, 8.0)))
+                    || (text_is_bubble(*frame, tail.as_ref())
+                        && tail.is_some_and(|t| tail_hit(t, p, 8.0)))
             }
             _ => self.bounds.contains(p),
         }
@@ -617,7 +664,7 @@ pub fn tail_drag_at(el: &Element, p: Point, tol: f64) -> Option<BubbleDrag> {
     else {
         return None;
     };
-    if *frame == TextFrame::None {
+    if !text_is_bubble(*frame, Some(t)) {
         return None;
     }
     if (p.x - t.tip.x).hypot(p.y - t.tip.y) <= tol {
@@ -880,7 +927,12 @@ impl Tool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PressKind {
     Capture,
+    /// 在点击处新建一段文字。
     RequestText,
+    /// 刚拖出的气泡：宿主打开一个以该元素为目标的输入框，提交时写回
+    /// 这个元素。目标 id 跟着输入框（`TextDraft::target`）走，输入框被
+    /// Esc / 右键 / 撤销丢掉时目标也一起丢掉，不会残留到下一段文字。
+    EditText(u64),
 }
 
 /// 选中状态下拖动的气泡尾巴控制点。
@@ -913,8 +965,6 @@ pub struct Session {
     move_dy: f64,
     /// 当前正在拖动的气泡尾巴控制点（与整体移动互斥）。
     pub bubble_drag: Option<BubbleDrag>,
-    /// 刚创建的可填写文字元素 id；`commit_text_draft` 据此更新而不是新建。
-    pending_text_target: Option<u64>,
     /// Defaults for new elements, snapshotted from settings when the session
     /// starts so a mid-capture settings edit cannot change the tool under the
     /// user's hand.
@@ -976,7 +1026,6 @@ impl Session {
             move_dx: 0.0,
             move_dy: 0.0,
             bubble_drag: None,
-            pending_text_target: None,
             stroke: ann.stroke_argb(),
             line_style: LineStyle::Solid,
             shape_open: false,
@@ -1212,7 +1261,7 @@ impl Session {
                 }
             }
         }
-        let mut request_text = false;
+        let mut edit_text = None;
         if let Some(mut draft) = self.draft.take() {
             finalize_path_arrow(&mut draft);
             let tiny = draft.bounds.width < MIN_KEEP
@@ -1220,7 +1269,7 @@ impl Session {
                 && !draft.has_path();
             if !tiny {
                 let is_badge = matches!(draft.shape, Shape::Badge { .. });
-                let is_speech =
+                let is_bubble =
                     matches!(draft.shape, Shape::Text { .. }) && self.tool == Tool::SpeechBubble;
                 let id = draft.id;
                 crate::perf::log_diag(&format!(
@@ -1235,10 +1284,9 @@ impl Session {
                 if is_badge {
                     self.renumber_badges();
                 }
-                // 拖出主体后松开：像 SnowShot 一样进入文字输入，文字提交给这个元素。
-                if is_speech {
-                    self.pending_text_target = Some(id);
-                    request_text = true;
+                // 拖出主体后松开：像 Snow Shot 一样进入文字输入，文字提交给这个元素。
+                if is_bubble {
+                    edit_text = Some(id);
                 }
             } else {
                 crate::perf::log_diag(&format!(
@@ -1249,10 +1297,9 @@ impl Session {
         } else {
             crate::perf::log_diag("pointer_released: no draft to commit");
         }
-        if request_text {
-            PressKind::RequestText
-        } else {
-            PressKind::Capture
+        match edit_text {
+            Some(id) => PressKind::EditText(id),
+            None => PressKind::Capture,
         }
     }
 
@@ -1277,10 +1324,13 @@ impl Session {
             (trimmed.chars().count() as f64 * 12.0).max(40.0),
             28.0,
         );
-        let frame = self.text_frame;
-        let tail = frame
-            .is_bubble()
-            .then(|| BubbleTail::default_for_frame(bounds, frame));
+        // 文字工具只建纯文字 / 带框文字，从不带尾巴；气泡只由气泡工具创建。
+        let frame = if self.text_frame.is_text_frame() {
+            self.text_frame
+        } else {
+            TextFrame::None
+        };
+        let tail = None;
         let el = Element {
             id: self.alloc_id(),
             bounds,
@@ -1334,12 +1384,6 @@ impl Session {
         self.draft = None;
         self.dragging = false;
         self.bubble_drag = None;
-        self.pending_text_target = None;
-    }
-
-    /// 取出“刚创建、等待输入文字”的目标元素 id。
-    pub fn take_pending_text_target(&mut self) -> Option<u64> {
-        self.pending_text_target.take()
     }
 
     /// Next free badge number: badges are numbered 1..n in document order.
@@ -2005,7 +2049,7 @@ mod tests {
             shape: Shape::Text {
                 text: "hi".to_string(),
                 font_size: 20.0,
-                frame: TextFrame::SpeechBubble,
+                frame: TextFrame::Rect,
                 tail: Some(tail),
                 corner_radius: DEFAULT_CORNER_RADIUS,
                 outline_width: 0.0,
@@ -2046,7 +2090,7 @@ mod tests {
             shape: Shape::Text {
                 text: "hi".to_string(),
                 font_size: 20.0,
-                frame: TextFrame::SpeechBubble,
+                frame: TextFrame::Rect,
                 tail: Some(tail),
                 corner_radius: DEFAULT_CORNER_RADIUS,
                 outline_width: 0.0,
@@ -2668,7 +2712,7 @@ mod tests {
     #[test]
     fn text_frame_ids_roundtrip_including_diamond() {
         use crate::overlay::toolbar;
-        assert_eq!(TextFrame::ALL.len(), 6);
+        assert_eq!(TextFrame::ALL.len(), 5);
         for frame in TextFrame::ALL {
             assert_eq!(TextFrame::from_id(frame.id()), Some(frame), "{frame:?}");
             assert!(!frame.label().is_empty());
@@ -2677,8 +2721,10 @@ mod tests {
             TextFrame::from_id(toolbar::PROP_TEXT_DIAMOND),
             Some(TextFrame::Diamond)
         );
-        // 菱形是普通边框，不会默认带尾巴。
-        assert!(!TextFrame::Diamond.is_bubble());
+        // 菱形既能当文字边框，也能当气泡主体；云朵只用于气泡。
+        assert!(TextFrame::Diamond.is_text_frame() && TextFrame::Diamond.is_bubble_body());
+        assert!(!TextFrame::ThoughtBubble.is_text_frame());
+        assert!(!TextFrame::None.is_bubble_body());
     }
 
     #[test]
@@ -2870,5 +2916,54 @@ mod tests {
             }
             other => panic!("expected text, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn dragged_bubble_asks_to_edit_that_element() {
+        let mut s = Session::new();
+        s.tool = Tool::SpeechBubble;
+        s.pointer_pressed(pt(10.0, 10.0));
+        s.pointer_moved(pt(120.0, 60.0));
+        let press = s.pointer_released();
+        let id = s.elements.last().expect("bubble added").id;
+        assert_eq!(press, PressKind::EditText(id));
+        // 其他图形松开不要求输入。
+        s.tool = Tool::Rect;
+        s.pointer_pressed(pt(200.0, 10.0));
+        s.pointer_moved(pt(260.0, 60.0));
+        assert_eq!(s.pointer_released(), PressKind::Capture);
+    }
+
+    #[test]
+    fn text_tool_never_creates_a_tail() {
+        let mut s = Session::new();
+        s.tool = Tool::Text;
+        for frame in TextFrame::ALL {
+            s.text_frame = frame;
+            s.add_text(pt(10.0, 10.0), "hi");
+            match &s.elements.last().expect("text added").shape {
+                Shape::Text { frame: f, tail, .. } => {
+                    assert!(tail.is_none(), "{frame:?}");
+                    assert!(f.is_text_frame(), "{frame:?} -> {f:?}");
+                }
+                other => panic!("expected text, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn filled_frame_text_picks_a_contrasting_colour() {
+        let red = 0xFFE5_3935;
+        let yellow = 0x80FF_EB3B;
+        // 无填充 / 纯文字：保持描边色。
+        assert_eq!(text_argb(red, TextFrame::Rect, None), red);
+        assert_eq!(text_argb(red, TextFrame::None, Some(red)), red);
+        // 深色填充配白字，浅色填充配黑字，透明度沿用描边。
+        assert_eq!(text_argb(red, TextFrame::Rect, Some(red)), 0xFFFF_FFFF);
+        assert_eq!(
+            text_argb(yellow, TextFrame::Ellipse, Some(yellow)),
+            0x8000_0000
+        );
+        assert_ne!(text_argb(red, TextFrame::Rect, Some(red)), red);
     }
 }

@@ -137,7 +137,7 @@ fn draw_element(buf: &mut Bgra<'_>, el: &Element) {
                 el.bounds,
                 text,
                 *font_size,
-                el.stroke,
+                crate::overlay::editor::element_text_argb(el),
                 *outline_width,
                 *outline_color,
             );
@@ -392,10 +392,6 @@ pub fn element_coverage(el: &Element) -> ElementCoverage {
             ..
         } => text_frame_coverage(el, TextFrame::Diamond),
         Shape::Text {
-            frame: TextFrame::SpeechBubble,
-            ..
-        } => text_frame_coverage(el, TextFrame::SpeechBubble),
-        Shape::Text {
             frame: TextFrame::ThoughtBubble,
             ..
         } => text_frame_coverage(el, TextFrame::ThoughtBubble),
@@ -416,22 +412,22 @@ fn text_frame_coverage(el: &Element, frame: TextFrame) -> ElementCoverage {
         } => (*tail, *corner_radius),
         _ => (None, 0.0),
     };
-    // 圆角只作用于矩形/对话气泡主体；椭圆/菱形/思考气泡保持原样。
-    let rounded = matches!(frame, TextFrame::Rect | TextFrame::SpeechBubble) && corner_radius > 0.0;
+    // 圆角只作用于矩形主体（含矩形气泡）；椭圆/菱形/云朵保持原样。
+    let rounded = frame == TextFrame::Rect && corner_radius > 0.0;
     let rounded_pts = if rounded {
         rounded_rect_points(el.bounds, corner_radius)
     } else {
         Vec::new()
     };
     let body_outline = match frame {
-        TextFrame::Rect | TextFrame::SpeechBubble if rounded => {
+        TextFrame::Rect if rounded => {
             let mut pts = rounded_pts.clone();
             if let Some(first) = pts.first().copied() {
                 pts.push(first); // 闭合描边，和 rect_outline_points 一致
             }
             pts
         }
-        TextFrame::Rect | TextFrame::SpeechBubble => rect_outline_points(el.bounds).to_vec(),
+        TextFrame::Rect => rect_outline_points(el.bounds).to_vec(),
         TextFrame::Ellipse => ellipse_ring(el.bounds, 96),
         TextFrame::Diamond => {
             let mut pts = diamond_points(el.bounds);
@@ -445,8 +441,8 @@ fn text_frame_coverage(el: &Element, frame: TextFrame) -> ElementCoverage {
         TextFrame::None => Vec::new(),
     };
     let body_fill = match frame {
-        TextFrame::Rect | TextFrame::SpeechBubble if rounded => polygon_fill_mask(&rounded_pts),
-        TextFrame::Rect | TextFrame::SpeechBubble => rect_fill_mask(el.bounds),
+        TextFrame::Rect if rounded => polygon_fill_mask(&rounded_pts),
+        TextFrame::Rect => rect_fill_mask(el.bounds),
         TextFrame::Ellipse => ellipse_fill_mask(el.bounds),
         TextFrame::Diamond => polygon_fill_mask(&diamond_points(el.bounds)),
         TextFrame::ThoughtBubble => polygon_fill_mask(&cloud_bubble_points(el.bounds)),
@@ -462,7 +458,7 @@ fn text_frame_coverage(el: &Element, frame: TextFrame) -> ElementCoverage {
 
     // 陈旧数据可能让 frame=None 的元素也带着 tail；预览不会画它，
     // coverage 也不能在主体之外多画出尾巴。
-    let tail = if frame == TextFrame::None { None } else { tail };
+    let tail = tail.filter(|t| crate::overlay::editor::text_is_bubble(frame, Some(t)));
     if let Some(t) = tail {
         if frame != TextFrame::ThoughtBubble {
             // 对话（含矩形/椭圆/菱形主体的气泡）：三角尾巴；主体和尾巴共用颜色/线型。
@@ -472,11 +468,13 @@ fn text_frame_coverage(el: &Element, frame: TextFrame) -> ElementCoverage {
             if el.stroke_enabled {
                 stroke = merge_opt(
                     stroke,
+                    // 只描两条腰（base1 -> tip -> base2），不描底边：底边落在
+                    // 主体里面，描出来就是横在尾巴根部的一道线。
                     styled_mask(
-                        &[t.base1, t.base2, t.tip, t.base1],
+                        &[t.base1, t.tip, t.base2],
                         el.stroke_width,
                         LineStyle::Solid,
-                        true,
+                        false,
                     ),
                 );
             }
@@ -2768,7 +2766,7 @@ mod tests {
             shape: Shape::Text {
                 text: String::new(),
                 font_size: 16.0,
-                frame: TextFrame::SpeechBubble,
+                frame: TextFrame::Rect,
                 tail: Some(tail),
                 corner_radius: 0.0,
                 outline_width: 0.0,
@@ -2844,10 +2842,6 @@ mod tests {
         }
         let cases = [
             (TextFrame::Rect, rect_outline_points(bounds).to_vec()),
-            (
-                TextFrame::SpeechBubble,
-                rect_outline_points(bounds).to_vec(),
-            ),
             (TextFrame::Ellipse, ellipse_ring(bounds, 96)),
             (TextFrame::Diamond, diamond),
             (TextFrame::ThoughtBubble, cloud_bubble_points(bounds)),

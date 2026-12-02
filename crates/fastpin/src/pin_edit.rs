@@ -80,7 +80,9 @@ pub struct GroupEdit {
 
 impl GroupEdit {
     fn commit_drafts(&mut self) {
-        self.session.pointer_released();
+        // 这里是在提交「当前所有草稿」：即使刚松开的是气泡，也只落下空主体，
+        // 不在提交路径里再开新的输入框。
+        let _ = self.session.pointer_released();
         annotate::commit_text_draft(&mut self.session, &mut self.text);
     }
 

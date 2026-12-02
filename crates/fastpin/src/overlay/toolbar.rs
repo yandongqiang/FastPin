@@ -70,8 +70,7 @@ pub const PROP_TEXT_NONE: &str = "propTextNone";
 pub const PROP_TEXT_RECT: &str = "propTextRect";
 pub const PROP_TEXT_ELLIPSE: &str = "propTextEllipse";
 pub const PROP_TEXT_DIAMOND: &str = "propTextDiamond";
-/// 对话 / 思考气泡。
-pub const PROP_TEXT_SPEECH: &str = "propTextSpeech";
+/// 云朵（思考）气泡主体，只出现在气泡工具里。
 pub const PROP_TEXT_THOUGHT: &str = "propTextThought";
 /// 文字轮廓颜色按钮：弹出第二个色板，只写 `Session.text_outline_color`。
 pub const PROP_TEXT_OUTLINE_COLOR: &str = "propTextOutlineColor";
@@ -416,8 +415,7 @@ pub fn icon_path(id: &str) -> Option<&'static str> {
         PROP_TEXT_RECT => "toolbar/rect.svg",
         PROP_TEXT_ELLIPSE => "toolbar/ellipse.svg",
         PROP_TEXT_DIAMOND => "toolbar/diamond.svg",
-        PROP_TEXT_SPEECH => "toolbar/text.svg",
-        PROP_TEXT_THOUGHT => "toolbar/text.svg",
+        PROP_TEXT_THOUGHT => "toolbar/lineCloud.svg",
         PROP_TEXT_OUTLINE_COLOR => "toolbar/propStroke.svg",
         _ => return None,
     })
@@ -487,7 +485,6 @@ pub fn label(id: &str) -> &'static str {
         PROP_TEXT_RECT => "矩形边框（仅新建生效）",
         PROP_TEXT_ELLIPSE => "椭圆边框（仅新建生效）",
         PROP_TEXT_DIAMOND => "菱形边框（仅新建生效）",
-        PROP_TEXT_SPEECH => "对话气泡（仅新建生效）",
         PROP_TEXT_THOUGHT => "云朵气泡（仅新建生效）",
         PROP_TEXT_OUTLINE_COLOR => "文字轮廓颜色（仅新建生效）",
         _ => "",

@@ -648,6 +648,7 @@ impl Render for PinToolbar {
                         badge_style: e.session.badge_style,
                         badge_size: e.session.badge_size,
                         spotlight_kind: e.session.spotlight_kind,
+                        text_frame: e.session.text_frame,
                     })
                 }
             };

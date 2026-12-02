@@ -26,19 +26,25 @@ const KEY_CONTEXT: &str = "TableWindow";
 const CELL_W: f32 = 120.0;
 const ROW_H: f32 = 28.0;
 const UNDO_LIMIT: usize = 100;
-/// 同一单元格内两次左键按下视为双击的宽松时间窗。
+/// 两次左键按下视为双击的宽松时间窗。
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+/// Windows 原生双击只有几像素容差；轻抖就可能跨过单元格边界。这里用自己的
+/// 容差，并按第一次落点所在的单元格编辑，避免「点了却跑到相邻格」。
+const DOUBLE_CLICK_SLOP: f32 = 12.0;
 
-/// 判断这次按下是否是同一格的上一次点击后的补击。行列相同即可，不比较
-/// 像素坐标：鼠标轻抖不该让双击失效。
-fn is_repeat_click(
-    last: Option<(usize, usize, Instant)>,
-    cell: (usize, usize),
+/// 这次按下是否是上次点击后的补击。命中时返回第一次点击的单元格。
+fn repeated_click_cell(
+    last: Option<(gpui::Point<Pixels>, (usize, usize), Instant)>,
+    position: gpui::Point<Pixels>,
     now: Instant,
-) -> bool {
-    last.is_some_and(|(row, col, at)| {
-        (row, col) == cell && now.duration_since(at) <= DOUBLE_CLICK_INTERVAL
-    })
+) -> Option<(usize, usize)> {
+    let (at_position, cell, at) = last?;
+    if now.duration_since(at) > DOUBLE_CLICK_INTERVAL {
+        return None;
+    }
+    let dx = (f32::from(position.x) - f32::from(at_position.x)).abs();
+    let dy = (f32::from(position.y) - f32::from(at_position.y)).abs();
+    (dx <= DOUBLE_CLICK_SLOP && dy <= DOUBLE_CLICK_SLOP).then_some(cell)
 }
 /// 窗口里除表格外的高度：标题栏（gpui-component `TITLE_BAR_HEIGHT`）+ 工具栏 +
 /// 状态栏 + 表格容器的上下内边距。
@@ -228,9 +234,9 @@ pub struct TableWindowView {
     selection: Option<TableRange>,
     /// 拖选起点（格子坐标）。
     drag_anchor: Option<(usize, usize)>,
-    /// 上一次左键点击的单元格与时间。Windows 的双击像素容差只有几像素，
-    /// 手抖就会让 GPUI 的 click_count 退回 1；按「同一格 + 时间窗」兜底。
-    last_click: Option<(usize, usize, Instant)>,
+    /// 上一次左键落点（窗口坐标）、所在单元格与时间。Windows 的双击像素容差
+    /// 只有几像素，手抖就会让 GPUI 的 click_count 退回 1 甚至跨到相邻格。
+    last_click: Option<(gpui::Point<Pixels>, (usize, usize), Instant)>,
     dragging: bool,
     /// 正在编辑的单元格锚点。
     editing: Option<(usize, usize)>,
@@ -687,18 +693,23 @@ impl TableWindowView {
         else {
             return;
         };
-        // 原生 click_count 最快，但 Windows 的双击像素容差很小；再加一层
-        // 「同一格 + 时间窗」判断，轻抖鼠标也能稳定进入编辑。
+        // 三条进入编辑的路径：原生双击、自定义的像素容差补击、以及
+        // 「已选中的格子再单击」（与 Snow Shot 的选中→点内容一致）。
+        // 这样即使第二下轻抖跨到相邻格，也不会退化成必须三击。
         let now = Instant::now();
-        let same_cell_again = is_repeat_click(self.last_click, (cell.0, cell.1), now);
+        let repeat = repeated_click_cell(self.last_click, event.position, now);
         self.last_click = None;
-        if event.click_count >= 2 || same_cell_again {
-            self.begin_edit(cell.0, cell.1, window, cx);
+        let span = self.doc.span_range_at(cell.0, cell.1);
+        let already_selected = span.is_some() && self.selection == span;
+        if let Some((row, col)) = repeat
+            .or_else(|| (event.click_count >= 2 || already_selected).then_some((cell.0, cell.1)))
+        {
+            self.begin_edit(row, col, window, cx);
             return;
         }
         self.select_cell(cell.0, cell.1, cx);
         self.drag_anchor = Some(cell);
-        self.last_click = Some((cell.0, cell.1, now));
+        self.last_click = Some((event.position, cell, now));
         self.dragging = true;
     }
 
@@ -1267,15 +1278,28 @@ mod tests {
     }
 
     #[test]
-    fn second_click_on_the_same_cell_is_a_double_click() {
+    fn second_click_near_the_first_one_edits_the_original_cell() {
         let now = Instant::now();
         let recent = now.checked_sub(Duration::from_millis(120)).unwrap();
-        assert!(is_repeat_click(Some((2, 3, recent)), (2, 3), now));
-        assert!(!is_repeat_click(Some((2, 3, recent)), (2, 4), now));
-        assert!(!is_repeat_click(None, (2, 3), now));
+        let origin = point(px(100.), px(60.));
+        let last = Some((origin, (2, 3), recent));
 
+        // 轻抖跨到相邻格仍按第一次落点编辑。
+        assert_eq!(
+            repeated_click_cell(last, point(px(108.), px(66.)), now),
+            Some((2, 3))
+        );
+        // 超出容差 / 超时 / 没有上次点击都不算双击。
+        assert_eq!(
+            repeated_click_cell(last, point(px(120.), px(66.)), now),
+            None
+        );
+        assert_eq!(repeated_click_cell(None, origin, now), None);
         let stale = now.checked_sub(DOUBLE_CLICK_INTERVAL + Duration::from_millis(1));
-        assert!(!is_repeat_click(Some((2, 3, stale.unwrap())), (2, 3), now));
+        assert_eq!(
+            repeated_click_cell(Some((origin, (2, 3), stale.unwrap())), origin, now),
+            None
+        );
     }
 
     #[test]

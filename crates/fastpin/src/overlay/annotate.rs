@@ -23,7 +23,7 @@ use crate::geom::{Point, Rect};
 use crate::overlay::composite::{element_coverage, spotlight_dim_mask, CoverageRun, ElementRuns};
 use crate::overlay::editor::{
     badge_font_size, spotlight_dim_argb, ArrowEnds, ArrowHead, BadgeStyle, Element, LineStyle,
-    Session, Shape, SpotlightKind, Tool, TEXT_FONT_SIZE,
+    Session, Shape, SpotlightKind, TextFrame, Tool, TEXT_FONT_SIZE,
 };
 use crate::overlay::{text_raster, theme, toolbar};
 
@@ -269,7 +269,12 @@ pub fn handle_common_toolbar(
 /// field -- canvas or toolbar -- has to run this or the typed text is lost.
 pub fn commit_text_draft(session: &mut Session, text: &mut Option<TextDraft>) {
     if let Some(edit) = text.take() {
-        session.add_text(edit.pt, &edit.buf);
+        // 对话气泡：先拖出主体，再把输入文字写回该元素；纯文字工具仍新建。
+        if let Some(id) = session.take_pending_text_target() {
+            session.set_text(id, &edit.buf);
+        } else {
+            session.add_text(edit.pt, &edit.buf);
+        }
     }
 }
 
@@ -296,6 +301,10 @@ pub fn handle_props(session: &mut Session, id: &str) -> bool {
     }
     if let Some(style) = BadgeStyle::from_id(id) {
         session.badge_style = style;
+        return true;
+    }
+    if let Some(frame) = TextFrame::from_id(id) {
+        session.text_frame = frame;
         return true;
     }
     false
@@ -350,6 +359,42 @@ pub fn prop_cells(tool: Tool) -> Vec<toolbar::PropCell> {
             .map(Btn),
         );
         cells.push(toolbar::PropCell::WidthSlider);
+    } else if tool == Tool::Text {
+        // 文字边框：描边开关/填充/线宽/线型 + 无边框/矩形/椭圆。
+        cells.push(Btn(toolbar::PROP_STROKE));
+        cells.push(Btn(toolbar::PROP_FILL));
+        cells.push(toolbar::PropCell::WidthSlider);
+        cells.extend(
+            [
+                toolbar::LINE_SOLID,
+                toolbar::LINE_DASHED,
+                toolbar::LINE_CLOUD,
+            ]
+            .map(Btn),
+        );
+        cells.extend(
+            [
+                toolbar::PROP_TEXT_NONE,
+                toolbar::PROP_TEXT_RECT,
+                toolbar::PROP_TEXT_ELLIPSE,
+                toolbar::PROP_TEXT_SPEECH,
+                toolbar::PROP_TEXT_THOUGHT,
+            ]
+            .map(Btn),
+        );
+    } else if tool == Tool::SpeechBubble {
+        // 对话气泡：描边/填充/线宽/线型；主体默认矩形，尾巴可拖。
+        cells.push(Btn(toolbar::PROP_STROKE));
+        cells.push(Btn(toolbar::PROP_FILL));
+        cells.push(toolbar::PropCell::WidthSlider);
+        cells.extend(
+            [
+                toolbar::LINE_SOLID,
+                toolbar::LINE_DASHED,
+                toolbar::LINE_CLOUD,
+            ]
+            .map(Btn),
+        );
     } else if tool == Tool::Number {
         cells.extend(
             [
@@ -397,6 +442,8 @@ pub struct PropsModel {
     pub badge_size: f64,
     /// Active spotlight cutout kind for highlighting the shape button.
     pub spotlight_kind: SpotlightKind,
+    /// 文字边框形态，见 `TextFrame`。
+    pub text_frame: TextFrame,
 }
 
 fn prop_active(model: &PropsModel, id: &str) -> bool {
@@ -422,6 +469,9 @@ fn prop_active(model: &PropsModel, id: &str) -> bool {
     }
     if let Some(style) = BadgeStyle::from_id(id) {
         return style == model.badge_style;
+    }
+    if let Some(frame) = TextFrame::from_id(id) {
+        return frame == model.text_frame;
     }
     // Spotlight shape buttons: highlight the active cutout kind.
     if id == toolbar::SPOTLIGHT_RECT {
@@ -875,6 +925,14 @@ pub fn paint_marks(
                     ));
                 }
             }
+            // 纯文字不出 coverage；带边框/气泡的文字要和导出一样画出框。
+            Shape::Text { frame, .. } if *frame != TextFrame::None => {
+                let Some(runs) = mask else { continue };
+                if let Some(fill_color) = el.fill {
+                    paint_mask(window, &runs.fill, offset, scale, argb_color(fill_color));
+                }
+                paint_mask(window, &runs.stroke, offset, scale, argb_color(el.stroke));
+            }
             Shape::Text { .. } => {}
             _ => {
                 let Some(runs) = mask else { continue };
@@ -883,6 +941,37 @@ pub fn paint_marks(
                 }
                 paint_mask(window, &runs.stroke, offset, scale, argb_color(el.stroke));
             }
+        }
+    }
+    paint_bubble_tail_handles(window, marks, offset, scale);
+}
+
+/// 气泡尾巴控制点：尖端 + 两个基部，方形小柄，和拖动命中容差一致。
+fn paint_bubble_tail_handles(window: &mut Window, marks: &[Element], offset: Point, scale: f32) {
+    let half = 3.0_f32 / scale;
+    for el in marks {
+        let Shape::Text {
+            frame,
+            tail: Some(t),
+            ..
+        } = &el.shape
+        else {
+            continue;
+        };
+        if !frame.is_bubble() {
+            continue;
+        }
+        for p in [t.tip, t.base1, t.base2] {
+            window.paint_quad(fill(
+                Bounds {
+                    origin: point(
+                        px((p.x - offset.x) as f32 / scale - half),
+                        px((p.y - offset.y) as f32 / scale - half),
+                    ),
+                    size: size(px(half * 2.0), px(half * 2.0)),
+                },
+                theme::accent(),
+            ));
         }
     }
 }
@@ -985,7 +1074,10 @@ pub fn text_layer(layer: TextLayer<'_>) -> impl IntoElement {
     let committed: Vec<_> = elements
         .iter()
         .filter_map(|el| {
-            let Shape::Text { text, font_size } = &el.shape else {
+            let Shape::Text {
+                text, font_size, ..
+            } = &el.shape
+            else {
                 return None;
             };
             Some(
@@ -1598,13 +1690,8 @@ mod tests {
                 "{tool:?}"
             );
         }
-        for tool in [
-            Tool::Select,
-            Tool::Pen,
-            Tool::Mosaic,
-            Tool::Text,
-            Tool::Eraser,
-        ] {
+        // 文字工具现在有边框/填充/线宽/线型样式行，不再为空。
+        for tool in [Tool::Select, Tool::Pen, Tool::Mosaic, Tool::Eraser] {
             assert!(prop_cells(tool).is_empty(), "{tool:?}");
         }
     }
@@ -1708,6 +1795,7 @@ mod tests {
             badge_style: BadgeStyle::Filled,
             badge_size: 12.0,
             spotlight_kind: SpotlightKind::Ellipse,
+            text_frame: TextFrame::None,
         };
         assert!(prop_active(&model, toolbar::ARROW));
         assert!(!prop_active(&model, toolbar::POLYLINE_ARROW));

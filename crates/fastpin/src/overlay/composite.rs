@@ -7,7 +7,7 @@ use crate::geom::{Point, Rect};
 use crate::image_budget::BUDGET;
 use crate::overlay::editor::{
     badge_font_size, cloud_polyline, dash_segments, ellipse_ring, spotlight_dim_argb, ArrowEnds,
-    ArrowHead, BadgeStyle, DashPattern, Element, LineStyle, Shape, SpotlightKind,
+    ArrowHead, BadgeStyle, DashPattern, Element, LineStyle, Shape, SpotlightKind, TextFrame,
 };
 use crate::overlay::text_raster;
 
@@ -106,7 +106,17 @@ fn draw_element(buf: &mut Bgra<'_>, el: &Element) {
     let color = argb_to_bgra(el.stroke);
     match &el.shape {
         Shape::Mosaic { points, block_size } => draw_mosaic(buf, points, *block_size),
-        Shape::Text { text, font_size } => {
+        Shape::Text {
+            text, font_size, ..
+        } => {
+            // 文字框边框走共享 coverage：先填充、后描边，最后贴文字。
+            let coverage = element_coverage(el);
+            if let (Some(mask), Some(fill)) = (&coverage.fill, el.fill) {
+                blend_mask(buf, mask, argb_to_bgra(fill));
+            }
+            if let Some(mask) = &coverage.stroke {
+                blend_mask(buf, mask, color);
+            }
             draw_text(buf, el.bounds, text, *font_size, el.stroke);
         }
         Shape::Badge {
@@ -339,12 +349,176 @@ pub fn element_coverage(el: &Element) -> ElementCoverage {
         // both the preview and the export; drawing a fill here would put a
         // pen-coloured disc back where the clear cutout belongs.
         Shape::Spotlight { .. } => ElementCoverage::default(),
-        // Mosaic smudges pixels, text is a GPU-side div in the overlay, and a
-        // badge is a disc + numeral drawn directly.
-        Shape::Mosaic { .. } | Shape::Text { .. } | Shape::Badge { .. } => {
-            ElementCoverage::default()
+        // 文字标注本身不出 coverage；带矩形/椭圆边框时边框走和图形一样的
+        // 共享 mask。Mosaic smudges pixels, and a badge is a disc + numeral
+        // drawn directly.
+        Shape::Text {
+            frame: TextFrame::None,
+            ..
+        } => ElementCoverage::default(),
+        Shape::Text {
+            frame: TextFrame::Rect,
+            ..
+        } => text_frame_coverage(el, TextFrame::Rect),
+        Shape::Text {
+            frame: TextFrame::Ellipse,
+            ..
+        } => text_frame_coverage(el, TextFrame::Ellipse),
+        Shape::Text {
+            frame: TextFrame::SpeechBubble,
+            ..
+        } => text_frame_coverage(el, TextFrame::SpeechBubble),
+        Shape::Text {
+            frame: TextFrame::ThoughtBubble,
+            ..
+        } => text_frame_coverage(el, TextFrame::ThoughtBubble),
+        // Mosaic smudges pixels, and a badge is a disc + numeral drawn directly.
+        Shape::Mosaic { .. } | Shape::Badge { .. } => ElementCoverage::default(),
+    }
+}
+
+/// 文字框的边框/填充 coverage，与 `Shape::Rect` / `Shape::Ellipse` 同一套 mask。
+/// 气泡在主体之外叠加尾巴（对话三角 / 思考小圆点轨迹），与主体共用
+/// stroke/fill；merge_masks 合并，不重叠处不会被压淡。
+fn text_frame_coverage(el: &Element, frame: TextFrame) -> ElementCoverage {
+    let tail = match &el.shape {
+        Shape::Text { tail, .. } => *tail,
+        _ => None,
+    };
+    let body_outline = match frame {
+        TextFrame::Rect | TextFrame::SpeechBubble => rect_outline_points(el.bounds).to_vec(),
+        TextFrame::Ellipse => ellipse_ring(el.bounds, 96),
+        // 思考气泡：云朵主体，不是椭圆；不加菱形。
+        TextFrame::ThoughtBubble => cloud_bubble_points(el.bounds),
+        TextFrame::None => Vec::new(),
+    };
+    let body_fill = match frame {
+        TextFrame::Rect | TextFrame::SpeechBubble => rect_fill_mask(el.bounds),
+        TextFrame::Ellipse => ellipse_fill_mask(el.bounds),
+        TextFrame::ThoughtBubble => polygon_fill_mask(&cloud_bubble_points(el.bounds)),
+        TextFrame::None => None,
+    };
+
+    let mut fill = el.fill.and(body_fill);
+    let mut stroke = if el.stroke_enabled {
+        styled_mask(&body_outline, el.stroke_width, el.line_style, true)
+    } else {
+        None
+    };
+
+    if let Some(t) = tail {
+        if matches!(frame, TextFrame::SpeechBubble) {
+            // 对话：三角尾巴；主体和尾巴共用颜色/线型。
+            if el.fill.is_some() {
+                fill = merge_opt(fill, triangles_mask(&[(t.base1, t.base2, t.tip)]));
+            }
+            if el.stroke_enabled {
+                stroke = merge_opt(
+                    stroke,
+                    styled_mask(
+                        &[t.base1, t.base2, t.tip, t.base1],
+                        el.stroke_width,
+                        LineStyle::Solid,
+                        true,
+                    ),
+                );
+            }
+        } else if matches!(frame, TextFrame::ThoughtBubble) {
+            // 思考：脱离主体的小圆点轨迹，不画三角。
+            let mut dot_stroke: Option<CoverageMask> = None;
+            let mut dot_fill: Option<CoverageMask> = None;
+            for (center, r) in thought_tail_dots(t) {
+                let b = Rect::new(center.x - r, center.y - r, r * 2.0, r * 2.0);
+                let ring = styled_mask(
+                    &ellipse_ring(b, 24),
+                    el.stroke_width.min(r * 0.5).max(0.5),
+                    LineStyle::Solid,
+                    true,
+                );
+                dot_stroke = merge_opt(dot_stroke, ring);
+                dot_fill = merge_opt(dot_fill, ellipse_fill_mask(b));
+            }
+            if el.fill.is_some() {
+                fill = merge_opt(fill, dot_fill);
+            }
+            if el.stroke_enabled {
+                stroke = merge_opt(stroke, dot_stroke);
+            }
         }
     }
+    ElementCoverage { fill, stroke }
+}
+
+fn merge_opt(a: Option<CoverageMask>, b: Option<CoverageMask>) -> Option<CoverageMask> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(merge_masks(&a, &b)),
+        (Some(m), None) | (None, Some(m)) => Some(m),
+        (None, None) => None,
+    }
+}
+
+/// 云朵气泡主体：椭圆轮廓叠加周期波动，得到波浪状云朵；不加菱形。
+fn cloud_bubble_points(bounds: Rect) -> Vec<Point> {
+    let cx = bounds.x + bounds.width * 0.5;
+    let cy = bounds.y + bounds.height * 0.5;
+    let rx = (bounds.width * 0.5).max(1.0);
+    let ry = (bounds.height * 0.5).max(1.0);
+    let n = 96;
+    (0..n)
+        .map(|i| {
+            let theta = std::f64::consts::TAU * i as f64 / n as f64;
+            // 几个不同频率叠加，不要规则正弦波，才像云朵而不是花瓣。
+            let bump = 1.0
+                + 0.11 * (7.0 * theta).sin()
+                + 0.06 * (3.0 * theta).sin()
+                + 0.04 * (11.0 * theta + 0.7).sin()
+                + 0.05 * (2.0 * theta + 1.3).cos();
+            Point {
+                x: cx + rx * bump * theta.cos(),
+                y: cy + ry * bump * theta.sin(),
+            }
+        })
+        .collect()
+}
+
+/// 简单多边形填充：从质心扇形三角剖分，复用 `triangles_mask`。
+fn polygon_fill_mask(points: &[Point]) -> Option<CoverageMask> {
+    if points.len() < 3 {
+        return None;
+    }
+    let center = Point {
+        x: points.iter().map(|p| p.x).sum::<f64>() / points.len() as f64,
+        y: points.iter().map(|p| p.y).sum::<f64>() / points.len() as f64,
+    };
+    let tris: Vec<(Point, Point, Point)> = points
+        .windows(2)
+        .map(|w| (center, w[0], w[1]))
+        .chain(std::iter::once((
+            center,
+            points[points.len() - 1],
+            points[0],
+        )))
+        .collect();
+    triangles_mask(&tris)
+}
+
+/// 思考气泡尾巴：从主体基部到尖端之间的两个小圆点，`base_width` 越大点越大。
+fn thought_tail_dots(t: crate::overlay::editor::BubbleTail) -> [(Point, f64); 2] {
+    let base_width = (t.base1.x - t.base2.x)
+        .hypot(t.base1.y - t.base2.y)
+        .max(4.0);
+    let r1 = (base_width * 0.22).clamp(1.5, 6.0);
+    let r2 = (base_width * 0.12).clamp(1.0, 3.5);
+    // 小圆点沿基部→尖端插值，不画三角。
+    let p1 = Point {
+        x: t.base1.x + (t.tip.x - t.base1.x) * 0.35,
+        y: t.base1.y + (t.tip.y - t.base1.y) * 0.35,
+    };
+    let p2 = Point {
+        x: t.base1.x + (t.tip.x - t.base1.x) * 0.7,
+        y: t.base1.y + (t.tip.y - t.base1.y) * 0.7,
+    };
+    [(p1, r1), (p2, r2)]
 }
 
 /// Union of fill and outline: the single mask the mask-based tests inspect.
@@ -1916,6 +2090,8 @@ mod tests {
             shape: Shape::Text {
                 text: "FastPin".to_string(),
                 font_size: 20.0,
+                frame: TextFrame::None,
+                tail: None,
             },
         };
         apply_annotations(&mut px, 200, 64, stride, 0.0, 0.0, &[el]);

@@ -30,6 +30,8 @@ pub const LINE_DASHED: &str = "lineDashed";
 pub const LINE_CLOUD: &str = "lineCloud";
 pub const PEN: &str = "pen";
 pub const TEXT: &str = "text";
+/// SnowShot 对话气泡：拖出主体 → 输入文字 → 尾巴可拖。
+pub const SPEECH_BUBBLE: &str = "speechBubble";
 pub const MOSAIC: &str = "mosaic";
 pub const NUMBER: &str = "number";
 pub const UNDO: &str = "undo";
@@ -63,6 +65,13 @@ pub const PROP_HEAD_BAR: &str = "propHeadBar";
 pub const PROP_BADGE_FILLED: &str = "propBadgeFilled";
 pub const PROP_BADGE_HOLLOW: &str = "propBadgeHollow";
 pub const PROP_BADGE_SQUARE: &str = "propBadgeSquare";
+/// 文字边框形态。
+pub const PROP_TEXT_NONE: &str = "propTextNone";
+pub const PROP_TEXT_RECT: &str = "propTextRect";
+pub const PROP_TEXT_ELLIPSE: &str = "propTextEllipse";
+/// 对话 / 思考气泡。
+pub const PROP_TEXT_SPEECH: &str = "propTextSpeech";
+pub const PROP_TEXT_THOUGHT: &str = "propTextThought";
 
 /// Stroke width range of the draggable slider, in image px.
 pub const STROKE_MIN: f64 = 1.0;
@@ -84,6 +93,7 @@ pub const CUSTOMIZABLE: &[&str] = &[
     PEN,
     HIGHLIGHTER,
     TEXT,
+    SPEECH_BUBBLE,
     MOSAIC,
     SPOTLIGHT,
     ERASER,
@@ -113,6 +123,7 @@ pub const PHASE1_ITEMS: &[&str] = &[
     SPOTLIGHT,
     ERASER,
     TEXT,
+    SPEECH_BUBBLE,
     NUMBER,
     COLOR,
     LINE_SOLID,
@@ -341,6 +352,7 @@ pub fn icon_path(id: &str) -> Option<&'static str> {
         SPOTLIGHT_CIRCLE => "toolbar/spotlightCircle.svg",
         ERASER => "toolbar/eraser.svg",
         TEXT => "toolbar/text.svg",
+        SPEECH_BUBBLE => "toolbar/text.svg",
         NUMBER => "toolbar/number.svg",
         UNDO => "toolbar/undo.svg",
         REDO => "toolbar/redo.svg",
@@ -367,6 +379,11 @@ pub fn icon_path(id: &str) -> Option<&'static str> {
         PROP_BADGE_FILLED => "toolbar/propBadgeFilled.svg",
         PROP_BADGE_HOLLOW => "toolbar/propBadgeHollow.svg",
         PROP_BADGE_SQUARE => "toolbar/propBadgeSquare.svg",
+        PROP_TEXT_NONE => "toolbar/text.svg",
+        PROP_TEXT_RECT => "toolbar/rect.svg",
+        PROP_TEXT_ELLIPSE => "toolbar/ellipse.svg",
+        PROP_TEXT_SPEECH => "toolbar/text.svg",
+        PROP_TEXT_THOUGHT => "toolbar/text.svg",
         _ => return None,
     })
 }
@@ -400,6 +417,7 @@ pub fn label(id: &str) -> &'static str {
         SPOTLIGHT_CIRCLE => "圆形",
         ERASER => "橡皮擦",
         TEXT => "文字",
+        SPEECH_BUBBLE => "对话气泡",
         NUMBER => "序号",
         COLOR => "颜色",
         LINE_SOLID => "实线",
@@ -429,6 +447,11 @@ pub fn label(id: &str) -> &'static str {
         PROP_BADGE_FILLED => "实心圆",
         PROP_BADGE_HOLLOW => "空心圆",
         PROP_BADGE_SQUARE => "方形",
+        PROP_TEXT_NONE => "无边框",
+        PROP_TEXT_RECT => "矩形边框",
+        PROP_TEXT_ELLIPSE => "椭圆边框",
+        PROP_TEXT_SPEECH => "对话气泡",
+        PROP_TEXT_THOUGHT => "云朵气泡",
         _ => "",
     }
 }

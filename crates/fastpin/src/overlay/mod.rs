@@ -2400,7 +2400,11 @@ impl OverlayView {
         }
         self.down = false;
         if self.phase == Phase::Active {
-            self.editor.pointer_released();
+            let press = self.editor.pointer_released();
+            if press == PressKind::RequestText {
+                // 对话气泡：拖出主体松开后进入文字输入。
+                self.text_edit = Some(TextDraft::new(self.mouse));
+            }
             return false;
         }
         if self.phase == Phase::Selecting {
@@ -4388,6 +4392,7 @@ impl OverlayView {
                 badge_style: self.editor.badge_style,
                 badge_size: self.editor.badge_size,
                 spotlight_kind: self.editor.spotlight_kind,
+                text_frame: self.editor.text_frame,
             },
             Rc::new(|id, this: &mut Self, window, cx| this.handle_toolbar(id, window, cx)),
             Rc::new(|f, this: &mut Self, _, cx| {

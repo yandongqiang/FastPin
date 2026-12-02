@@ -16,6 +16,9 @@ impl AssetSource for ToolbarAssets {
             "toolbar/ellipse.svg" => Some(Cow::Borrowed(include_bytes!(
                 "../../../../assets/toolbar/ellipse.svg"
             ))),
+            "toolbar/diamond.svg" => Some(Cow::Borrowed(include_bytes!(
+                "../../../../assets/toolbar/diamond.svg"
+            ))),
             "toolbar/shape.svg" => Some(Cow::Borrowed(include_bytes!(
                 "../../../../assets/toolbar/shape.svg"
             ))),
@@ -279,6 +282,11 @@ mod tests {
         // FastPin's own toolbar SVG still resolves through the fallback.
         assert!(AppAssets
             .load("toolbar/select.svg")
+            .ok()
+            .flatten()
+            .is_some());
+        assert!(AppAssets
+            .load("toolbar/diamond.svg")
             .ok()
             .flatten()
             .is_some());

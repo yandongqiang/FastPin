@@ -27,7 +27,7 @@ use crate::overlay::annotate::{
     self, MaskCache, MosaicCache, SwatchesModel, TextDraft, ToolbarModel,
 };
 use crate::overlay::composite::apply_annotations;
-use crate::overlay::editor::{Element, Session, Tool};
+use crate::overlay::editor::{Element, Session, TextFrame, Tool};
 use crate::overlay::{theme, toolbar};
 use crate::pin::{self, TileSnapshot};
 use crate::pin_snap::{compose, crop, layout, tile_dest, IRect, TileImage};
@@ -58,6 +58,9 @@ pub struct GroupEdit {
     pub session: Session,
     pub text: Option<TextDraft>,
     pub color_open: bool,
+    /// Glyph outline-colour popup, independent of `color_open` but mutually
+    /// exclusive with it.
+    pub outline_color_open: bool,
     /// Edit space: screen physical pixels relative to this origin, the
     /// group's bounding box top-left when the edit began. Tiles cannot move
     /// or zoom while editing, so it stays valid.
@@ -141,6 +144,7 @@ pub(crate) fn start(cx: &mut App, group: u64, tiles: &[TileSnapshot]) {
         session: Session::new(),
         text: None,
         color_open: false,
+        outline_color_open: false,
         origin: (bbox.left, bbox.top),
         // Filled in by the worker; effects that read the backdrop skip while
         // preparing, and the toolbar is already usable.
@@ -381,13 +385,30 @@ fn toolbar_layout(n: usize) -> (f64, f64, f64, f64, f64) {
     // The shape picker is a two-button bar (44 px tall); reserve room above
     // the toolbar for whichever popup is taller.
     let (pw, ph) = toolbar::shape_popup_size();
-    // Every second row must fit inside the fixed window frame. Each arrow row
-    // now carries three variants plus ends, heads and the slider, so it is the
-    // widest; measuring with `props_size` keeps the padding and gaps exact.
-    let props_w = [Tool::Rect, Tool::Arrow, Tool::Number]
-        .into_iter()
-        .map(|tool| toolbar::props_size(&annotate::prop_cells(tool)).0)
-        .fold(0.0, f64::max);
+    // Every second row must fit inside the fixed window frame. Measure every
+    // tool that can own a property row: Text and SpeechBubble now carry frame,
+    // corner and outline controls and are wider than the old arrow row. Using
+    // `props_size` keeps the padding and gaps exact.
+    let props_w = [
+        Tool::Rect,
+        Tool::Ellipse,
+        Tool::Arrow,
+        Tool::PolylineArrow,
+        Tool::CurveArrow,
+        Tool::Line,
+        Tool::Pen,
+        Tool::Highlighter,
+        Tool::Spotlight,
+        Tool::Mosaic,
+        Tool::Eraser,
+        Tool::Text,
+        Tool::SpeechBubble,
+        Tool::Number,
+    ]
+    .into_iter()
+    // Rect frame keeps the corner slider, i.e. the widest possible row.
+    .map(|tool| toolbar::props_size(&annotate::prop_cells(tool, TextFrame::Rect)).0)
+    .fold(0.0, f64::max);
     let w = bw.max(sw).max(pw).max(props_w);
     let bar_y = sh.max(ph) + toolbar::ANCHOR_GAP;
     let props_h = toolbar::H + toolbar::ANCHOR_GAP;
@@ -474,8 +495,10 @@ fn open_toolbar(cx: &mut App, group: u64, bbox: IRect) -> Option<WindowHandle<Pi
         // Pins own their toolbar policy; the capture overlay's screenshot
         // setting no longer controls this window.
         let pin_cfg = &crate::config::get().pin;
-        let has_props = edit_for_group(group)
-            .is_some_and(|edit| !annotate::prop_cells(edit.borrow().session.tool).is_empty());
+        let has_props = edit_for_group(group).is_some_and(|edit| {
+            let e = edit.borrow();
+            !annotate::prop_cells(e.session.tool, e.session.text_frame).is_empty()
+        });
         let pos = place_pin_edit_window(
             sel,
             w * scale,
@@ -545,7 +568,17 @@ impl PinToolbar {
         };
         let handled = {
             let e = &mut *edit.borrow_mut();
-            annotate::handle_common_toolbar(&mut e.session, &mut e.text, &mut e.color_open, id)
+            let common =
+                annotate::handle_common_toolbar(&mut e.session, &mut e.text, &mut e.color_open, id);
+            // Outline colour has its own swatches popup; every other id
+            // dismisses it. Runs after the shared dispatcher so the two
+            // popups never stay open together.
+            let outline = annotate::handle_outline_color_toolbar(
+                &mut e.session,
+                &mut e.outline_color_open,
+                id,
+            );
+            common || outline
         };
         if handled {
             pin::refresh_group(cx, self.group);
@@ -582,7 +615,7 @@ impl Render for PinToolbar {
         let (w, _, _, bar_y, _) = toolbar_layout(ITEMS.len());
         let bar_w = toolbar::bar_size(items.len()).0;
         let bar_x = (w - bar_w) / 2.0;
-        let (model, swatches, shape_popup, props) = {
+        let (model, swatches, shape_popup, props, outline_swatches) = {
             let e = edit.borrow();
             let model = ToolbarModel {
                 origin: (bar_x as f32, bar_y as f32),
@@ -626,11 +659,18 @@ impl Render for PinToolbar {
                     },
                 }
             });
+            // Which frame the row currently edits: the bubble tool carries its
+            // own body choice, the text tool carries the framed-text choice.
+            let active_frame = if e.session.tool == Tool::SpeechBubble {
+                e.session.bubble_body
+            } else {
+                e.session.text_frame
+            };
             // The properties row under the bar, centred inside the fixed
             // window frame. Content follows the active tool, exactly like the
             // capture overlay.
             let props = {
-                let cells = annotate::prop_cells(e.session.tool);
+                let cells = annotate::prop_cells(e.session.tool, active_frame);
                 if cells.is_empty() {
                     None
                 } else {
@@ -647,12 +687,34 @@ impl Render for PinToolbar {
                         arrow_head: e.session.arrow_head,
                         badge_style: e.session.badge_style,
                         badge_size: e.session.badge_size,
+                        corner_radius: e.session.corner_radius,
+                        text_outline_width: e.session.text_outline_width,
+                        text_outline_color: e.session.text_outline_color,
+                        outline_color_open: e.outline_color_open,
                         spotlight_kind: e.session.spotlight_kind,
                         text_frame: e.session.text_frame,
+                        bubble_body: e.session.bubble_body,
                     })
                 }
             };
-            (model, swatches, shape_popup, props)
+            // The outline-colour popup shares the top slot with the main
+            // palette; the two are mutually exclusive, so only one is shown.
+            let outline_swatches = e.outline_color_open.then(|| {
+                let (sw, _) = toolbar::swatches_size(theme::SWATCHES.len());
+                let cells = annotate::prop_cells(e.session.tool, active_frame);
+                let cell = toolbar::PropCell::Btn(toolbar::PROP_TEXT_OUTLINE_COLOR);
+                let idx = cells.iter().position(|c| *c == cell).unwrap_or(0);
+                let (pw, _) = toolbar::props_size(&cells);
+                let row_x = ((w - pw) / 2.0).clamp(0.0, (w - pw).max(0.0));
+                let center = row_x + toolbar::prop_cell_x(&cells, idx) + cell.width() / 2.0;
+                let x = (center - sw / 2.0).clamp(0.0, (w - sw).max(0.0));
+                SwatchesModel {
+                    origin: (x as f32, 0.0),
+                    current: e.session.text_outline_color,
+                    alpha: (e.session.text_outline_color >> 24) as u8,
+                }
+            });
+            (model, swatches, shape_popup, props, outline_swatches)
         };
         let group = self.group;
         div()
@@ -684,6 +746,29 @@ impl Render for PinToolbar {
                     cx,
                 )
             }))
+            .children(outline_swatches.map(|m| {
+                annotate::swatches_element(
+                    m,
+                    Rc::new(move |argb, _: &mut Self, _, cx| {
+                        if let Some(edit) = edit_for_group(group) {
+                            let mut e = edit.borrow_mut();
+                            e.session.set_text_outline_color(argb);
+                            e.outline_color_open = false;
+                        }
+                        cx.notify();
+                    }),
+                    Rc::new(move |f, _: &mut Self, _, cx| {
+                        if let Some(edit) = edit_for_group(group) {
+                            let mut e = edit.borrow_mut();
+                            let a = (toolbar::alpha_for_fraction(f) as u32) << 24;
+                            let argb = a | (e.session.text_outline_color & 0x00FF_FFFF);
+                            e.session.set_text_outline_color(argb);
+                        }
+                        cx.notify();
+                    }),
+                    cx,
+                )
+            }))
             .children(shape_popup.map(|m| {
                 annotate::shape_popup_element(
                     m,
@@ -708,6 +793,22 @@ impl Render for PinToolbar {
                             edit.borrow_mut()
                                 .session
                                 .set_badge_size(toolbar::badge_radius_for_fraction(f));
+                        }
+                        cx.notify();
+                    }),
+                    Rc::new(move |f, _: &mut Self, _, cx| {
+                        if let Some(edit) = edit_for_group(group) {
+                            edit.borrow_mut()
+                                .session
+                                .set_corner_radius(toolbar::corner_radius_for_fraction(f));
+                        }
+                        cx.notify();
+                    }),
+                    Rc::new(move |f, _: &mut Self, _, cx| {
+                        if let Some(edit) = edit_for_group(group) {
+                            edit.borrow_mut()
+                                .session
+                                .set_text_outline_width(toolbar::outline_width_for_fraction(f));
                         }
                         cx.notify();
                     }),
@@ -762,10 +863,27 @@ mod tests {
             Tool::Arrow,
             Tool::PolylineArrow,
             Tool::CurveArrow,
+            Tool::Line,
+            Tool::Highlighter,
+            Tool::Pen,
+            Tool::Spotlight,
+            Tool::Mosaic,
+            Tool::Eraser,
             Tool::Number,
         ] {
-            let (row_w, _) = toolbar::props_size(&annotate::prop_cells(tool));
+            let (row_w, _) = toolbar::props_size(&annotate::prop_cells(tool, TextFrame::Rect));
             assert!(row_w <= w, "{tool:?} row {row_w} wider than frame {w}");
+        }
+    }
+
+    /// Text and bubble property rows carry the frame/outline pickers and are
+    /// wider than the old arrow row; their buttons must stay inside the frame.
+    #[test]
+    fn toolbar_frame_fits_text_and_bubble_property_rows() {
+        let (w, _, _, _, _) = toolbar_layout(ITEMS.len());
+        for tool in [Tool::Text, Tool::SpeechBubble] {
+            let (row_w, _) = toolbar::props_size(&annotate::prop_cells(tool, TextFrame::Rect));
+            assert!(w >= row_w, "{tool:?} row {row_w} wider than frame {w}");
         }
     }
 
@@ -826,6 +944,7 @@ mod tests {
             session: Session::new(),
             text: None,
             color_open: false,
+            outline_color_open: false,
             origin: (0, 0),
             extent: (100, 100),
             backdrop: Vec::new(),

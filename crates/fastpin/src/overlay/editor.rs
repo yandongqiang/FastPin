@@ -11,6 +11,8 @@ pub const TEXT_FONT_SIZE: f64 = 20.0;
 pub const BADGE_RADIUS: f64 = 12.0;
 /// Font size of the badge numeral in image px.
 pub const BADGE_FONT_SIZE: f64 = 14.0;
+/// Default corner radius of framed text / rectangular bubble bodies, in image px.
+pub const DEFAULT_CORNER_RADIUS: f64 = 8.0;
 
 /// Numeral size for a bubble of `radius`, so the digit grows with the disc.
 pub fn badge_font_size(radius: f64) -> f64 {
@@ -216,15 +218,16 @@ impl BadgeStyle {
     }
 }
 
-/// 文字标注是否带边框。`None` 是原先的纯文字；`Rect` / `Ellipse` 把文字框
-/// 成矩形 / 椭圆，复用元素的 `stroke` / `stroke_width` / `line_style` /
-/// `stroke_enabled` / `fill`，与图形工具的样式保持一致。
+/// 文字标注是否带边框。`None` 是原先的纯文字；`Rect` / `Ellipse` / `Diamond`
+/// 把文字框成矩形 / 椭圆 / 菱形，复用元素的 `stroke` / `stroke_width` /
+/// `line_style` / `stroke_enabled` / `fill`，与图形工具的样式保持一致。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TextFrame {
     #[default]
     None,
     Rect,
     Ellipse,
+    Diamond,
     /// 对话气泡：主体 + 指向对象的尾巴。
     SpeechBubble,
     /// 云朵/思考气泡：云朵主体 + 小圆点尾巴。
@@ -232,10 +235,11 @@ pub enum TextFrame {
 }
 
 impl TextFrame {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::None,
         Self::Rect,
         Self::Ellipse,
+        Self::Diamond,
         Self::SpeechBubble,
         Self::ThoughtBubble,
     ];
@@ -245,6 +249,7 @@ impl TextFrame {
             Self::None => super::toolbar::PROP_TEXT_NONE,
             Self::Rect => super::toolbar::PROP_TEXT_RECT,
             Self::Ellipse => super::toolbar::PROP_TEXT_ELLIPSE,
+            Self::Diamond => super::toolbar::PROP_TEXT_DIAMOND,
             Self::SpeechBubble => super::toolbar::PROP_TEXT_SPEECH,
             Self::ThoughtBubble => super::toolbar::PROP_TEXT_THOUGHT,
         }
@@ -255,6 +260,7 @@ impl TextFrame {
             super::toolbar::PROP_TEXT_NONE => Self::None,
             super::toolbar::PROP_TEXT_RECT => Self::Rect,
             super::toolbar::PROP_TEXT_ELLIPSE => Self::Ellipse,
+            super::toolbar::PROP_TEXT_DIAMOND => Self::Diamond,
             super::toolbar::PROP_TEXT_SPEECH => Self::SpeechBubble,
             super::toolbar::PROP_TEXT_THOUGHT => Self::ThoughtBubble,
             _ => return None,
@@ -266,6 +272,7 @@ impl TextFrame {
             Self::None => "无边框",
             Self::Rect => "矩形边框",
             Self::Ellipse => "椭圆边框",
+            Self::Diamond => "菱形边框",
             Self::SpeechBubble => "对话气泡",
             Self::ThoughtBubble => "云朵气泡",
         }
@@ -286,33 +293,70 @@ pub struct BubbleTail {
 }
 
 impl BubbleTail {
+    /// Thin wrapper kept for existing callers/tests: the historical defaults
+    /// assume a rectangular body (thought = cloud-body trail).
     pub fn default_for(bounds: Rect, thought: bool) -> Self {
+        let frame = if thought {
+            TextFrame::ThoughtBubble
+        } else {
+            TextFrame::Rect
+        };
+        Self::default_for_frame(bounds, frame)
+    }
+
+    /// Frame-aware defaults: the two bases must sit ON the chosen body
+    /// outline, otherwise a tail on an ellipse/diamond/cloud body floats in
+    /// empty space with a visible gap. The tip offset is unchanged.
+    pub fn default_for_frame(bounds: Rect, frame: TextFrame) -> Self {
+        let thought = frame == TextFrame::ThoughtBubble;
         let tip = Point {
             x: bounds.x + bounds.width * 0.28,
             y: bounds.y + bounds.height + if thought { 26.0 } else { 20.0 },
         };
-        let (base1, base2) = if thought {
-            (
-                Point {
-                    x: bounds.x + bounds.width * 0.22,
-                    y: bounds.y + bounds.height * 0.92,
-                },
-                Point {
-                    x: bounds.x + bounds.width * 0.34,
-                    y: bounds.y + bounds.height * 0.92,
-                },
-            )
-        } else {
-            (
+        let y = bounds.y + bounds.height * if thought { 0.92 } else { 0.95 };
+        let cx = bounds.x + bounds.width * 0.5;
+        let cy = bounds.y + bounds.height * 0.5;
+        let rx = (bounds.width * 0.5).max(1.0);
+        let ry = (bounds.height * 0.5).max(1.0);
+        let (base1, base2) = match frame {
+            // 矩形/对话气泡：维持原来的 x=0.20W / 0.36W，中点正对尖端。
+            TextFrame::Rect | TextFrame::SpeechBubble | TextFrame::None => (
                 Point {
                     x: bounds.x + bounds.width * 0.20,
-                    y: bounds.y + bounds.height * 0.95,
+                    y,
                 },
                 Point {
                     x: bounds.x + bounds.width * 0.36,
-                    y: bounds.y + bounds.height * 0.95,
+                    y,
                 },
-            )
+            ),
+            // 椭圆：在 y 处解椭圆方程求横向半宽。
+            TextFrame::Ellipse => {
+                let t = ((y - cy) / ry).clamp(-1.0, 1.0);
+                let half = rx * (1.0 - t * t).sqrt();
+                (
+                    Point { x: cx - half, y },
+                    Point { x: cx + half, y },
+                )
+            }
+            // 菱形：边界到中心的距离随纵向偏移线性收缩。
+            TextFrame::Diamond => {
+                let half = rx * (1.0 - ((y - cy).abs() / ry).min(1.0));
+                (
+                    Point { x: cx - half, y },
+                    Point { x: cx + half, y },
+                )
+            }
+            // 云朵：在略放宽的椭圆上求半宽，再收紧一点避开波浪起伏，
+            // 让两个圆点基部仍落在云朵内；圆点轨迹语义不变。
+            TextFrame::ThoughtBubble => {
+                let t = ((y - cy) / (ry * 1.05)).clamp(-1.0, 1.0);
+                let half = (rx * 1.05 * (1.0 - t * t).sqrt()).min(rx * 0.52);
+                (
+                    Point { x: cx - half, y },
+                    Point { x: cx + half, y },
+                )
+            }
         };
         Self { tip, base1, base2 }
     }
@@ -374,10 +418,16 @@ pub enum Shape {
     Text {
         text: String,
         font_size: f64,
-        /// 文字框边框：纯文字 / 矩形 / 椭圆 / 对话 / 思考。边框样式见 `Element` 字段。
+        /// 文字框边框：纯文字 / 矩形 / 椭圆 / 菱形 / 对话 / 思考。样式见 `Element` 字段。
         frame: TextFrame,
-        /// 对话 / 思考气泡尾巴；其他边框为 None。
+        /// 气泡尾巴；带尾巴的矩形/椭圆/菱形气泡形状也走这里，其他边框为 None。
         tail: Option<BubbleTail>,
+        /// 矩形/对话气泡主体的圆角半径，image px；0 为直角。
+        corner_radius: f64,
+        /// 文字轮廓宽度，image px；0 表示不画轮廓。
+        outline_width: f64,
+        /// 文字轮廓颜色，ARGB。
+        outline_color: u32,
     },
     /// Number bubble at `bounds`'s centre carrying `number`. `radius` is the
     /// outer size in image px (older files defaulted to `BADGE_RADIUS`), and
@@ -507,9 +557,15 @@ impl Element {
                 };
             }
             Shape::Text {
-                font_size, tail, ..
+                font_size,
+                tail,
+                corner_radius,
+                outline_width,
+                ..
             } => {
                 *font_size *= k;
+                *corner_radius *= k;
+                *outline_width *= k;
                 if let Some(t) = tail {
                     t.scaled(k);
                 }
@@ -547,8 +603,11 @@ impl Element {
             Shape::Mosaic { points, block_size } => {
                 hit_path(p, points, mosaic_brush_radius(*block_size))
             }
-            Shape::Text { tail, .. } => {
-                self.bounds.contains(p) || tail.is_some_and(|t| tail_hit(t, p, 8.0))
+            Shape::Text { frame, tail, .. } => {
+                // 陈旧数据可能同时带着 tail 和 frame=None；预览不画尾巴，
+                // 命中检测也不能把看不见的手柄暴露出来。
+                self.bounds.contains(p)
+                    || (*frame != TextFrame::None && tail.is_some_and(|t| tail_hit(t, p, 8.0)))
             }
             _ => self.bounds.contains(p),
         }
@@ -557,6 +616,8 @@ impl Element {
 
 /// 尾巴控制点命中容差；返回 `None` 表示不在任何尾巴控制点上。
 pub fn tail_drag_at(el: &Element, p: Point, tol: f64) -> Option<BubbleDrag> {
+    // 只要元素带着尾巴（Rect / Ellipse / Diamond / 对话 / 思考气泡都可能），
+    // 三个控制点就都可拖；但 frame=None 的陈旧数据不该露出隐形手柄。
     let Shape::Text {
         frame,
         tail: Some(t),
@@ -565,7 +626,7 @@ pub fn tail_drag_at(el: &Element, p: Point, tol: f64) -> Option<BubbleDrag> {
     else {
         return None;
     };
-    if !frame.is_bubble() {
+    if *frame == TextFrame::None {
         return None;
     }
     if (p.x - t.tip.x).hypot(p.y - t.tip.y) <= tol {
@@ -887,8 +948,17 @@ pub struct Session {
     pub badge_style: BadgeStyle,
     /// Bubble radius for new numbers, in image px.
     pub badge_size: f64,
+    /// Corner radius for new framed text / rectangular bubbles, in image px.
+    pub corner_radius: f64,
+    /// 文字轮廓宽度，image px；0 为无轮廓（默认，行为不变）。
+    pub text_outline_width: f64,
+    /// 文字轮廓颜色，ARGB；默认不透明黑。
+    pub text_outline_color: u32,
     /// 文字标注的边框形态，见 `TextFrame`。
     pub text_frame: TextFrame,
+    /// 气泡工具的主体形态：新建气泡用这个，与 `text_frame` 互不影响；
+    /// 改主体只影响之后新建的气泡，已有气泡的形状不变。
+    pub bubble_body: TextFrame,
     mosaic_block: i32,
     /// Rect or Ellipse cutout for newly drawn spotlights.
     pub spotlight_kind: SpotlightKind,
@@ -927,7 +997,11 @@ impl Session {
             stroke_width: ann.clamped_stroke_width(),
             badge_style: BadgeStyle::Filled,
             badge_size: BADGE_RADIUS,
+            corner_radius: DEFAULT_CORNER_RADIUS,
+            text_outline_width: 0.0,
+            text_outline_color: 0xFF00_0000,
             text_frame: TextFrame::None,
+            bubble_body: TextFrame::Rect,
             mosaic_block: ann.clamped_mosaic_block(),
             spotlight_kind: SpotlightKind::default(),
         }
@@ -961,6 +1035,27 @@ impl Session {
             super::toolbar::BADGE_MIN_RADIUS,
             super::toolbar::BADGE_MAX_RADIUS,
         );
+    }
+
+    /// Set the corner radius, clamped to the properties slider's range.
+    pub fn set_corner_radius(&mut self, radius: f64) {
+        self.corner_radius = radius.clamp(
+            super::toolbar::CORNER_MIN,
+            super::toolbar::CORNER_MAX,
+        );
+    }
+
+    /// Set the glyph outline width, clamped to the properties slider's range.
+    pub fn set_text_outline_width(&mut self, width: f64) {
+        self.text_outline_width = width.clamp(
+            super::toolbar::TEXT_OUTLINE_MIN,
+            super::toolbar::TEXT_OUTLINE_MAX,
+        );
+    }
+
+    /// Set the glyph outline colour; the alpha byte is respected on export.
+    pub fn set_text_outline_color(&mut self, argb: u32) {
+        self.text_outline_color = argb;
     }
 
     pub fn visible(&self) -> impl Iterator<Item = &Element> {
@@ -1197,7 +1292,7 @@ impl Session {
         let frame = self.text_frame;
         let tail = frame
             .is_bubble()
-            .then(|| BubbleTail::default_for(bounds, frame == TextFrame::ThoughtBubble));
+            .then(|| BubbleTail::default_for_frame(bounds, frame));
         let el = Element {
             id: self.alloc_id(),
             bounds,
@@ -1213,6 +1308,9 @@ impl Session {
                 font_size: TEXT_FONT_SIZE,
                 frame,
                 tail,
+                corner_radius: self.corner_radius,
+                outline_width: self.text_outline_width,
+                outline_color: self.text_outline_color,
             },
         };
         self.history.execute(&mut self.elements, Command::Add(el));
@@ -1315,11 +1413,15 @@ impl Session {
                 radius: self.badge_size,
             },
             // 对话气泡：拖出主体后，松开会进入文字输入。
+            // 主体形态取气泡工具自己的选择（矩形/椭圆/菱形/思考），尾巴类型随主体。
             Tool::SpeechBubble => Shape::Text {
                 text: String::new(),
                 font_size: TEXT_FONT_SIZE,
-                frame: TextFrame::SpeechBubble,
-                tail: Some(BubbleTail::default_for(bounds, false)),
+                frame: self.bubble_body,
+                tail: Some(BubbleTail::default_for_frame(bounds, self.bubble_body)),
+                corner_radius: self.corner_radius,
+                outline_width: self.text_outline_width,
+                outline_color: self.text_outline_color,
             },
             _ => Shape::Rect,
         };
@@ -1442,11 +1544,11 @@ fn update_draft(draft: &mut Element, start: Point, current: Point) {
             draft.bounds = rect_from_points(start, current);
         }
     }
-    // 主体范围变化时重算尾巴默认落点；已手动拖动的尾巴在 pointer_released 后再调。
+    // 主体范围变化时重算尾巴默认落点；气泡都带尾巴，不依赖 frame 是不是
+    // 传统的对话/思考两种。已手动拖动的尾巴在 pointer_released 后再调。
     if let Shape::Text { frame, tail, .. } = &mut draft.shape {
-        if frame.is_bubble() {
-            let thought = *frame == TextFrame::ThoughtBubble;
-            *tail = Some(BubbleTail::default_for(draft.bounds, thought));
+        if tail.is_some() {
+            *tail = Some(BubbleTail::default_for_frame(draft.bounds, *frame));
         }
     }
 }
@@ -1917,6 +2019,9 @@ mod tests {
                 font_size: 20.0,
                 frame: TextFrame::SpeechBubble,
                 tail: Some(tail),
+                corner_radius: DEFAULT_CORNER_RADIUS,
+                outline_width: 0.0,
+                outline_color: 0xFF00_0000,
             },
             stroke_enabled: true,
             fill: None,
@@ -1955,6 +2060,9 @@ mod tests {
                 font_size: 20.0,
                 frame: TextFrame::SpeechBubble,
                 tail: Some(tail),
+                corner_radius: DEFAULT_CORNER_RADIUS,
+                outline_width: 0.0,
+                outline_color: 0xFF00_0000,
             },
             stroke_enabled: true,
             fill: None,
@@ -2566,6 +2674,213 @@ mod tests {
     fn new_tool_ids_roundtrip() {
         for tool in [Tool::Line, Tool::Highlighter, Tool::Spotlight, Tool::Eraser] {
             assert_eq!(Tool::from_id(tool.id()), Some(tool), "{tool:?}");
+        }
+    }
+
+    #[test]
+    fn text_frame_ids_roundtrip_including_diamond() {
+        use crate::overlay::toolbar;
+        assert_eq!(TextFrame::ALL.len(), 6);
+        for frame in TextFrame::ALL {
+            assert_eq!(TextFrame::from_id(frame.id()), Some(frame), "{frame:?}");
+            assert!(!frame.label().is_empty());
+        }
+        assert_eq!(
+            TextFrame::from_id(toolbar::PROP_TEXT_DIAMOND),
+            Some(TextFrame::Diamond)
+        );
+        // 菱形是普通边框，不会默认带尾巴。
+        assert!(!TextFrame::Diamond.is_bubble());
+    }
+
+    #[test]
+    fn bubble_body_choice_reaches_new_bubbles_only() {
+        let mut s = Session::new();
+        s.tool = Tool::SpeechBubble;
+        s.bubble_body = TextFrame::Diamond;
+        s.pointer_pressed(pt(10.0, 10.0));
+        s.pointer_moved(pt(110.0, 60.0));
+        s.pointer_released();
+        let el = s.elements.last().expect("diamond bubble added");
+        match &el.shape {
+            Shape::Text {
+                frame,
+                tail: Some(t),
+                ..
+            } => {
+                assert_eq!(*frame, TextFrame::Diamond);
+                assert_eq!(
+                    *t,
+                    BubbleTail::default_for_frame(el.bounds, TextFrame::Diamond)
+                );
+                assert_ne!(*t, BubbleTail::default_for(el.bounds, false));
+            }
+            other => panic!("expected diamond bubble, got {other:?}"),
+        }
+
+        // 改主体只影响之后新建的气泡；已有气泡仍是菱形。
+        s.bubble_body = TextFrame::ThoughtBubble;
+        s.pointer_pressed(pt(200.0, 10.0));
+        s.pointer_moved(pt(300.0, 60.0));
+        s.pointer_released();
+        let thought = s.elements.last().expect("thought bubble added");
+        match &thought.shape {
+            Shape::Text {
+                frame,
+                tail: Some(t),
+                ..
+            } => {
+                assert_eq!(*frame, TextFrame::ThoughtBubble);
+                assert_eq!(*t, BubbleTail::default_for(thought.bounds, true));
+                assert_ne!(*t, BubbleTail::default_for(thought.bounds, false));
+            }
+            other => panic!("expected thought bubble, got {other:?}"),
+        }
+        assert!(matches!(
+            &s.elements[0].shape,
+            Shape::Text {
+                frame: TextFrame::Diamond,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn diamond_bubble_tail_handles_are_draggable() {
+        let bounds = Rect::new(10.0, 10.0, 100.0, 50.0);
+        let tail = BubbleTail::default_for(bounds, false);
+        let el = Element {
+            id: 7,
+            bounds,
+            stroke: 0xFFFF_FFFF,
+            stroke_width: 2.0,
+            line_style: LineStyle::Solid,
+            shape: Shape::Text {
+                text: "hi".to_string(),
+                font_size: TEXT_FONT_SIZE,
+                frame: TextFrame::Diamond,
+                tail: Some(tail),
+                corner_radius: DEFAULT_CORNER_RADIUS,
+                outline_width: 0.0,
+                outline_color: 0xFF00_0000,
+            },
+            stroke_enabled: true,
+            fill: None,
+            arrow_ends: ArrowEnds::End,
+            arrow_head: ArrowHead::Filled,
+        };
+        let drag = tail_drag_at(&el, tail.tip, 8.0).expect("tip handle");
+        assert_eq!(drag.id, el.id);
+        assert_eq!(drag.kind, BubbleDragKind::TailTip);
+        assert_eq!(drag.original, tail);
+        assert_eq!(
+            tail_drag_at(&el, tail.base1, 8.0).map(|d| d.kind),
+            Some(BubbleDragKind::TailBase1)
+        );
+        assert_eq!(
+            tail_drag_at(&el, tail.base2, 8.0).map(|d| d.kind),
+            Some(BubbleDragKind::TailBase2)
+        );
+    }
+
+    #[test]
+    fn stale_tail_with_no_frame_has_no_drag_handles() {
+        let bounds = Rect::new(10.0, 10.0, 100.0, 50.0);
+        let tail = BubbleTail::default_for(bounds, false);
+        let make = |frame| Element {
+            id: 7,
+            bounds,
+            stroke: 0xFFFF_FFFF,
+            stroke_width: 2.0,
+            line_style: LineStyle::Solid,
+            shape: Shape::Text {
+                text: "hi".to_string(),
+                font_size: TEXT_FONT_SIZE,
+                frame,
+                tail: Some(tail),
+                corner_radius: DEFAULT_CORNER_RADIUS,
+                outline_width: 0.0,
+                outline_color: 0xFF00_0000,
+            },
+            stroke_enabled: true,
+            fill: None,
+            arrow_ends: ArrowEnds::End,
+            arrow_head: ArrowHead::Filled,
+        };
+        let stale = make(TextFrame::None);
+        assert!(tail_drag_at(&stale, tail.tip, 8.0).is_none());
+        assert!(tail_drag_at(&stale, tail.base1, 8.0).is_none());
+        assert!(!stale.hit_test(tail.tip));
+        // Rect/Ellipse/Diamond bubble bodies legitimately carry tails.
+        let framed = make(TextFrame::Diamond);
+        assert_eq!(
+            tail_drag_at(&framed, tail.tip, 8.0).map(|d| d.kind),
+            Some(BubbleDragKind::TailTip)
+        );
+        assert!(framed.hit_test(tail.tip));
+    }
+
+    #[test]
+    fn corner_and_outline_defaults_reach_both_text_paths() {
+        let mut s = Session::new();
+        s.set_corner_radius(12.0);
+        s.set_text_outline_width(3.0);
+        s.set_text_outline_color(0x80FF_0000);
+        let assert_shape = |el: &Element| match &el.shape {
+            Shape::Text {
+                corner_radius,
+                outline_width,
+                outline_color,
+                ..
+            } => {
+                assert_eq!(*corner_radius, 12.0);
+                assert_eq!(*outline_width, 3.0);
+                assert_eq!(*outline_color, 0x80FF_0000);
+            }
+            other => panic!("expected Shape::Text, got {other:?}"),
+        };
+        s.add_text(pt(10.0, 10.0), "hello");
+        assert_shape(s.elements.last().expect("text added"));
+        s.tool = Tool::SpeechBubble;
+        s.pointer_pressed(pt(200.0, 10.0));
+        s.pointer_moved(pt(300.0, 60.0));
+        s.pointer_released();
+        assert_shape(s.elements.last().expect("bubble draft added"));
+    }
+
+    #[test]
+    fn scaled_element_scales_corner_radius() {
+        let el = Element {
+            id: 1,
+            bounds: Rect::new(10.0, 20.0, 100.0, 40.0),
+            stroke: 0xFFFF_FFFF,
+            stroke_width: 2.0,
+            line_style: LineStyle::Solid,
+            shape: Shape::Text {
+                text: "hi".to_string(),
+                font_size: TEXT_FONT_SIZE,
+                frame: TextFrame::Rect,
+                tail: None,
+                corner_radius: 8.0,
+                outline_width: 3.0,
+                outline_color: 0xFF00_0000,
+            },
+            stroke_enabled: true,
+            fill: None,
+            arrow_ends: ArrowEnds::End,
+            arrow_head: ArrowHead::Filled,
+        };
+        let scaled = el.scaled(2.0);
+        match &scaled.shape {
+            Shape::Text {
+                corner_radius,
+                outline_width,
+                ..
+            } => {
+                assert_eq!(*corner_radius, 16.0);
+                assert_eq!(*outline_width, 6.0);
+            }
+            other => panic!("expected text, got {other:?}"),
         }
     }
 }

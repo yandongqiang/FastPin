@@ -69,9 +69,12 @@ pub const PROP_BADGE_SQUARE: &str = "propBadgeSquare";
 pub const PROP_TEXT_NONE: &str = "propTextNone";
 pub const PROP_TEXT_RECT: &str = "propTextRect";
 pub const PROP_TEXT_ELLIPSE: &str = "propTextEllipse";
+pub const PROP_TEXT_DIAMOND: &str = "propTextDiamond";
 /// 对话 / 思考气泡。
 pub const PROP_TEXT_SPEECH: &str = "propTextSpeech";
 pub const PROP_TEXT_THOUGHT: &str = "propTextThought";
+/// 文字轮廓颜色按钮：弹出第二个色板，只写 `Session.text_outline_color`。
+pub const PROP_TEXT_OUTLINE_COLOR: &str = "propTextOutlineColor";
 
 /// Stroke width range of the draggable slider, in image px.
 pub const STROKE_MIN: f64 = 1.0;
@@ -80,6 +83,14 @@ pub const STROKE_MAX: f64 = 20.0;
 /// Number bubble radius range, in image px (`BADGE_RADIUS` sits inside it).
 pub const BADGE_MIN_RADIUS: f64 = 8.0;
 pub const BADGE_MAX_RADIUS: f64 = 40.0;
+
+/// Corner radius range for framed text / rectangular bubble bodies, in image px.
+pub const CORNER_MIN: f64 = 0.0;
+pub const CORNER_MAX: f64 = 24.0;
+
+/// Glyph outline width range for text annotations, in image px. 0 disables it.
+pub const TEXT_OUTLINE_MIN: f64 = 0.0;
+pub const TEXT_OUTLINE_MAX: f64 = 6.0;
 
 pub const CUSTOMIZABLE: &[&str] = &[
     COLOR,
@@ -228,6 +239,27 @@ pub fn fraction_for_badge_radius(radius: f64) -> f64 {
         / (BADGE_MAX_RADIUS - BADGE_MIN_RADIUS)
 }
 
+pub fn corner_radius_for_fraction(f: f64) -> f64 {
+    (CORNER_MIN + (CORNER_MAX - CORNER_MIN) * f.clamp(0.0, 1.0))
+        .round()
+        .clamp(CORNER_MIN, CORNER_MAX)
+}
+
+pub fn fraction_for_corner_radius(radius: f64) -> f64 {
+    (radius.clamp(CORNER_MIN, CORNER_MAX) - CORNER_MIN) / (CORNER_MAX - CORNER_MIN)
+}
+
+pub fn outline_width_for_fraction(f: f64) -> f64 {
+    (TEXT_OUTLINE_MIN + (TEXT_OUTLINE_MAX - TEXT_OUTLINE_MIN) * f.clamp(0.0, 1.0))
+        .round()
+        .clamp(TEXT_OUTLINE_MIN, TEXT_OUTLINE_MAX)
+}
+
+pub fn fraction_for_outline_width(width: f64) -> f64 {
+    (width.clamp(TEXT_OUTLINE_MIN, TEXT_OUTLINE_MAX) - TEXT_OUTLINE_MIN)
+        / (TEXT_OUTLINE_MAX - TEXT_OUTLINE_MIN)
+}
+
 /// Centre of button `index` on a bar drawn at `bar`.
 pub fn item_center_x(bar: Rect, index: usize) -> f64 {
     bar.x + PAD + index as f64 * (BTN + ITEM_GAP) + BTN / 2.0
@@ -277,6 +309,7 @@ pub const TOOLBAR_ICONS: &[&str] = &[
     "toolbar/select.svg",
     "toolbar/rect.svg",
     "toolbar/ellipse.svg",
+    "toolbar/diamond.svg",
     "toolbar/shape.svg",
     "toolbar/arrowGroup.svg",
     "toolbar/number.svg",
@@ -382,8 +415,10 @@ pub fn icon_path(id: &str) -> Option<&'static str> {
         PROP_TEXT_NONE => "toolbar/text.svg",
         PROP_TEXT_RECT => "toolbar/rect.svg",
         PROP_TEXT_ELLIPSE => "toolbar/ellipse.svg",
+        PROP_TEXT_DIAMOND => "toolbar/diamond.svg",
         PROP_TEXT_SPEECH => "toolbar/text.svg",
         PROP_TEXT_THOUGHT => "toolbar/text.svg",
+        PROP_TEXT_OUTLINE_COLOR => "toolbar/propStroke.svg",
         _ => return None,
     })
 }
@@ -447,11 +482,14 @@ pub fn label(id: &str) -> &'static str {
         PROP_BADGE_FILLED => "实心圆",
         PROP_BADGE_HOLLOW => "空心圆",
         PROP_BADGE_SQUARE => "方形",
-        PROP_TEXT_NONE => "无边框",
-        PROP_TEXT_RECT => "矩形边框",
-        PROP_TEXT_ELLIPSE => "椭圆边框",
-        PROP_TEXT_SPEECH => "对话气泡",
-        PROP_TEXT_THOUGHT => "云朵气泡",
+        // 这些按钮改的是新建标注的默认值，已有标注不会被重新造型。
+        PROP_TEXT_NONE => "无边框（仅新建生效）",
+        PROP_TEXT_RECT => "矩形边框（仅新建生效）",
+        PROP_TEXT_ELLIPSE => "椭圆边框（仅新建生效）",
+        PROP_TEXT_DIAMOND => "菱形边框（仅新建生效）",
+        PROP_TEXT_SPEECH => "对话气泡（仅新建生效）",
+        PROP_TEXT_THOUGHT => "云朵气泡（仅新建生效）",
+        PROP_TEXT_OUTLINE_COLOR => "文字轮廓颜色（仅新建生效）",
         _ => "",
     }
 }
@@ -726,19 +764,25 @@ pub fn place_panel_with_policy(
 // ---- second row layout ------------------------------------------------------
 
 /// One cell of the properties row: an icon button, the draggable width
-/// slider, or the number bubble size slider (both track + px readout).
+/// slider, the number bubble size slider, the text corner-radius slider or
+/// the glyph outline-width slider (all sliders are track + px readout).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PropCell {
     Btn(&'static str),
     WidthSlider,
     BadgeSizeSlider,
+    CornerSlider,
+    OutlineWidthSlider,
 }
 
 impl PropCell {
     pub fn width(self) -> f64 {
         match self {
             Self::Btn(_) => BTN,
-            Self::WidthSlider | Self::BadgeSizeSlider => SLIDER_W,
+            Self::WidthSlider
+            | Self::BadgeSizeSlider
+            | Self::CornerSlider
+            | Self::OutlineWidthSlider => SLIDER_W,
         }
     }
 }
@@ -1177,6 +1221,17 @@ mod tests {
     }
 
     #[test]
+    fn diamond_prop_button_uses_its_own_icon() {
+        let diamond = icon_path(PROP_TEXT_DIAMOND).expect("diamond prop icon");
+        assert_ne!(
+            diamond,
+            icon_path(PROP_TEXT_RECT).expect("rect icon"),
+            "not the rectangle icon"
+        );
+        assert!(TOOLBAR_ICONS.contains(&diamond));
+    }
+
+    #[test]
     fn swatches_stay_inside_the_monitor_horizontally() {
         let mon = Rect::new(0.0, 0.0, 1920.0, 1080.0);
         let bar = Rect::new(1800.0, 600.0, bar_size(15).0, H);
@@ -1205,6 +1260,7 @@ mod tests {
             PROP_BADGE_FILLED,
             PROP_BADGE_HOLLOW,
             PROP_BADGE_SQUARE,
+            PROP_TEXT_DIAMOND,
         ];
         for id in ids {
             let path = icon_path(id).unwrap_or_else(|| panic!("{id} has no icon"));
@@ -1270,6 +1326,32 @@ mod tests {
         assert_eq!(alpha_for_fraction(-1.0), 0);
         assert_eq!(alpha_for_fraction(0.55), 55);
         assert_eq!(alpha_for_fraction(9.0), 100);
+    }
+
+    #[test]
+    fn corner_radius_roundtrips_through_fractions() {
+        for r in [0.0, 1.0, 8.0, 12.0, 24.0] {
+            assert_eq!(corner_radius_for_fraction(fraction_for_corner_radius(r)), r);
+        }
+        assert_eq!(corner_radius_for_fraction(0.0), CORNER_MIN);
+        assert_eq!(corner_radius_for_fraction(1.0), CORNER_MAX);
+        assert_eq!(fraction_for_corner_radius(CORNER_MIN), 0.0);
+        assert_eq!(fraction_for_corner_radius(CORNER_MAX), 1.0);
+        assert_eq!(corner_radius_for_fraction(-1.0), CORNER_MIN);
+        assert_eq!(corner_radius_for_fraction(9.0), CORNER_MAX);
+        assert_eq!(fraction_for_corner_radius(100.0), 1.0);
+    }
+
+    #[test]
+    fn outline_width_roundtrips_through_fractions() {
+        for w in [0.0, 1.0, 3.0, 6.0] {
+            assert_eq!(outline_width_for_fraction(fraction_for_outline_width(w)), w);
+        }
+        assert_eq!(outline_width_for_fraction(-1.0), TEXT_OUTLINE_MIN);
+        assert_eq!(outline_width_for_fraction(9.0), TEXT_OUTLINE_MAX);
+        assert_eq!(fraction_for_outline_width(-1.0), 0.0);
+        assert_eq!(fraction_for_outline_width(100.0), 1.0);
+        assert_eq!(PropCell::OutlineWidthSlider.width(), SLIDER_W);
     }
 
     #[test]

@@ -1719,6 +1719,7 @@ impl PinView {
         {
             let e = &mut *edit.borrow_mut();
             e.color_open = false;
+            e.outline_color_open = false;
             e.session.shape_open = false;
             annotate::commit_text_draft(&mut e.session, &mut e.text);
             match e.session.pointer_pressed(pt) {
@@ -2614,6 +2615,8 @@ impl Render for PinView {
                             elements: &e.session.elements,
                             draft: e.text.as_ref(),
                             stroke: e.session.stroke_argb(),
+                            outline_width: e.session.text_outline_width,
+                            outline_color: e.session.text_outline_color,
                         })
                         .into_any_element(),
                     ])

@@ -77,6 +77,17 @@ pub fn apply_annotations(
                     center.x -= origin_x;
                     center.y -= origin_y;
                 }
+                // The body moves with `bounds`, but text_frame_coverage reads
+                // tail points directly. Translate them too or the exported
+                // tail stays in full-screen coordinates (usually clipped).
+                Shape::Text { tail: Some(t), .. } => {
+                    t.tip.x -= origin_x;
+                    t.tip.y -= origin_y;
+                    t.base1.x -= origin_x;
+                    t.base1.y -= origin_y;
+                    t.base2.x -= origin_x;
+                    t.base2.y -= origin_y;
+                }
                 _ => {}
             }
             local
@@ -107,7 +118,11 @@ fn draw_element(buf: &mut Bgra<'_>, el: &Element) {
     match &el.shape {
         Shape::Mosaic { points, block_size } => draw_mosaic(buf, points, *block_size),
         Shape::Text {
-            text, font_size, ..
+            text,
+            font_size,
+            outline_width,
+            outline_color,
+            ..
         } => {
             // 文字框边框走共享 coverage：先填充、后描边，最后贴文字。
             let coverage = element_coverage(el);
@@ -117,7 +132,15 @@ fn draw_element(buf: &mut Bgra<'_>, el: &Element) {
             if let Some(mask) = &coverage.stroke {
                 blend_mask(buf, mask, color);
             }
-            draw_text(buf, el.bounds, text, *font_size, el.stroke);
+            draw_text(
+                buf,
+                el.bounds,
+                text,
+                *font_size,
+                el.stroke,
+                *outline_width,
+                *outline_color,
+            );
         }
         Shape::Badge {
             number,
@@ -365,6 +388,10 @@ pub fn element_coverage(el: &Element) -> ElementCoverage {
             ..
         } => text_frame_coverage(el, TextFrame::Ellipse),
         Shape::Text {
+            frame: TextFrame::Diamond,
+            ..
+        } => text_frame_coverage(el, TextFrame::Diamond),
+        Shape::Text {
             frame: TextFrame::SpeechBubble,
             ..
         } => text_frame_coverage(el, TextFrame::SpeechBubble),
@@ -381,20 +408,48 @@ pub fn element_coverage(el: &Element) -> ElementCoverage {
 /// 气泡在主体之外叠加尾巴（对话三角 / 思考小圆点轨迹），与主体共用
 /// stroke/fill；merge_masks 合并，不重叠处不会被压淡。
 fn text_frame_coverage(el: &Element, frame: TextFrame) -> ElementCoverage {
-    let tail = match &el.shape {
-        Shape::Text { tail, .. } => *tail,
-        _ => None,
+    let (tail, corner_radius) = match &el.shape {
+        Shape::Text {
+            tail,
+            corner_radius,
+            ..
+        } => (*tail, *corner_radius),
+        _ => (None, 0.0),
+    };
+    // 圆角只作用于矩形/对话气泡主体；椭圆/菱形/思考气泡保持原样。
+    let rounded = matches!(frame, TextFrame::Rect | TextFrame::SpeechBubble)
+        && corner_radius > 0.0;
+    let rounded_pts = if rounded {
+        rounded_rect_points(el.bounds, corner_radius)
+    } else {
+        Vec::new()
     };
     let body_outline = match frame {
+        TextFrame::Rect | TextFrame::SpeechBubble if rounded => {
+            let mut pts = rounded_pts.clone();
+            if let Some(first) = pts.first().copied() {
+                pts.push(first); // 闭合描边，和 rect_outline_points 一致
+            }
+            pts
+        }
         TextFrame::Rect | TextFrame::SpeechBubble => rect_outline_points(el.bounds).to_vec(),
         TextFrame::Ellipse => ellipse_ring(el.bounds, 96),
-        // 思考气泡：云朵主体，不是椭圆；不加菱形。
+        TextFrame::Diamond => {
+            let mut pts = diamond_points(el.bounds);
+            if let Some(first) = pts.first().copied() {
+                pts.push(first); // 闭合描边，和 rect_outline_points 一致
+            }
+            pts
+        }
+        // 思考气泡：云朵主体，不是椭圆。
         TextFrame::ThoughtBubble => cloud_bubble_points(el.bounds),
         TextFrame::None => Vec::new(),
     };
     let body_fill = match frame {
+        TextFrame::Rect | TextFrame::SpeechBubble if rounded => polygon_fill_mask(&rounded_pts),
         TextFrame::Rect | TextFrame::SpeechBubble => rect_fill_mask(el.bounds),
         TextFrame::Ellipse => ellipse_fill_mask(el.bounds),
+        TextFrame::Diamond => polygon_fill_mask(&diamond_points(el.bounds)),
         TextFrame::ThoughtBubble => polygon_fill_mask(&cloud_bubble_points(el.bounds)),
         TextFrame::None => None,
     };
@@ -406,9 +461,12 @@ fn text_frame_coverage(el: &Element, frame: TextFrame) -> ElementCoverage {
         None
     };
 
+    // 陈旧数据可能让 frame=None 的元素也带着 tail；预览不会画它，
+    // coverage 也不能在主体之外多画出尾巴。
+    let tail = if frame == TextFrame::None { None } else { tail };
     if let Some(t) = tail {
-        if matches!(frame, TextFrame::SpeechBubble) {
-            // 对话：三角尾巴；主体和尾巴共用颜色/线型。
+        if frame != TextFrame::ThoughtBubble {
+            // 对话（含矩形/椭圆/菱形主体的气泡）：三角尾巴；主体和尾巴共用颜色/线型。
             if el.fill.is_some() {
                 fill = merge_opt(fill, triangles_mask(&[(t.base1, t.base2, t.tip)]));
             }
@@ -457,7 +515,31 @@ fn merge_opt(a: Option<CoverageMask>, b: Option<CoverageMask>) -> Option<Coverag
     }
 }
 
-/// 云朵气泡主体：椭圆轮廓叠加周期波动，得到波浪状云朵；不加菱形。
+/// 菱形主体：上、右、下、左四个中点，顺时针闭合（描边与填充共用）。
+fn diamond_points(bounds: Rect) -> Vec<Point> {
+    let cx = bounds.x + bounds.width * 0.5;
+    let cy = bounds.y + bounds.height * 0.5;
+    vec![
+        Point {
+            x: cx,
+            y: bounds.y,
+        },
+        Point {
+            x: bounds.x + bounds.width,
+            y: cy,
+        },
+        Point {
+            x: cx,
+            y: bounds.y + bounds.height,
+        },
+        Point {
+            x: bounds.x,
+            y: cy,
+        },
+    ]
+}
+
+/// 云朵气泡主体：椭圆轮廓叠加周期波动，得到波浪状云朵。
 fn cloud_bubble_points(bounds: Rect) -> Vec<Point> {
     let cx = bounds.x + bounds.width * 0.5;
     let cy = bounds.y + bounds.height * 0.5;
@@ -988,6 +1070,40 @@ fn rect_outline_points(r: Rect) -> [Point; 5] {
     [p0, p1, p2, p3, p0]
 }
 
+/// Arc segments sampled per corner of a rounded rectangle.
+const ROUNDED_ARC_SEGMENTS: usize = 8;
+
+/// Clockwise rounded-rectangle outline (left unclosed; the caller appends the
+/// first point for a closed stroke). `radius` is clamped to half the shorter
+/// side so the arcs never cross into the opposite corner.
+fn rounded_rect_points(bounds: Rect, radius: f64) -> Vec<Point> {
+    let r = radius
+        .max(0.0)
+        .min((bounds.width * 0.5).min(bounds.height * 0.5));
+    let (x0, y0) = (bounds.x, bounds.y);
+    let (x1, y1) = (x0 + bounds.width, y0 + bounds.height);
+    let quarter = std::f64::consts::FRAC_PI_2;
+    // (arc centre, starting angle) in screen coordinates, clockwise:
+    // top-left -> top-right -> bottom-right -> bottom-left.
+    let corners = [
+        ((x0 + r, y0 + r), std::f64::consts::PI),
+        ((x1 - r, y0 + r), 3.0 * quarter),
+        ((x1 - r, y1 - r), 0.0),
+        ((x0 + r, y1 - r), quarter),
+    ];
+    let mut pts = Vec::with_capacity(4 * (ROUNDED_ARC_SEGMENTS + 1));
+    for ((cx, cy), start) in corners {
+        for i in 0..=ROUNDED_ARC_SEGMENTS {
+            let angle = start + quarter * i as f64 / ROUNDED_ARC_SEGMENTS as f64;
+            pts.push(Point {
+                x: cx + r * angle.cos(),
+                y: cy + r * angle.sin(),
+            });
+        }
+    }
+    pts
+}
+
 /// Antialiased stroke coverage: round-capped capsules, coverage from the distance
 /// to each segment, so caps and joints come out round. Coverage is accumulated
 /// into the mask with max, so overlapping segments (a pen stroke samples far
@@ -1479,26 +1595,9 @@ fn load_watermark_image(wm: &Watermark) -> Option<(Vec<u8>, u32, u32)> {
     Some((out, w, h))
 }
 
-/// Rasterizes `text` through DirectWrite/Direct2D (the same face as the overlay
-/// preview) and composites the premultiplied result at `bounds`'s origin. The
-/// raster's own size defines the extent -- unlike the old placeholder there is
-/// no `bounds.width` clamp, matching the preview, which does not clip either.
-fn draw_text(buf: &mut Bgra<'_>, bounds: Rect, text: &str, font_size: f64, argb: u32) {
-    let (px_data, w, h) = match text_raster::rasterize(text, font_size, argb) {
-        Ok(v) => v,
-        Err(e) => {
-            crate::perf::log_app(&format!("text raster failed: {e}"));
-            return;
-        }
-    };
-    // 栅格尺寸已由 raster_size 检查过；这里再独立复核一次，超预算只跳过这条
-    // 标注，不影响同一张图上的其他元素。
-    if !text_layer_within_budget(w, h, px_data.len()) {
-        crate::perf::log_app("text annotation skipped: raster over budget");
-        return;
-    }
-    let x0 = bounds.x.floor() as i32;
-    let y0 = bounds.y.floor() as i32;
+/// Source-over one premultiplied text raster into the crop at `(x0, y0)`.
+/// Factored out so the outline can be blitted eight times before the fill.
+fn blit_text_raster(buf: &mut Bgra<'_>, px_data: &[u8], w: u32, h: u32, x0: i32, y0: i32) {
     let stride = (w * 4) as usize;
     for row in 0..h as usize {
         for col in 0..w as usize {
@@ -1524,6 +1623,93 @@ fn draw_text(buf: &mut Bgra<'_>, bounds: Rect, text: &str, font_size: f64, argb:
             );
         }
     }
+}
+
+/// Rasterizes `text` through DirectWrite/Direct2D (the same face as the overlay
+/// preview) and composites the premultiplied result at `bounds`'s origin. The
+/// raster's own size defines the extent -- unlike the old placeholder there is
+/// no `bounds.width` clamp, matching the preview, which does not clip either.
+/// With `outline_width > 0` the glyph is first painted in `outline_color` at
+/// eight integer-pixel neighbours, then the normal fill goes down on top.
+fn draw_text(
+    buf: &mut Bgra<'_>,
+    bounds: Rect,
+    text: &str,
+    font_size: f64,
+    argb: u32,
+    outline_width: f64,
+    outline_color: u32,
+) {
+    draw_text_with_raster(
+        buf,
+        bounds,
+        text,
+        font_size,
+        argb,
+        outline_width,
+        outline_color,
+        text_raster::rasterize,
+    );
+}
+
+/// Same text pipeline with an injectable rasterizer, so a unit test can fail
+/// the outline pass deterministically and verify the fill still runs.
+fn draw_text_with_raster<F>(
+    buf: &mut Bgra<'_>,
+    bounds: Rect,
+    text: &str,
+    font_size: f64,
+    argb: u32,
+    outline_width: f64,
+    outline_color: u32,
+    raster: F,
+) where
+    F: Fn(&str, f64, u32) -> crate::error::Result<(Vec<u8>, u32, u32)>,
+{
+    let x0 = bounds.x.floor() as i32;
+    let y0 = bounds.y.floor() as i32;
+    if outline_width > 0.0 {
+        let r = outline_width.round().max(1.0) as i32;
+        match raster(text, font_size, outline_color) {
+            Ok((outline_px, ow, oh)) => {
+                // 和正文一样独立复核预算；超限只跳过描边，正文照常贴出。
+                if !text_layer_within_budget(ow, oh, outline_px.len()) {
+                    crate::perf::log_app("text outline skipped: raster over budget");
+                } else {
+                    for (dx, dy) in [
+                        (r, 0),
+                        (-r, 0),
+                        (0, r),
+                        (0, -r),
+                        (r, r),
+                        (r, -r),
+                        (-r, r),
+                        (-r, -r),
+                    ] {
+                        blit_text_raster(buf, &outline_px, ow, oh, x0 + dx, y0 + dy);
+                    }
+                }
+            }
+            Err(e) => {
+                // 描边栅格失败只丢描边：正文仍必须贴出，否则长文本会整条消失。
+                crate::perf::log_app(&format!("text outline raster failed: {e}"));
+            }
+        }
+    }
+    let (px_data, w, h) = match raster(text, font_size, argb) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::perf::log_app(&format!("text raster failed: {e}"));
+            return;
+        }
+    };
+    // 栅格尺寸已由 raster_size 检查过；这里再独立复核一次，超预算只跳过这条
+    // 标注，不影响同一张图上的其他元素。
+    if !text_layer_within_budget(w, h, px_data.len()) {
+        crate::perf::log_app("text annotation skipped: raster over budget");
+        return;
+    }
+    blit_text_raster(buf, &px_data, w, h, x0, y0);
 }
 
 /// Same helper Complete/Save uses after GPU crop: annotate then PNG-encode.
@@ -1607,6 +1793,73 @@ mod tests {
             text_layer_within_budget(4, 4, 4 * 4 * 4),
             "a normal raster must pass"
         );
+    }
+
+    /// A failed outline raster must not take the body text down with it. The
+    /// rasterizer is injected here so the outline pass fails deterministically.
+    #[test]
+    fn outline_raster_failure_keeps_the_fill_text() {
+        let (mut px, stride) = solid(8, 8, [0, 0, 0, 255]);
+        let outline_color = 0xFFFF_FF00;
+        let fill_color = 0xFFFF_0000;
+        let raster = |_text: &str, _font: f64, color: u32| {
+            if color == outline_color {
+                return Err(crate::error::Error::new("forced outline failure"));
+            }
+            // One opaque red premultiplied BGRA pixel.
+            Ok((vec![0u8, 0, 255, 255], 1u32, 1u32))
+        };
+        {
+            let mut buf = Bgra {
+                pixels: &mut px,
+                width: 8,
+                height: 8,
+                stride,
+            };
+            draw_text_with_raster(
+                &mut buf,
+                Rect::new(2.0, 2.0, 8.0, 8.0),
+                "x",
+                16.0,
+                fill_color,
+                2.0,
+                outline_color,
+                raster,
+            );
+        }
+        let at = |x: u32, y: u32| -> [u8; 4] {
+            let i = (y * stride + x * 4) as usize;
+            [px[i], px[i + 1], px[i + 2], px[i + 3]]
+        };
+        assert_eq!(at(2, 2), [0, 0, 255, 255], "fill text was dropped");
+        assert_eq!(at(4, 2), [0, 0, 0, 255], "outline should have been skipped");
+
+        // The existing contract holds: a failing *fill* raster still drops
+        // the annotation entirely.
+        let (mut px2, stride2) = solid(8, 8, [0, 0, 0, 255]);
+        let fail_all = |_text: &str, _font: f64, _color: u32| {
+            Err::<(Vec<u8>, u32, u32), _>(crate::error::Error::new("forced fill failure"))
+        };
+        {
+            let mut buf = Bgra {
+                pixels: &mut px2,
+                width: 8,
+                height: 8,
+                stride: stride2,
+            };
+            draw_text_with_raster(
+                &mut buf,
+                Rect::new(2.0, 2.0, 8.0, 8.0),
+                "x",
+                16.0,
+                fill_color,
+                0.0,
+                outline_color,
+                fail_all,
+            );
+        }
+        let i = (2 * stride2 + 2 * 4) as usize;
+        assert_eq!(&px2[i..i + 4], &[0, 0, 0, 255]);
     }
 
     /// A smudge stroke sweeping left-to-right across the middle of `bounds`.
@@ -2092,6 +2345,9 @@ mod tests {
                 font_size: 20.0,
                 frame: TextFrame::None,
                 tail: None,
+                corner_radius: crate::overlay::editor::DEFAULT_CORNER_RADIUS,
+                outline_width: 0.0,
+                outline_color: 0xFF00_0000,
             },
         };
         apply_annotations(&mut px, 200, 64, stride, 0.0, 0.0, &[el]);
@@ -2114,8 +2370,172 @@ mod tests {
         assert!(changed_in_box, "no pixels changed inside the text bounds");
     }
 
+    #[test]
+    fn draw_text_outline_adds_pixels_and_differs_from_plain() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let (w, h) = (160u32, 48u32);
+        let stride = w * 4;
+        let base = vec![0u8; (stride * h) as usize];
+        let bounds = Rect::new(8.0, 8.0, 100.0, 30.0);
+        let mut plain = base.clone();
+        {
+            let mut buf = Bgra {
+                pixels: &mut plain,
+                width: w,
+                height: h,
+                stride,
+            };
+            draw_text(
+                &mut buf,
+                bounds,
+                "FastPin",
+                20.0,
+                0xFFFF_FFFF,
+                0.0,
+                0xFF00_0000,
+            );
+        }
+        let mut outlined = base;
+        {
+            let mut buf = Bgra {
+                pixels: &mut outlined,
+                width: w,
+                height: h,
+                stride,
+            };
+            draw_text(
+                &mut buf,
+                bounds,
+                "FastPin",
+                20.0,
+                0xFFFF_FFFF,
+                3.0,
+                0xFFFF_0000,
+            );
+        }
+        let painted = |px: &[u8]| {
+            px.chunks_exact(4)
+                .filter(|c| c[0] != 0 || c[1] != 0 || c[2] != 0)
+                .count()
+        };
+        let plain_pixels = painted(&plain);
+        let outlined_pixels = painted(&outlined);
+        assert!(plain_pixels > 0, "plain text raster was empty");
+        assert!(
+            outlined_pixels > plain_pixels,
+            "outline did not add pixels: {outlined_pixels} vs {plain_pixels}"
+        );
+        assert_ne!(plain, outlined, "outlined text must differ from plain text");
+    }
+
     fn covered(mask: &CoverageMask) -> usize {
         mask.data.iter().filter(|&&v| v > 0).count()
+    }
+
+    #[test]
+    fn diamond_text_frame_renders_fill_and_outline() {
+        let el = Element {
+            stroke_enabled: true,
+            fill: Some(0x80FF_FFFF),
+            arrow_ends: Default::default(),
+            arrow_head: Default::default(),
+            id: 41,
+            bounds: Rect::new(10.0, 10.0, 80.0, 60.0),
+            stroke: 0xFFFF_FFFF,
+            stroke_width: 2.0,
+            line_style: LineStyle::Solid,
+            shape: Shape::Text {
+                text: "diamond".to_string(),
+                font_size: 20.0,
+                frame: TextFrame::Diamond,
+                tail: None,
+                corner_radius: crate::overlay::editor::DEFAULT_CORNER_RADIUS,
+                outline_width: 0.0,
+                outline_color: 0xFF00_0000,
+            },
+        };
+        let cov = element_coverage(&el);
+        let fill = cov.fill.expect("diamond fill");
+        let outline = cov.stroke.expect("diamond outline");
+        assert!(covered(&fill) > 200, "diamond fill too small");
+        assert!(covered(&outline) > 50, "diamond outline too small");
+        let mask = element_mask(&el).expect("diamond coverage");
+
+        // 菱形主体的气泡同样画三角尾巴：尾巴尖端在主体外，覆盖像素应增加。
+        let mut bubble = el.clone();
+        if let Shape::Text { tail, .. } = &mut bubble.shape {
+            *tail = Some(crate::overlay::editor::BubbleTail::default_for(el.bounds, false));
+        }
+        let with_tail = element_mask(&bubble).expect("diamond bubble coverage");
+        assert!(covered(&with_tail) > covered(&mask), "triangle tail not drawn");
+    }
+
+    #[test]
+    fn rounded_rect_points_stay_inside_bounds() {
+        let bounds = Rect::new(10.0, 20.0, 100.0, 60.0);
+        let pts = rounded_rect_points(bounds, 12.0);
+        assert_eq!(pts.len(), 4 * (ROUNDED_ARC_SEGMENTS + 1));
+        // An oversized radius is clamped to half the shorter side.
+        let clamped = rounded_rect_points(bounds, 1000.0);
+        for p in pts.iter().chain(clamped.iter()) {
+            assert!(
+                p.x >= bounds.x - 1e-6 && p.x <= bounds.x + bounds.width + 1e-6,
+                "x outside bounds: {}",
+                p.x
+            );
+            assert!(
+                p.y >= bounds.y - 1e-6 && p.y <= bounds.y + bounds.height + 1e-6,
+                "y outside bounds: {}",
+                p.y
+            );
+        }
+    }
+
+    #[test]
+    fn rounded_text_frame_differs_from_square_and_has_fill_and_stroke() {
+        let base = Element {
+            stroke_enabled: true,
+            fill: Some(0x80FF_FFFF),
+            arrow_ends: Default::default(),
+            arrow_head: Default::default(),
+            id: 42,
+            bounds: Rect::new(10.0, 10.0, 80.0, 60.0),
+            stroke: 0xFFFF_FFFF,
+            stroke_width: 2.0,
+            line_style: LineStyle::Solid,
+            shape: Shape::Text {
+                text: "rounded".to_string(),
+                font_size: 20.0,
+                frame: TextFrame::Rect,
+                tail: None,
+                corner_radius: 10.0,
+                outline_width: 0.0,
+                outline_color: 0xFF00_0000,
+            },
+        };
+        let cov = text_frame_coverage(&base, TextFrame::Rect);
+        let fill = cov.fill.expect("rounded fill");
+        let outline = cov.stroke.expect("rounded outline");
+        assert!(covered(&fill) > 200, "rounded fill too small");
+        assert!(covered(&outline) > 50, "rounded outline too small");
+
+        let mut square = base.clone();
+        if let Shape::Text { corner_radius, .. } = &mut square.shape {
+            *corner_radius = 0.0;
+        }
+        let square_cov = text_frame_coverage(&square, TextFrame::Rect);
+        assert_ne!(
+            fill.data,
+            square_cov.fill.expect("square fill").data,
+            "rounded fill must differ from square"
+        );
+        assert_ne!(
+            outline.data,
+            square_cov.stroke.expect("square outline").data,
+            "rounded outline must differ from square"
+        );
     }
 
     #[test]
@@ -2323,6 +2743,137 @@ mod tests {
         assert_eq!(
             exported, previewed,
             "line landed away from the previewed crop pixels"
+        );
+    }
+
+    /// A bubble tail is stored in full-screen points, just like the arrow and
+    /// line endpoints. With a non-zero crop origin the body followed `bounds`
+    /// but the tail stayed behind and was clipped away from the export.
+    #[test]
+    fn bubble_tail_follows_crop_origin() {
+        use crate::overlay::editor::BubbleTail;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let (w, h) = (100u32, 80u32);
+        let (plain, stride) = solid(w, h, [0, 0, 0, 255]);
+        let bubble = |bounds: Rect, tail: BubbleTail| Element {
+            stroke_enabled: false,
+            fill: Some(0xFFFF_0000),
+            arrow_ends: Default::default(),
+            arrow_head: Default::default(),
+            id: 9,
+            bounds,
+            stroke: STROKE_ARGB,
+            stroke_width: 2.0,
+            line_style: LineStyle::Solid,
+            shape: Shape::Text {
+                text: String::new(),
+                font_size: 16.0,
+                frame: TextFrame::SpeechBubble,
+                tail: Some(tail),
+                corner_radius: 0.0,
+                outline_width: 0.0,
+                outline_color: 0,
+            },
+        };
+        // Full-screen geometry; the crop starts at (200, 100). After the
+        // translation the body sits at (10,20,30,20) and the tail triangle
+        // runs (15,35)-(30,35)-(40,60).
+        let full = bubble(
+            Rect::new(210.0, 120.0, 30.0, 20.0),
+            BubbleTail {
+                tip: Point { x: 240.0, y: 160.0 },
+                base1: Point { x: 215.0, y: 135.0 },
+                base2: Point { x: 230.0, y: 135.0 },
+            },
+        );
+        let in_crop = bubble(
+            Rect::new(10.0, 20.0, 30.0, 20.0),
+            BubbleTail {
+                tip: Point { x: 40.0, y: 60.0 },
+                base1: Point { x: 15.0, y: 35.0 },
+                base2: Point { x: 30.0, y: 35.0 },
+            },
+        );
+
+        let mut exported = plain.clone();
+        apply_annotations(&mut exported, w, h, stride, 200.0, 100.0, &[full]);
+        let mut previewed = plain.clone();
+        apply_annotations(&mut previewed, w, h, stride, 0.0, 0.0, &[in_crop]);
+
+        let at = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let i = (y * stride + x * 4) as usize;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        assert_ne!(
+            at(&exported, 36, 55),
+            at(&plain, 36, 55),
+            "translated tail triangle did not land in the crop"
+        );
+        assert_eq!(exported, previewed, "tail landed away from the preview");
+    }
+
+    /// Default tail bases must touch the chosen body outline (or be inside
+    /// it), not the old rectangular x=0.20W/0.36W positions that float in
+    /// space on an ellipse/diamond/cloud body.
+    #[test]
+    fn default_tail_bases_sit_on_each_body_outline() {
+        use crate::overlay::editor::BubbleTail;
+        let bounds = Rect::new(10.0, 20.0, 60.0, 40.0);
+        let on_or_inside = |p: Point, poly: &[Point]| -> bool {
+            let mut inside = false;
+            for w in poly.windows(2) {
+                let (x1, y1) = (w[0].x, w[0].y);
+                let (x2, y2) = (w[1].x, w[1].y);
+                if (y1 > p.y) != (y2 > p.y)
+                    && p.x < (x2 - x1) * (p.y - y1) / (y2 - y1) + x1
+                {
+                    inside = !inside;
+                }
+                // The ellipse ring is a polygon approximation; an exact
+                // ellipse point can sit a fraction of a pixel outside it.
+                let dx = x2 - x1;
+                let dy = y2 - y1;
+                let t = (((p.x - x1) * dx + (p.y - y1) * dy) / (dx * dx + dy * dy))
+                    .clamp(0.0, 1.0);
+                if ((p.x - (x1 + t * dx)).hypot(p.y - (y1 + t * dy))) <= 1.5 {
+                    return true;
+                }
+            }
+            inside
+        };
+        let mut diamond = diamond_points(bounds);
+        if let Some(first) = diamond.first().copied() {
+            diamond.push(first);
+        }
+        let cases = [
+            (TextFrame::Rect, rect_outline_points(bounds).to_vec()),
+            (TextFrame::SpeechBubble, rect_outline_points(bounds).to_vec()),
+            (TextFrame::Ellipse, ellipse_ring(bounds, 96)),
+            (TextFrame::Diamond, diamond),
+            (TextFrame::ThoughtBubble, cloud_bubble_points(bounds)),
+        ];
+        for (frame, poly) in cases {
+            let t = BubbleTail::default_for_frame(bounds, frame);
+            assert!(on_or_inside(t.base1, &poly), "{frame:?} base1 off body");
+            assert!(on_or_inside(t.base2, &poly), "{frame:?} base2 off body");
+            let expected_tip_y = bounds.bottom()
+                + if frame == TextFrame::ThoughtBubble {
+                    26.0
+                } else {
+                    20.0
+                };
+            assert_eq!(t.tip.y, expected_tip_y, "{frame:?} tip offset changed");
+        }
+        // Existing callers keep the old rect defaults through the wrapper.
+        assert_eq!(
+            BubbleTail::default_for(bounds, false),
+            BubbleTail::default_for_frame(bounds, TextFrame::Rect)
+        );
+        assert_eq!(
+            BubbleTail::default_for(bounds, true),
+            BubbleTail::default_for_frame(bounds, TextFrame::ThoughtBubble)
         );
     }
 
@@ -2606,7 +3157,8 @@ mod tests {
                 id,
             ));
             assert_eq!(s.tool, want);
-            assert!(annotate::prop_cells(s.tool).contains(&toolbar::PropCell::Btn(toolbar::ARROW)));
+            assert!(annotate::prop_cells(s.tool, TextFrame::Rect)
+                .contains(&toolbar::PropCell::Btn(toolbar::ARROW)));
             s.pointer_pressed(Point { x: 5.0, y: 5.0 });
             s.pointer_moved(Point { x: 20.0, y: 20.0 });
             s.pointer_released();

@@ -265,6 +265,20 @@ pub fn handle_common_toolbar(
     }
 }
 
+/// The outline-colour popup is a second, independent swatches popup. Call this
+/// right after `handle_common_toolbar` so the two popups stay mutually
+/// exclusive: its own button toggles it (and reports handled), every other id
+/// dismisses it (and reports unhandled) without changing `color_open`.
+/// Returns true only for the outline-colour button itself.
+pub fn handle_outline_color_toolbar(
+    _session: &mut Session,
+    outline_color_open: &mut bool,
+    id: &str,
+) -> bool {
+    *outline_color_open = id == toolbar::PROP_TEXT_OUTLINE_COLOR && !*outline_color_open;
+    *outline_color_open || id == toolbar::PROP_TEXT_OUTLINE_COLOR
+}
+
 /// Fold a pending text draft into the document. Any click that leaves the text
 /// field -- canvas or toolbar -- has to run this or the typed text is lost.
 pub fn commit_text_draft(session: &mut Session, text: &mut Option<TextDraft>) {
@@ -304,7 +318,15 @@ pub fn handle_props(session: &mut Session, id: &str) -> bool {
         return true;
     }
     if let Some(frame) = TextFrame::from_id(id) {
-        session.text_frame = frame;
+        // 气泡工具和文字工具共用这几个按钮 id；当前工具决定改哪一份默认值。
+        // 气泡必须有主体，所以 None 不会写进 bubble_body。
+        if session.tool == Tool::SpeechBubble {
+            if frame != TextFrame::None {
+                session.bubble_body = frame;
+            }
+        } else {
+            session.text_frame = frame;
+        }
         return true;
     }
     false
@@ -315,7 +337,7 @@ pub fn handle_props(session: &mut Session, id: &str) -> bool {
 /// tool shows its three bubble styles plus a size slider inline, so choosing a
 /// number needs no second click into a popup. Opacity lives in the colour popup
 /// for every tool, so no row carries alpha any more.
-pub fn prop_cells(tool: Tool) -> Vec<toolbar::PropCell> {
+pub fn prop_cells(tool: Tool, frame: TextFrame) -> Vec<toolbar::PropCell> {
     use toolbar::PropCell::Btn;
     let mut cells: Vec<toolbar::PropCell> = Vec::new();
     if tool.is_shape() {
@@ -360,10 +382,16 @@ pub fn prop_cells(tool: Tool) -> Vec<toolbar::PropCell> {
         );
         cells.push(toolbar::PropCell::WidthSlider);
     } else if tool == Tool::Text {
-        // 文字边框：描边开关/填充/线宽/线型 + 无边框/矩形/椭圆。
+        // 文字边框：描边开关/填充/线宽/线型 + 无边框/矩形/椭圆/菱形/对话/思考。
         cells.push(Btn(toolbar::PROP_STROKE));
         cells.push(Btn(toolbar::PROP_FILL));
         cells.push(toolbar::PropCell::WidthSlider);
+        // 圆角只作用于矩形/对话气泡主体；其它边框形态拖动它没有效果，直接隐藏。
+        if matches!(frame, TextFrame::Rect | TextFrame::SpeechBubble) {
+            cells.push(toolbar::PropCell::CornerSlider);
+        }
+        cells.push(toolbar::PropCell::OutlineWidthSlider);
+        cells.push(Btn(toolbar::PROP_TEXT_OUTLINE_COLOR));
         cells.extend(
             [
                 toolbar::LINE_SOLID,
@@ -377,21 +405,38 @@ pub fn prop_cells(tool: Tool) -> Vec<toolbar::PropCell> {
                 toolbar::PROP_TEXT_NONE,
                 toolbar::PROP_TEXT_RECT,
                 toolbar::PROP_TEXT_ELLIPSE,
+                toolbar::PROP_TEXT_DIAMOND,
                 toolbar::PROP_TEXT_SPEECH,
                 toolbar::PROP_TEXT_THOUGHT,
             ]
             .map(Btn),
         );
     } else if tool == Tool::SpeechBubble {
-        // 对话气泡：描边/填充/线宽/线型；主体默认矩形，尾巴可拖。
+        // 对话气泡：描边/填充/线宽/线型 + 四种主体（矩形/椭圆/菱形/思考），尾巴可拖。
+        // 只影响之后新建的气泡，已有气泡的形状不变。
         cells.push(Btn(toolbar::PROP_STROKE));
         cells.push(Btn(toolbar::PROP_FILL));
         cells.push(toolbar::PropCell::WidthSlider);
+        // 圆角只作用于矩形/对话气泡主体；其它边框形态拖动它没有效果，直接隐藏。
+        if matches!(frame, TextFrame::Rect | TextFrame::SpeechBubble) {
+            cells.push(toolbar::PropCell::CornerSlider);
+        }
+        cells.push(toolbar::PropCell::OutlineWidthSlider);
+        cells.push(Btn(toolbar::PROP_TEXT_OUTLINE_COLOR));
         cells.extend(
             [
                 toolbar::LINE_SOLID,
                 toolbar::LINE_DASHED,
                 toolbar::LINE_CLOUD,
+            ]
+            .map(Btn),
+        );
+        cells.extend(
+            [
+                toolbar::PROP_TEXT_RECT,
+                toolbar::PROP_TEXT_ELLIPSE,
+                toolbar::PROP_TEXT_DIAMOND,
+                toolbar::PROP_TEXT_THOUGHT,
             ]
             .map(Btn),
         );
@@ -440,10 +485,20 @@ pub struct PropsModel {
     pub badge_style: BadgeStyle,
     /// Bubble radius in image px.
     pub badge_size: f64,
+    /// Corner radius of framed text / rectangular bubbles, in image px.
+    pub corner_radius: f64,
+    /// Glyph outline width for text annotations, in image px (0 = off).
+    pub text_outline_width: f64,
+    /// Glyph outline colour for text annotations, ARGB.
+    pub text_outline_color: u32,
+    /// The outline-colour popup is open; highlights its toolbar button.
+    pub outline_color_open: bool,
     /// Active spotlight cutout kind for highlighting the shape button.
     pub spotlight_kind: SpotlightKind,
     /// 文字边框形态，见 `TextFrame`。
     pub text_frame: TextFrame,
+    /// 气泡工具当前选择的主体形态（新建气泡用）。
+    pub bubble_body: TextFrame,
 }
 
 fn prop_active(model: &PropsModel, id: &str) -> bool {
@@ -452,6 +507,11 @@ fn prop_active(model: &PropsModel, id: &str) -> bool {
     }
     if id == toolbar::PROP_FILL {
         return model.fill_enabled;
+    }
+    // The outline-colour button wears its own swatch and highlights while the
+    // second popup is open, just like COLOR does for `color_open`.
+    if id == toolbar::PROP_TEXT_OUTLINE_COLOR {
+        return model.outline_color_open;
     }
     // The three arrow variants are prop buttons now: the active one tracks the
     // session's arrow tool rather than a stored style.
@@ -471,7 +531,13 @@ fn prop_active(model: &PropsModel, id: &str) -> bool {
         return style == model.badge_style;
     }
     if let Some(frame) = TextFrame::from_id(id) {
-        return frame == model.text_frame;
+        // 气泡工具的按钮高亮当前气泡主体，文字工具高亮当前文字边框。
+        let active = if model.tool == Tool::SpeechBubble {
+            model.bubble_body
+        } else {
+            model.text_frame
+        };
+        return frame == active;
     }
     // Spotlight shape buttons: highlight the active cutout kind.
     if id == toolbar::SPOTLIGHT_RECT {
@@ -487,7 +553,7 @@ fn prop_active(model: &PropsModel, id: &str) -> bool {
 }
 
 /// A callback receiving a 0..=1 slider ratio. Each caller maps it onto its own
-/// value range (stroke width, opacity, bubble radius).
+/// value range (stroke width, opacity, bubble radius, corner radius).
 pub type OnFraction<V> = Rc<dyn Fn(f64, &mut V, &mut Window, &mut Context<V>)>;
 
 // Drag markers: gpui's active-drag keeps delivering moves after the pointer
@@ -495,12 +561,16 @@ pub type OnFraction<V> = Rc<dyn Fn(f64, &mut V, &mut Window, &mut Context<V>)>;
 struct WidthSliderDrag;
 struct AlphaSliderDrag;
 struct BadgeSizeSliderDrag;
+struct CornerSliderDrag;
+struct OutlineWidthSliderDrag;
 
 pub fn props_element<V: 'static>(
     model: PropsModel,
     on_item: OnItem<V>,
     on_width: OnFraction<V>,
     on_badge_size: OnFraction<V>,
+    on_corner: OnFraction<V>,
+    on_outline_width: OnFraction<V>,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
     let PropsModel {
@@ -508,23 +578,36 @@ pub fn props_element<V: 'static>(
         tool,
         stroke_width,
         badge_size,
+        corner_radius,
+        text_outline_width,
+        text_outline_color,
         ..
     } = model;
-    let cells = prop_cells(tool);
+    let frame = if tool == Tool::SpeechBubble {
+        model.bubble_body
+    } else {
+        model.text_frame
+    };
+    let cells = prop_cells(tool, frame);
     let mut children: Vec<AnyElement> = Vec::with_capacity(cells.len());
     for (i, cell) in cells.iter().enumerate() {
         match *cell {
-            toolbar::PropCell::Btn(id) => children.push(
-                toolbar_button(
-                    id,
-                    prop_active(&model, id),
-                    false,
-                    None,
-                    on_item.clone(),
-                    cx,
-                )
-                .into_any_element(),
-            ),
+            toolbar::PropCell::Btn(id) => {
+                // The outline-colour button wears the current outline colour,
+                // like the main colour button wears the stroke colour.
+                let swatch = (id == toolbar::PROP_TEXT_OUTLINE_COLOR).then_some(text_outline_color);
+                children.push(
+                    toolbar_button(
+                        id,
+                        prop_active(&model, id),
+                        false,
+                        swatch,
+                        on_item.clone(),
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            }
             toolbar::PropCell::WidthSlider => {
                 let track_x =
                     origin.0 + toolbar::BORDER as f32 + toolbar::prop_cell_x(&cells, i) as f32;
@@ -539,6 +622,27 @@ pub fn props_element<V: 'static>(
                 children.push(
                     badge_size_slider_cell(track_x, badge_size, on_badge_size.clone(), cx)
                         .into_any_element(),
+                );
+            }
+            toolbar::PropCell::CornerSlider => {
+                let track_x =
+                    origin.0 + toolbar::BORDER as f32 + toolbar::prop_cell_x(&cells, i) as f32;
+                children.push(
+                    corner_slider_cell(track_x, corner_radius, on_corner.clone(), cx)
+                        .into_any_element(),
+                );
+            }
+            toolbar::PropCell::OutlineWidthSlider => {
+                let track_x =
+                    origin.0 + toolbar::BORDER as f32 + toolbar::prop_cell_x(&cells, i) as f32;
+                children.push(
+                    outline_width_slider_cell(
+                        track_x,
+                        text_outline_width,
+                        on_outline_width.clone(),
+                        cx,
+                    )
+                    .into_any_element(),
                 );
             }
         }
@@ -611,6 +715,72 @@ fn badge_size_slider_cell<V: 'static>(
             toolbar::SLIDER_TRACK_W as f32,
             toolbar::fraction_for_badge_radius(radius),
             format!("{radius:.0}px"),
+            toolbar::SLIDER_READOUT_W as f32,
+            on_change,
+            cx,
+        ))
+}
+
+/// The corner-radius cell: same track + readout as the width cell, mapped onto
+/// the 0-24 px range used by framed text bodies.
+fn corner_slider_cell<V: 'static>(
+    track_x: f32,
+    radius: f64,
+    on_change: OnFraction<V>,
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    div()
+        .w(px(toolbar::SLIDER_W as f32))
+        .h(px(toolbar::BTN as f32))
+        .flex()
+        .items_center()
+        .id("corner-slider-cell")
+        .tooltip(move |_, cx| {
+            let view: AnyView = cx
+                .new(|_| ToolLabel("圆角仅对之后新建的标注生效".into()))
+                .into();
+            view
+        })
+        .child(slider_row(
+            "corner-radius-track",
+            CornerSliderDrag,
+            track_x,
+            toolbar::SLIDER_TRACK_W as f32,
+            toolbar::fraction_for_corner_radius(radius),
+            format!("{radius:.0}px"),
+            toolbar::SLIDER_READOUT_W as f32,
+            on_change,
+            cx,
+        ))
+}
+
+/// The glyph outline-width cell: same track + readout as the width cell,
+/// mapped onto the 0-6 px range used by text annotations.
+fn outline_width_slider_cell<V: 'static>(
+    track_x: f32,
+    width: f64,
+    on_change: OnFraction<V>,
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    div()
+        .w(px(toolbar::SLIDER_W as f32))
+        .h(px(toolbar::BTN as f32))
+        .flex()
+        .items_center()
+        .id("outline-width-slider-cell")
+        .tooltip(move |_, cx| {
+            let view: AnyView = cx
+                .new(|_| ToolLabel("轮廓宽度仅对之后新建的标注生效".into()))
+                .into();
+            view
+        })
+        .child(slider_row(
+            "text-outline-width-track",
+            OutlineWidthSliderDrag,
+            track_x,
+            toolbar::SLIDER_TRACK_W as f32,
+            toolbar::fraction_for_outline_width(width),
+            format!("{width:.0}px"),
             toolbar::SLIDER_READOUT_W as f32,
             on_change,
             cx,
@@ -950,6 +1120,8 @@ pub fn paint_marks(
 fn paint_bubble_tail_handles(window: &mut Window, marks: &[Element], offset: Point, scale: f32) {
     let half = 3.0_f32 / scale;
     for el in marks {
+        // 带尾巴且确有边框才画控制点：矩形/椭圆/菱形主体的气泡同样可拖，
+        // 但 frame=None 的陈旧数据不能冒出看不见的尾巴手柄。
         let Shape::Text {
             frame,
             tail: Some(t),
@@ -958,7 +1130,7 @@ fn paint_bubble_tail_handles(window: &mut Window, marks: &[Element], offset: Poi
         else {
             continue;
         };
-        if !frame.is_bubble() {
+        if *frame == TextFrame::None {
             continue;
         }
         for p in [t.tip, t.base1, t.base2] {
@@ -1057,11 +1229,31 @@ pub struct TextLayer<'a> {
     pub draft: Option<&'a TextDraft>,
     /// Stroke colour the draft is drawn in.
     pub stroke: u32,
+    /// Glyph outline width for the draft, image px (0 = off).
+    pub outline_width: f64,
+    /// Glyph outline colour for the draft, ARGB.
+    pub outline_color: u32,
+}
+
+/// The eight integer-pixel neighbours used for a glyph outline. Same order in
+/// the preview and in the CPU export so both paths paint the same ring.
+fn text_outline_offsets(r: f32) -> [(f32, f32); 8] {
+    [
+        (r, 0.0),
+        (-r, 0.0),
+        (0.0, r),
+        (0.0, -r),
+        (r, r),
+        (r, -r),
+        (-r, r),
+        (-r, -r),
+    ]
 }
 
 /// Committed text elements plus the draft, drawn exactly like the committed
 /// element will be -- same origin, face, size and colour, no box -- so typing
-/// is a live preview.
+/// is a live preview. An optional outline is painted first at eight offsets,
+/// then the fill on top, mirroring `composite::draw_text`.
 pub fn text_layer(layer: TextLayer<'_>) -> impl IntoElement {
     let TextLayer {
         frame,
@@ -1070,39 +1262,93 @@ pub fn text_layer(layer: TextLayer<'_>) -> impl IntoElement {
         elements,
         draft,
         stroke,
+        outline_width,
+        outline_color,
     } = layer;
     let committed: Vec<_> = elements
         .iter()
         .filter_map(|el| {
             let Shape::Text {
-                text, font_size, ..
+                text,
+                font_size,
+                outline_width,
+                outline_color,
+                ..
             } = &el.shape
             else {
                 return None;
             };
-            Some(
+            let left = (el.bounds.x - offset.x) as f32 / scale;
+            let top = (el.bounds.y - offset.y) as f32 / scale;
+            let size = px(*font_size as f32 / scale);
+            let mut parts: Vec<AnyElement> = Vec::new();
+            if *outline_width > 0.0 {
+                let r = (*outline_width).round().max(1.0) as f32 / scale;
+                for (dx, dy) in text_outline_offsets(r) {
+                    parts.push(
+                        div()
+                            .absolute()
+                            .left(px(left + dx))
+                            .top(px(top + dy))
+                            .font_family(text_raster::FONT_FAMILY)
+                            .text_color(argb_color(*outline_color))
+                            .text_size(size)
+                            .child(text.clone())
+                            .into_any_element(),
+                    );
+                }
+            }
+            parts.push(
                 div()
                     .absolute()
-                    .left(px((el.bounds.x - offset.x) as f32 / scale))
-                    .top(px((el.bounds.y - offset.y) as f32 / scale))
+                    .left(px(left))
+                    .top(px(top))
                     .font_family(text_raster::FONT_FAMILY)
                     .text_color(argb_color(el.stroke))
-                    .text_size(px(*font_size as f32 / scale))
-                    .child(text.clone()),
-            )
+                    .text_size(size)
+                    .child(text.clone())
+                    .into_any_element(),
+            );
+            Some(div().children(parts))
         })
         .collect();
     let draft = draft.map(|edit| {
-        div()
-            .absolute()
-            .left(px((edit.pt.x - offset.x) as f32 / scale))
-            .top(px((edit.pt.y - offset.y) as f32 / scale))
-            .min_w(px(40.))
-            .font_family(text_raster::FONT_FAMILY)
-            .text_color(argb_color(stroke))
-            .text_size(px(TEXT_FONT_SIZE as f32 / scale))
-            .occlude()
-            .child(format!("{}|", edit.buf))
+        let left = (edit.pt.x - offset.x) as f32 / scale;
+        let top = (edit.pt.y - offset.y) as f32 / scale;
+        let size = px(TEXT_FONT_SIZE as f32 / scale);
+        let mut parts: Vec<AnyElement> = Vec::new();
+        if outline_width > 0.0 {
+            let r = outline_width.round().max(1.0) as f32 / scale;
+            for (dx, dy) in text_outline_offsets(r) {
+                parts.push(
+                    div()
+                        .absolute()
+                        .left(px(left + dx))
+                        .top(px(top + dy))
+                        .min_w(px(40.))
+                        .font_family(text_raster::FONT_FAMILY)
+                        .text_color(argb_color(outline_color))
+                        .text_size(size)
+                        .occlude()
+                        .child(format!("{}|", edit.buf))
+                        .into_any_element(),
+                );
+            }
+        }
+        parts.push(
+            div()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .min_w(px(40.))
+                .font_family(text_raster::FONT_FAMILY)
+                .text_color(argb_color(stroke))
+                .text_size(size)
+                .occlude()
+                .child(format!("{}|", edit.buf))
+                .into_any_element(),
+        );
+        div().children(parts)
     });
     div()
         .absolute()
@@ -1626,7 +1872,7 @@ mod tests {
     #[test]
     fn number_row_has_three_styles_and_a_size_slider() {
         assert_eq!(
-            prop_cells(Tool::Number),
+            prop_cells(Tool::Number, TextFrame::None),
             vec![
                 PropCell::Btn(toolbar::PROP_BADGE_FILLED),
                 PropCell::Btn(toolbar::PROP_BADGE_HOLLOW),
@@ -1636,11 +1882,252 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bubble_body_buttons_are_shared_with_the_text_tool() {
+        let text_cells = prop_cells(Tool::Text, TextFrame::Rect);
+        for id in [
+            toolbar::PROP_TEXT_NONE,
+            toolbar::PROP_TEXT_RECT,
+            toolbar::PROP_TEXT_ELLIPSE,
+            toolbar::PROP_TEXT_DIAMOND,
+            toolbar::PROP_TEXT_SPEECH,
+            toolbar::PROP_TEXT_THOUGHT,
+        ] {
+            assert!(text_cells.contains(&PropCell::Btn(id)), "{id}");
+        }
+        let bubble_cells = prop_cells(Tool::SpeechBubble, TextFrame::Rect);
+        for id in [
+            toolbar::PROP_TEXT_RECT,
+            toolbar::PROP_TEXT_ELLIPSE,
+            toolbar::PROP_TEXT_DIAMOND,
+            toolbar::PROP_TEXT_THOUGHT,
+        ] {
+            assert!(bubble_cells.contains(&PropCell::Btn(id)), "{id}");
+        }
+        assert!(!bubble_cells.contains(&PropCell::Btn(toolbar::PROP_TEXT_NONE)));
+        assert!(!bubble_cells.contains(&PropCell::Btn(toolbar::PROP_TEXT_SPEECH)));
+    }
+
+    #[test]
+    fn frame_prop_writes_bubble_body_only_on_the_bubble_tool() {
+        let mut s = Session::new();
+        s.tool = Tool::Text;
+        assert!(handle_props(&mut s, toolbar::PROP_TEXT_DIAMOND));
+        assert_eq!(s.text_frame, TextFrame::Diamond);
+        assert_eq!(s.bubble_body, TextFrame::Rect);
+
+        s.tool = Tool::SpeechBubble;
+        assert!(handle_props(&mut s, toolbar::PROP_TEXT_THOUGHT));
+        assert_eq!(s.bubble_body, TextFrame::ThoughtBubble);
+        assert_eq!(s.text_frame, TextFrame::Diamond);
+        // 气泡不能没有主体：None 按钮对 bubble_body 无效。
+        assert!(handle_props(&mut s, toolbar::PROP_TEXT_NONE));
+        assert_eq!(s.bubble_body, TextFrame::ThoughtBubble);
+
+        let model = PropsModel {
+            origin: (0.0, 0.0),
+            tool: Tool::SpeechBubble,
+            stroke_enabled: true,
+            fill_enabled: false,
+            stroke_width: 4.0,
+            line_style: LineStyle::Solid,
+            arrow_ends: ArrowEnds::End,
+            arrow_head: ArrowHead::Filled,
+            badge_style: BadgeStyle::Filled,
+            badge_size: 12.0,
+            corner_radius: 8.0,
+            text_outline_width: 0.0,
+            text_outline_color: 0xFF00_0000,
+            outline_color_open: false,
+            spotlight_kind: SpotlightKind::Ellipse,
+            text_frame: s.text_frame,
+            bubble_body: s.bubble_body,
+        };
+        assert!(prop_active(&model, toolbar::PROP_TEXT_THOUGHT));
+        assert!(!prop_active(&model, toolbar::PROP_TEXT_DIAMOND));
+    }
+
+    #[test]
+    fn text_and_bubble_rows_carry_the_corner_slider() {
+        for tool in [Tool::Text, Tool::SpeechBubble] {
+            let cells = prop_cells(tool, TextFrame::Rect);
+            assert!(cells.contains(&PropCell::CornerSlider), "{tool:?}");
+            assert!(cells.contains(&PropCell::OutlineWidthSlider), "{tool:?}");
+            assert!(
+                cells.contains(&PropCell::Btn(toolbar::PROP_TEXT_OUTLINE_COLOR)),
+                "{tool:?}"
+            );
+            assert!(cells.contains(&PropCell::WidthSlider), "{tool:?}");
+        }
+        assert!(!prop_cells(Tool::Number, TextFrame::None).contains(&PropCell::CornerSlider));
+        assert!(!prop_cells(Tool::Rect, TextFrame::None).contains(&PropCell::CornerSlider));
+        assert!(
+            !prop_cells(Tool::Rect, TextFrame::None).contains(&PropCell::OutlineWidthSlider),
+            "outline width belongs only to text rows"
+        );
+    }
+
+    #[test]
+    fn outline_color_popup_toggles_on_its_own_id_and_dismisses_on_any_other() {
+        let mut s = Session::new();
+        let mut open = false;
+        assert!(handle_outline_color_toolbar(
+            &mut s,
+            &mut open,
+            toolbar::PROP_TEXT_OUTLINE_COLOR
+        ));
+        assert!(open);
+        // Same button again closes it, and still reports handled.
+        assert!(handle_outline_color_toolbar(
+            &mut s,
+            &mut open,
+            toolbar::PROP_TEXT_OUTLINE_COLOR
+        ));
+        assert!(!open);
+        // Reopen, then any other id dismisses it and reports unhandled.
+        assert!(handle_outline_color_toolbar(
+            &mut s,
+            &mut open,
+            toolbar::PROP_TEXT_OUTLINE_COLOR
+        ));
+        assert!(!handle_outline_color_toolbar(&mut s, &mut open, toolbar::COLOR));
+        assert!(!open);
+        assert!(!handle_outline_color_toolbar(&mut s, &mut open, toolbar::TEXT));
+        assert!(!open);
+        assert!(!handle_props(&mut s, toolbar::PROP_TEXT_OUTLINE_COLOR));
+    }
+
+    #[test]
+    fn outline_color_button_tracks_its_popup_state() {
+        let mut model = PropsModel {
+            origin: (0.0, 0.0),
+            tool: Tool::Text,
+            stroke_enabled: true,
+            fill_enabled: false,
+            stroke_width: 4.0,
+            line_style: LineStyle::Solid,
+            arrow_ends: ArrowEnds::End,
+            arrow_head: ArrowHead::Filled,
+            badge_style: BadgeStyle::Filled,
+            badge_size: 12.0,
+            corner_radius: 8.0,
+            text_outline_width: 3.0,
+            text_outline_color: 0xFF00_0000,
+            outline_color_open: false,
+            spotlight_kind: SpotlightKind::Ellipse,
+            text_frame: TextFrame::Rect,
+            bubble_body: TextFrame::Rect,
+        };
+        assert!(!prop_active(&model, toolbar::PROP_TEXT_OUTLINE_COLOR));
+        model.outline_color_open = true;
+        assert!(prop_active(&model, toolbar::PROP_TEXT_OUTLINE_COLOR));
+        // The frame button keeps its own active state; both can highlight.
+        assert!(prop_active(&model, toolbar::PROP_TEXT_RECT));
+    }
+
+    #[test]
+    fn corner_slider_is_absent_for_frames_it_cannot_round() {
+        for frame in [
+            TextFrame::None,
+            TextFrame::Ellipse,
+            TextFrame::Diamond,
+            TextFrame::ThoughtBubble,
+        ] {
+            assert!(
+                !prop_cells(Tool::Text, frame).contains(&PropCell::CornerSlider),
+                "text frame {frame:?}"
+            );
+        }
+        for frame in [TextFrame::Rect, TextFrame::SpeechBubble] {
+            assert!(
+                prop_cells(Tool::Text, frame).contains(&PropCell::CornerSlider),
+                "text frame {frame:?}"
+            );
+        }
+        // The bubble tool's body is never SpeechBubble; only Rect can round.
+        assert!(prop_cells(Tool::SpeechBubble, TextFrame::Rect).contains(&PropCell::CornerSlider));
+        for frame in [
+            TextFrame::Ellipse,
+            TextFrame::Diamond,
+            TextFrame::ThoughtBubble,
+        ] {
+            assert!(
+                !prop_cells(Tool::SpeechBubble, frame).contains(&PropCell::CornerSlider),
+                "bubble body {frame:?}"
+            );
+        }
+        let wide = toolbar::props_size(&prop_cells(Tool::Text, TextFrame::Rect)).0;
+        let narrow = toolbar::props_size(&prop_cells(Tool::Text, TextFrame::Diamond)).0;
+        assert!(narrow < wide, "the hidden slider must shrink the row");
+    }
+
+    #[test]
+    fn common_and_outline_color_dispatchers_keep_one_popup_open() {
+        let mut s = Session::new();
+        let mut text = None;
+        let mut color_open = false;
+        let mut outline_open = false;
+        // COLOR opens the main palette and dismisses the outline one.
+        assert!(handle_common_toolbar(
+            &mut s,
+            &mut text,
+            &mut color_open,
+            toolbar::COLOR
+        ));
+        assert!(!handle_outline_color_toolbar(
+            &mut s,
+            &mut outline_open,
+            toolbar::COLOR
+        ));
+        assert!(color_open && !outline_open);
+        // The outline button closes the main palette and opens its own.
+        assert!(!handle_common_toolbar(
+            &mut s,
+            &mut text,
+            &mut color_open,
+            toolbar::PROP_TEXT_OUTLINE_COLOR
+        ));
+        assert!(handle_outline_color_toolbar(
+            &mut s,
+            &mut outline_open,
+            toolbar::PROP_TEXT_OUTLINE_COLOR
+        ));
+        assert!(!color_open && outline_open);
+        // Any other button dismisses both.
+        assert!(handle_common_toolbar(
+            &mut s,
+            &mut text,
+            &mut color_open,
+            toolbar::UNDO
+        ));
+        assert!(!handle_outline_color_toolbar(
+            &mut s,
+            &mut outline_open,
+            toolbar::UNDO
+        ));
+        assert!(!color_open && !outline_open);
+    }
+
+    #[test]
+    fn session_clamps_text_outline_width_but_keeps_the_colour() {
+        let mut s = Session::new();
+        assert_eq!(s.text_outline_width, 0.0);
+        assert_eq!(s.text_outline_color, 0xFF00_0000);
+        s.set_text_outline_width(-3.0);
+        assert_eq!(s.text_outline_width, toolbar::TEXT_OUTLINE_MIN);
+        s.set_text_outline_width(100.0);
+        assert_eq!(s.text_outline_width, toolbar::TEXT_OUTLINE_MAX);
+        s.set_text_outline_width(3.0);
+        assert_eq!(s.text_outline_width, 3.0);
+        s.set_text_outline_color(0x80FF_0000);
+        assert_eq!(s.text_outline_color, 0x80FF_0000);
+    }
+
     /// The row carries no opacity control (it lives in the colour popup) and
     /// no entry that opens a second number panel.
     #[test]
     fn number_row_has_no_alpha_and_no_popup_button() {
-        let cells = prop_cells(Tool::Number);
+        let cells = prop_cells(Tool::Number, TextFrame::None);
         assert!(!cells.contains(&PropCell::WidthSlider));
         assert!(!cells.iter().any(|c| matches!(
             c,
@@ -1669,7 +2156,7 @@ mod tests {
             Tool::PolylineArrow,
             Tool::CurveArrow,
         ] {
-            let cells = prop_cells(tool);
+            let cells = prop_cells(tool, TextFrame::Rect);
             assert_eq!(
                 cells
                     .iter()
@@ -1682,7 +2169,7 @@ mod tests {
         }
         for tool in [Tool::Line, Tool::Highlighter] {
             assert_eq!(
-                prop_cells(tool)
+                prop_cells(tool, TextFrame::Rect)
                     .iter()
                     .filter(|c| **c == PropCell::WidthSlider)
                     .count(),
@@ -1692,7 +2179,7 @@ mod tests {
         }
         // 文字工具现在有边框/填充/线宽/线型样式行，不再为空。
         for tool in [Tool::Select, Tool::Pen, Tool::Mosaic, Tool::Eraser] {
-            assert!(prop_cells(tool).is_empty(), "{tool:?}");
+            assert!(prop_cells(tool, TextFrame::Rect).is_empty(), "{tool:?}");
         }
     }
 
@@ -1701,7 +2188,7 @@ mod tests {
     #[test]
     fn arrow_row_has_three_variants_then_ends_then_heads() {
         assert_eq!(
-            prop_cells(Tool::Arrow),
+            prop_cells(Tool::Arrow, TextFrame::None),
             vec![
                 PropCell::Btn(toolbar::ARROW),
                 PropCell::Btn(toolbar::POLYLINE_ARROW),
@@ -1718,14 +2205,18 @@ mod tests {
         );
         // The other two arrow tools share the identical row.
         for tool in [Tool::PolylineArrow, Tool::CurveArrow] {
-            assert_eq!(prop_cells(tool), prop_cells(Tool::Arrow), "{tool:?}");
+            assert_eq!(
+                prop_cells(tool, TextFrame::Rect),
+                prop_cells(Tool::Arrow, TextFrame::None),
+                "{tool:?}"
+            );
         }
     }
 
     /// The spotlight second row offers rect / ellipse / circle kind buttons.
     #[test]
     fn spotlight_row_has_shape_kind_buttons() {
-        let cells = prop_cells(Tool::Spotlight);
+        let cells = prop_cells(Tool::Spotlight, TextFrame::None);
         assert_eq!(
             cells,
             vec![
@@ -1780,7 +2271,11 @@ mod tests {
             assert_eq!(s.tool, want);
             assert_eq!(s.arrow_ends, ArrowEnds::Both, "{id} keeps the ends");
             assert_eq!(s.arrow_head, ArrowHead::Bar, "{id} keeps the head");
-            assert_eq!(prop_cells(s.tool).len(), 11, "{id} keeps the row open");
+            assert_eq!(
+                prop_cells(s.tool, TextFrame::Rect).len(),
+                11,
+                "{id} keeps the row open"
+            );
         }
         // The active variant is what the row highlights.
         let model = PropsModel {
@@ -1794,8 +2289,13 @@ mod tests {
             arrow_head: s.arrow_head,
             badge_style: BadgeStyle::Filled,
             badge_size: 12.0,
+            corner_radius: 8.0,
+            text_outline_width: 0.0,
+            text_outline_color: 0xFF00_0000,
+            outline_color_open: false,
             spotlight_kind: SpotlightKind::Ellipse,
             text_frame: TextFrame::None,
+            bubble_body: TextFrame::Rect,
         };
         assert!(prop_active(&model, toolbar::ARROW));
         assert!(!prop_active(&model, toolbar::POLYLINE_ARROW));

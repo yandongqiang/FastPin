@@ -334,6 +334,9 @@ pub struct OverlayView {
     /// The colour popup is open. Session state, not settings: the picker changes
     /// the colour of the next annotation, it does not rewrite the saved default.
     color_open: bool,
+    /// The glyph outline-colour popup is open. Independent of `color_open`;
+    /// opening either one always dismisses the other.
+    outline_color_open: bool,
     /// Active scrolling-capture session, if any.
     long: Option<LongCaptureState>,
     /// Session counter: each start bumps it, so a stale poll task wakes up,
@@ -1251,6 +1254,7 @@ impl OverlayView {
             color_format: crate::colorpicker::ColorFormat::Hex,
             last_color_notice: None,
             color_open: false,
+            outline_color_open: false,
             long: None,
             long_seq: 0,
             result_seq: 0,
@@ -1333,6 +1337,7 @@ impl OverlayView {
             color_format: crate::colorpicker::ColorFormat::Hex,
             last_color_notice: None,
             color_open: false,
+            outline_color_open: false,
             long: None,
             long_seq: 0,
             result_seq: 0,
@@ -1402,6 +1407,7 @@ impl OverlayView {
         self.uia_timeouts = 0;
         self.uia_blocked_hwnd = None;
         self.color_open = false;
+        self.outline_color_open = false;
         self.long = None;
         self.long_seq = self.long_seq.wrapping_add(1);
         // 新一轮截图：上一张图的 OCR / 翻译回执不能再落到这张图上。
@@ -2004,6 +2010,7 @@ impl OverlayView {
         // The toolbar and the popup occlude and stop propagation, so reaching
         // here means the click landed outside both.
         self.color_open = false;
+        self.outline_color_open = false;
         self.editor.shape_open = false;
         // Any click dismisses the last "copied colour / format" notice.
         self.last_color_notice = None;
@@ -2699,12 +2706,24 @@ impl OverlayView {
         // -> on_item closure actually dispatched the id to the host.
         crate::perf::log_diag(&format!("button dispatched id={id}"));
         // Buttons stop propagation, so `on_mouse_down` never runs for these clicks.
-        if annotate::handle_common_toolbar(
+        let common = annotate::handle_common_toolbar(
             &mut self.editor,
             &mut self.text_edit,
             &mut self.color_open,
             id,
+        );
+        // The outline-colour button has its own swatches popup; every other
+        // id dismisses it. Call after the shared dispatcher so opening one
+        // popup always closes the other.
+        if annotate::handle_outline_color_toolbar(
+            &mut self.editor,
+            &mut self.outline_color_open,
+            id,
         ) {
+            cx.notify();
+            return;
+        }
+        if common {
             cx.notify();
             return;
         }
@@ -4391,8 +4410,13 @@ impl OverlayView {
                 arrow_head: self.editor.arrow_head,
                 badge_style: self.editor.badge_style,
                 badge_size: self.editor.badge_size,
+                corner_radius: self.editor.corner_radius,
+                text_outline_width: self.editor.text_outline_width,
+                text_outline_color: self.editor.text_outline_color,
+                outline_color_open: self.outline_color_open,
                 spotlight_kind: self.editor.spotlight_kind,
                 text_frame: self.editor.text_frame,
+                bubble_body: self.editor.bubble_body,
             },
             Rc::new(|id, this: &mut Self, window, cx| this.handle_toolbar(id, window, cx)),
             Rc::new(|f, this: &mut Self, _, cx| {
@@ -4403,6 +4427,16 @@ impl OverlayView {
             Rc::new(|f, this: &mut Self, _, cx| {
                 let radius = toolbar::badge_radius_for_fraction(f);
                 this.editor.set_badge_size(radius);
+                cx.notify();
+            }),
+            Rc::new(|f, this: &mut Self, _, cx| {
+                let radius = toolbar::corner_radius_for_fraction(f);
+                this.editor.set_corner_radius(radius);
+                cx.notify();
+            }),
+            Rc::new(|f, this: &mut Self, _, cx| {
+                let width = toolbar::outline_width_for_fraction(f);
+                this.editor.set_text_outline_width(width);
                 cx.notify();
             }),
             cx,
@@ -4416,7 +4450,12 @@ impl OverlayView {
         geom: Option<Rect>,
         mon: Rect,
     ) -> Option<(Vec<toolbar::PropCell>, Rect, bool)> {
-        let cells = annotate::prop_cells(self.editor.tool);
+        let frame = if self.editor.tool == Tool::SpeechBubble {
+            self.editor.bubble_body
+        } else {
+            self.editor.text_frame
+        };
+        let cells = annotate::prop_cells(self.editor.tool, frame);
         if cells.is_empty() {
             return None;
         }
@@ -4473,6 +4512,48 @@ impl OverlayView {
             }),
             Rc::new(|f, this: &mut Self, _, cx| {
                 this.editor.set_alpha(toolbar::alpha_for_fraction(f) as f64);
+                cx.notify();
+            }),
+            cx,
+        ))
+    }
+
+    /// The glyph outline-colour popup. It hangs off the outline button in the
+    /// properties row, uses the same palette, and is mutually exclusive with
+    /// the main colour popup (only one is ever rendered).
+    fn outline_color_swatches_element(
+        &self,
+        scale: f32,
+        cx: &mut Context<Self>,
+        geom: Option<Rect>,
+        mon: Rect,
+    ) -> Option<impl IntoElement> {
+        if !self.outline_color_open {
+            return None;
+        }
+        let (cells, row, _below) = self.props_placement(scale, geom, mon)?;
+        let cell = toolbar::PropCell::Btn(toolbar::PROP_TEXT_OUTLINE_COLOR);
+        let index = cells.iter().position(|c| *c == cell)?;
+        let center = row.x + toolbar::prop_cell_x(&cells, index) + cell.width() / 2.0;
+        let s = scale.max(0.01) as f64;
+        let mon = Rect::new(mon.x / s, mon.y / s, mon.width / s, mon.height / s);
+        let (w, h) = toolbar::swatches_size(theme::SWATCHES.len());
+        let pos = toolbar::place_swatches(center, row, w, h, mon, toolbar::ANCHOR_GAP);
+        Some(annotate::swatches_element(
+            SwatchesModel {
+                origin: (pos.x as f32, pos.y as f32),
+                current: self.editor.text_outline_color,
+                alpha: (self.editor.text_outline_color >> 24) as u8,
+            },
+            Rc::new(|argb, this: &mut Self, _, cx| {
+                this.editor.set_text_outline_color(argb);
+                this.outline_color_open = false;
+                cx.notify();
+            }),
+            Rc::new(|f, this: &mut Self, _, cx| {
+                let a = toolbar::alpha_for_fraction(f) as u32;
+                let argb = (a << 24) | (this.editor.text_outline_color & 0x00FF_FFFF);
+                this.editor.set_text_outline_color(argb);
                 cx.notify();
             }),
             cx,
@@ -5267,6 +5348,8 @@ impl OverlayView {
                         elements: marks,
                         draft: self.text_edit.as_ref(),
                         stroke: self.editor.stroke_argb(),
+                        outline_width: self.editor.text_outline_width,
+                        outline_color: self.editor.text_outline_color,
                     })
                     .into_any_element(),
                 ]),
@@ -5510,6 +5593,12 @@ impl Render for OverlayView {
                     scale,
                     cx,
                     &visible_items,
+                    toolbar_geom,
+                    active_monitor,
+                ))
+                .children(self.outline_color_swatches_element(
+                    scale,
+                    cx,
                     toolbar_geom,
                     active_monitor,
                 ))

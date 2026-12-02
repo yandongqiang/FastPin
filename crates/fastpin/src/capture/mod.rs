@@ -386,7 +386,9 @@ pub fn capture_for_action(
     // TEMP-DIAG (remove): is the zero introduced before or by the tonemap blit?
     {
         let dc = texture_desc(&composite);
-        let n = gpu.sample_frame_nonzero(ctx, &composite).unwrap_or(usize::MAX);
+        let n = gpu
+            .sample_frame_nonzero(ctx, &composite)
+            .unwrap_or(usize::MAX);
         crate::perf::log_diag(&format!(
             "[diag] capture composite {}x{} fmt={:?} any_hdr={any_hdr} nonzero={n}",
             dc.Width, dc.Height, dc.Format
@@ -399,7 +401,9 @@ pub fn capture_for_action(
     // TEMP-DIAG (remove): source texture handed to the overlay / OCR.
     {
         let d = texture_desc(&sdr_display);
-        let n = gpu.sample_frame_nonzero(ctx, &sdr_display).unwrap_or(usize::MAX);
+        let n = gpu
+            .sample_frame_nonzero(ctx, &sdr_display)
+            .unwrap_or(usize::MAX);
         crate::perf::log_diag(&format!(
             "[diag] capture sdr_display {}x{} fmt={:?} usage={} bind={} nonzero={n}",
             d.Width, d.Height, d.Format, d.Usage.0, d.BindFlags

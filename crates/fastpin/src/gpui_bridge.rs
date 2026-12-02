@@ -103,10 +103,14 @@ fn reuse_or_create_swapchain(
                 // TEMP-DIAG (remove): resize errors were previously silent.
                 crate::perf::log_diag(&match &resize {
                     Ok(()) => format!("[diag] freeze ResizeBuffers ok {}x{}", width, height),
-                    Err(e) => format!("[diag] freeze ResizeBuffers FAILED {}x{} {}", width, height, e.code().0),
+                    Err(e) => format!(
+                        "[diag] freeze ResizeBuffers FAILED {}x{} {}",
+                        width,
+                        height,
+                        e.code().0
+                    ),
                 });
-                if resize.is_ok()
-                {
+                if resize.is_ok() {
                     let swap = swap.clone();
                     *slot = Some((swap.clone(), width, height, generation));
                     return Ok(swap);

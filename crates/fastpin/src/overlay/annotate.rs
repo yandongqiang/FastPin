@@ -1990,9 +1990,17 @@ mod tests {
             &mut open,
             toolbar::PROP_TEXT_OUTLINE_COLOR
         ));
-        assert!(!handle_outline_color_toolbar(&mut s, &mut open, toolbar::COLOR));
+        assert!(!handle_outline_color_toolbar(
+            &mut s,
+            &mut open,
+            toolbar::COLOR
+        ));
         assert!(!open);
-        assert!(!handle_outline_color_toolbar(&mut s, &mut open, toolbar::TEXT));
+        assert!(!handle_outline_color_toolbar(
+            &mut s,
+            &mut open,
+            toolbar::TEXT
+        ));
         assert!(!open);
         assert!(!handle_props(&mut s, toolbar::PROP_TEXT_OUTLINE_COLOR));
     }

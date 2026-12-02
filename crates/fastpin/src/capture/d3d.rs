@@ -170,7 +170,8 @@ impl Drop for RestoreGpu<'_> {
                 .PSSetShaderResources(0, Some(&[None::<ID3D11ShaderResourceView>]));
             self.ctx.OMSetRenderTargets(None, None);
             self.ctx.PSSetShaderResources(0, Some(&[self.srv.take()]));
-            self.ctx.OMSetRenderTargets(Some(&[self.target.take()]), None);
+            self.ctx
+                .OMSetRenderTargets(Some(&[self.target.take()]), None);
         }
     }
 }
@@ -715,8 +716,7 @@ impl Gpu {
         }
         let staging = slot.as_ref().map(|s| s.tex.clone()).expect("staging");
         // Only the requested crop rectangle is copied, not the whole 4K texture.
-        let (pixels, all_zero) =
-            self.copy_region_and_map(ctx, &staging, src, x, y, w, h, bpp)?;
+        let (pixels, all_zero) = self.copy_region_and_map(ctx, &staging, src, x, y, w, h, bpp)?;
         if !all_zero {
             return Ok((pixels, w, h, (w as usize * bpp) as u32));
         }

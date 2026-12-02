@@ -334,28 +334,19 @@ impl BubbleTail {
             TextFrame::Ellipse => {
                 let t = ((y - cy) / ry).clamp(-1.0, 1.0);
                 let half = rx * (1.0 - t * t).sqrt();
-                (
-                    Point { x: cx - half, y },
-                    Point { x: cx + half, y },
-                )
+                (Point { x: cx - half, y }, Point { x: cx + half, y })
             }
             // 菱形：边界到中心的距离随纵向偏移线性收缩。
             TextFrame::Diamond => {
                 let half = rx * (1.0 - ((y - cy).abs() / ry).min(1.0));
-                (
-                    Point { x: cx - half, y },
-                    Point { x: cx + half, y },
-                )
+                (Point { x: cx - half, y }, Point { x: cx + half, y })
             }
             // 云朵：在略放宽的椭圆上求半宽，再收紧一点避开波浪起伏，
             // 让两个圆点基部仍落在云朵内；圆点轨迹语义不变。
             TextFrame::ThoughtBubble => {
                 let t = ((y - cy) / (ry * 1.05)).clamp(-1.0, 1.0);
                 let half = (rx * 1.05 * (1.0 - t * t).sqrt()).min(rx * 0.52);
-                (
-                    Point { x: cx - half, y },
-                    Point { x: cx + half, y },
-                )
+                (Point { x: cx - half, y }, Point { x: cx + half, y })
             }
         };
         Self { tip, base1, base2 }
@@ -1039,10 +1030,7 @@ impl Session {
 
     /// Set the corner radius, clamped to the properties slider's range.
     pub fn set_corner_radius(&mut self, radius: f64) {
-        self.corner_radius = radius.clamp(
-            super::toolbar::CORNER_MIN,
-            super::toolbar::CORNER_MAX,
-        );
+        self.corner_radius = radius.clamp(super::toolbar::CORNER_MIN, super::toolbar::CORNER_MAX);
     }
 
     /// Set the glyph outline width, clamped to the properties slider's range.
@@ -1232,8 +1220,8 @@ impl Session {
                 && !draft.has_path();
             if !tiny {
                 let is_badge = matches!(draft.shape, Shape::Badge { .. });
-                let is_speech = matches!(draft.shape, Shape::Text { .. })
-                    && self.tool == Tool::SpeechBubble;
+                let is_speech =
+                    matches!(draft.shape, Shape::Text { .. }) && self.tool == Tool::SpeechBubble;
                 let id = draft.id;
                 crate::perf::log_diag(&format!(
                     "commit shape={:?} count_after={}",

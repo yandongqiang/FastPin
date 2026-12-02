@@ -417,8 +417,7 @@ fn text_frame_coverage(el: &Element, frame: TextFrame) -> ElementCoverage {
         _ => (None, 0.0),
     };
     // 圆角只作用于矩形/对话气泡主体；椭圆/菱形/思考气泡保持原样。
-    let rounded = matches!(frame, TextFrame::Rect | TextFrame::SpeechBubble)
-        && corner_radius > 0.0;
+    let rounded = matches!(frame, TextFrame::Rect | TextFrame::SpeechBubble) && corner_radius > 0.0;
     let rounded_pts = if rounded {
         rounded_rect_points(el.bounds, corner_radius)
     } else {
@@ -520,10 +519,7 @@ fn diamond_points(bounds: Rect) -> Vec<Point> {
     let cx = bounds.x + bounds.width * 0.5;
     let cy = bounds.y + bounds.height * 0.5;
     vec![
-        Point {
-            x: cx,
-            y: bounds.y,
-        },
+        Point { x: cx, y: bounds.y },
         Point {
             x: bounds.x + bounds.width,
             y: cy,
@@ -532,10 +528,7 @@ fn diamond_points(bounds: Rect) -> Vec<Point> {
             x: cx,
             y: bounds.y + bounds.height,
         },
-        Point {
-            x: bounds.x,
-            y: cy,
-        },
+        Point { x: bounds.x, y: cy },
     ]
 }
 
@@ -2466,10 +2459,15 @@ mod tests {
         // 菱形主体的气泡同样画三角尾巴：尾巴尖端在主体外，覆盖像素应增加。
         let mut bubble = el.clone();
         if let Shape::Text { tail, .. } = &mut bubble.shape {
-            *tail = Some(crate::overlay::editor::BubbleTail::default_for(el.bounds, false));
+            *tail = Some(crate::overlay::editor::BubbleTail::default_for(
+                el.bounds, false,
+            ));
         }
         let with_tail = element_mask(&bubble).expect("diamond bubble coverage");
-        assert!(covered(&with_tail) > covered(&mask), "triangle tail not drawn");
+        assert!(
+            covered(&with_tail) > covered(&mask),
+            "triangle tail not drawn"
+        );
     }
 
     #[test]
@@ -2826,17 +2824,14 @@ mod tests {
             for w in poly.windows(2) {
                 let (x1, y1) = (w[0].x, w[0].y);
                 let (x2, y2) = (w[1].x, w[1].y);
-                if (y1 > p.y) != (y2 > p.y)
-                    && p.x < (x2 - x1) * (p.y - y1) / (y2 - y1) + x1
-                {
+                if (y1 > p.y) != (y2 > p.y) && p.x < (x2 - x1) * (p.y - y1) / (y2 - y1) + x1 {
                     inside = !inside;
                 }
                 // The ellipse ring is a polygon approximation; an exact
                 // ellipse point can sit a fraction of a pixel outside it.
                 let dx = x2 - x1;
                 let dy = y2 - y1;
-                let t = (((p.x - x1) * dx + (p.y - y1) * dy) / (dx * dx + dy * dy))
-                    .clamp(0.0, 1.0);
+                let t = (((p.x - x1) * dx + (p.y - y1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
                 if ((p.x - (x1 + t * dx)).hypot(p.y - (y1 + t * dy))) <= 1.5 {
                     return true;
                 }
@@ -2849,7 +2844,10 @@ mod tests {
         }
         let cases = [
             (TextFrame::Rect, rect_outline_points(bounds).to_vec()),
-            (TextFrame::SpeechBubble, rect_outline_points(bounds).to_vec()),
+            (
+                TextFrame::SpeechBubble,
+                rect_outline_points(bounds).to_vec(),
+            ),
             (TextFrame::Ellipse, ellipse_ring(bounds, 96)),
             (TextFrame::Diamond, diamond),
             (TextFrame::ThoughtBubble, cloud_bubble_points(bounds)),

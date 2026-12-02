@@ -326,6 +326,7 @@ pub const TOOLBAR_ICONS: &[&str] = &[
     "toolbar/spotlightCircle.svg",
     "toolbar/eraser.svg",
     "toolbar/text.svg",
+    "toolbar/speechBubble.svg",
     "toolbar/undo.svg",
     "toolbar/redo.svg",
     "toolbar/clear.svg",
@@ -384,7 +385,7 @@ pub fn icon_path(id: &str) -> Option<&'static str> {
         SPOTLIGHT_CIRCLE => "toolbar/spotlightCircle.svg",
         ERASER => "toolbar/eraser.svg",
         TEXT => "toolbar/text.svg",
-        SPEECH_BUBBLE => "toolbar/text.svg",
+        SPEECH_BUBBLE => "toolbar/speechBubble.svg",
         NUMBER => "toolbar/number.svg",
         UNDO => "toolbar/undo.svg",
         REDO => "toolbar/redo.svg",
@@ -1215,6 +1216,13 @@ mod tests {
         let (w, h) = swatches_size(8);
         let p = place_swatches(item_center_x(bar, 6), bar, w, h, mon, ANCHOR_GAP);
         assert_eq!(p.y, bar.y + bar.height + ANCHOR_GAP);
+    }
+
+    #[test]
+    fn speech_bubble_tool_does_not_reuse_the_text_icon() {
+        let bubble = icon_path(SPEECH_BUBBLE).expect("bubble icon");
+        assert_ne!(bubble, icon_path(TEXT).expect("text icon"));
+        assert!(TOOLBAR_ICONS.contains(&bubble));
     }
 
     #[test]

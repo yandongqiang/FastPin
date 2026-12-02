@@ -1569,9 +1569,15 @@ impl Session {
                 let is_bubble =
                     matches!(draft.shape, Shape::Text { .. }) && self.tool == Tool::SpeechBubble;
                 if is_bubble {
-                    // 主体至少容得下一行字（Snow Shot 的文字约束），尖端不动。
+                    // 主体至少容得下一行字（Snow Shot 的文字约束）。拖动中的
+                    // 尾巴一直是按拖出范围算的默认尾巴，用户还没动过它；主体
+                    // 因此长高后要按长高后的主体重放，否则菱形 / 云朵这类内容
+                    // 区小的主体会把尖端吞进主体里。
                     let base = draft.bounds;
                     refit_text(&mut draft, base, self.measure);
+                    if let Shape::Text { tail: Some(t), .. } = &mut draft.shape {
+                        *t = BubbleTail::default_for(draft.bounds);
+                    }
                 }
                 let id = draft.id;
                 crate::perf::log_diag(&format!(

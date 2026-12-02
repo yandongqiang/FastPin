@@ -16,6 +16,9 @@ impl AssetSource for ToolbarAssets {
             "toolbar/ellipse.svg" => Some(Cow::Borrowed(include_bytes!(
                 "../../../../assets/toolbar/ellipse.svg"
             ))),
+            "toolbar/speechBubble.svg" => Some(Cow::Borrowed(include_bytes!(
+                "../../../../assets/toolbar/speechBubble.svg"
+            ))),
             "toolbar/diamond.svg" => Some(Cow::Borrowed(include_bytes!(
                 "../../../../assets/toolbar/diamond.svg"
             ))),

@@ -1,0 +1,1545 @@
+//! 对话气泡 / 思考气泡 / 带框文字的几何与文字排版。
+//!
+//! 这里只有平台无关的纯函数（只依赖 `crate::geom`），预览（`annotate`）、
+//! 导出（`composite`）和编辑状态机（`editor`）共用同一套结果：
+//!
+//! - 主体轮廓：圆角矩形、椭圆、菱形、手绘云朵；
+//! - 对话尾巴：两个基部落在主体轮廓上、关于「主体中心 → 尖端」轴对称，
+//!   尾巴两条腰与主体轮廓合成**一条**无缝闭合路径（根部没有接缝线）；
+//! - 思考尾巴：沿中心 → 尖端轴、由大到小的圆点轨迹，最后一个圆点落在尖端；
+//! - 文字区：按主体形状算出安全内容框，文字在框内居中、自动换行，
+//!   主体只会随文字长大（从左上角往右下长），不会缩小。
+//!
+//! Portions of this file are ported from Snow Draw Engine
+//! (snow_draw_engine_qt/crates/snow-draw-engine-document/src/speech_bubble.rs,
+//! .../speech_bubble/thought_bubble.rs and
+//! .../snow-draw-engine-editor/src/speech_bubble.rs, revision 4304778),
+//! Copyright (C) 2026 mg-chao, licensed under the Apache License, Version 2.0
+//! (https://www.apache.org/licenses/LICENSE-2.0).
+//! Changes: adapted to FastPin's single-tail, unrotated, absolute-coordinate
+//! element model; contours are flattened to polylines for FastPin's coverage
+//! masks; the rounded-diamond contour and the geometry cache are not ported.
+//! As part of FastPin, the combined work is distributed under
+//! GPL-3.0-or-later.
+
+use crate::geom::{Point, Rect};
+
+/// 尾巴半张角上限：基部离尖端轴最多 60°。
+pub const MAX_HALF_ANGLE: f64 = std::f64::consts::FRAC_PI_3;
+/// 基部宽度下限，避免除零。
+pub const MIN_BASE_WIDTH: f64 = 0.001;
+/// 新尾巴的默认基部宽度（image px），与 Snow Shot 的 32 / zoom 一致。
+pub const DEFAULT_BASE_WIDTH: f64 = 32.0;
+/// 文字与主体内边缘的固定留白（image px），与 Snow Shot 相同。
+pub const TEXT_PADDING: f64 = 5.0;
+/// 文字工具单击放置的带框文字，自然宽度超过这里才换行。
+pub const MAX_NATURAL_WIDTH: f64 = 560.0;
+
+const MAX_TRAIL_CIRCLES: usize = 3;
+
+/// 主体形状。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyShape {
+    Rect,
+    Ellipse,
+    Diamond,
+    /// 思考气泡的云朵主体。
+    Cloud,
+}
+
+/// 一个主体：外接框 + 形状 + 圆角（只对矩形生效）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Body {
+    pub bounds: Rect,
+    pub shape: BodyShape,
+    pub corner_radius: f64,
+}
+
+/// 一条尾巴：尖端（绝对坐标）+ 基部宽度（沿主体轮廓的弦长，image px）。
+///
+/// 基部的位置不存：它由主体轮廓和「中心 → 尖端」方向算出来，所以移动尖端
+/// 时根部会沿轮廓滑动，改主体形状/大小时根部始终贴着新的轮廓。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BubbleTail {
+    pub tip: Point,
+    pub base_width: f64,
+}
+
+impl BubbleTail {
+    /// 新气泡的默认尾巴：从主体底边偏左伸出，指向左下方。
+    pub fn default_for(bounds: Rect) -> Self {
+        Self {
+            tip: Point {
+                x: bounds.x + bounds.width * 0.34,
+                y: bounds.y + bounds.height + (bounds.height * 0.36).clamp(20.0, 48.0),
+            },
+            base_width: DEFAULT_BASE_WIDTH
+                .min(bounds.width / 4.0)
+                .max(MIN_BASE_WIDTH),
+        }
+    }
+
+    pub(crate) fn move_by(&mut self, dx: f64, dy: f64) {
+        self.tip.x += dx;
+        self.tip.y += dy;
+    }
+
+    pub(crate) fn scaled(&mut self, k: f64) {
+        self.tip.x *= k;
+        self.tip.y *= k;
+        self.base_width = (self.base_width * k).max(MIN_BASE_WIDTH);
+    }
+}
+
+/// 渲染/命中用的展平几何，全部是绝对坐标。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Geometry {
+    /// 闭合轮廓（不重复首点）。对话气泡是主体 + 尾巴合成的一条轮廓；
+    /// 思考气泡和无尾巴主体就是主体轮廓。
+    pub outline: Vec<Point>,
+    /// 轮廓关于这个点是星形的，填充用它做扇形剖分。
+    pub center: Point,
+    /// 思考气泡尾巴的圆点（圆心，半径）。
+    pub circles: Vec<(Point, f64)>,
+    /// 尾巴两个基部，给控制点用；没有可见尾巴时为 `None`。
+    pub bases: Option<[Point; 2]>,
+}
+
+// ---- body ------------------------------------------------------------------
+
+impl Body {
+    pub fn new(bounds: Rect, shape: BodyShape, corner_radius: f64) -> Self {
+        Self {
+            bounds,
+            shape,
+            corner_radius,
+        }
+    }
+
+    pub fn center(&self) -> Point {
+        Point {
+            x: self.bounds.x + self.bounds.width * 0.5,
+            y: self.bounds.y + self.bounds.height * 0.5,
+        }
+    }
+
+    fn to_local(self, p: Point) -> Point {
+        let c = self.center();
+        Point {
+            x: p.x - c.x,
+            y: p.y - c.y,
+        }
+    }
+
+    fn to_abs(self, p: Point) -> Point {
+        let c = self.center();
+        Point {
+            x: p.x + c.x,
+            y: p.y + c.y,
+        }
+    }
+
+    /// 实际生效的圆角：只有矩形有，且不超过短边一半。
+    pub fn effective_radius(&self) -> f64 {
+        if self.shape != BodyShape::Rect || !self.corner_radius.is_finite() {
+            return 0.0;
+        }
+        let limit = self.bounds.width.min(self.bounds.height).max(0.0) / 2.0;
+        self.corner_radius.clamp(0.0, limit)
+    }
+
+    fn segments(&self) -> Vec<Segment> {
+        body_segments(
+            self.shape,
+            self.bounds.width,
+            self.bounds.height,
+            self.effective_radius(),
+        )
+    }
+
+    /// 严格在主体内部（轮廓上不算）。
+    pub fn contains(&self, p: Point) -> bool {
+        point_inside_body(&self.segments(), self.to_local(p))
+    }
+
+    /// 只有主体、不带尾巴的展平轮廓（绝对坐标）。
+    #[cfg(test)]
+    pub fn outline(&self) -> Vec<Point> {
+        let segs = self.segments();
+        flatten(&segs).into_iter().map(|p| self.to_abs(p)).collect()
+    }
+}
+
+// ---- geometry ----------------------------------------------------------------
+
+/// 主体 + 可选尾巴的完整几何。尖端落在主体里面时尾巴不画（控制点仍在
+/// 尖端，用户可以把它拖出来）。
+pub fn geometry(body: &Body, tail: Option<&BubbleTail>, stroke_width: f64) -> Geometry {
+    let segs = body.segments();
+    let center = body.center();
+    let mut g = Geometry {
+        outline: Vec::new(),
+        center,
+        circles: Vec::new(),
+        bases: None,
+    };
+    if segs.is_empty() {
+        return g;
+    }
+    let tail = tail.filter(|t| {
+        t.tip.x.is_finite()
+            && t.tip.y.is_finite()
+            && !point_inside_body(&segs, body.to_local(t.tip))
+            && body.to_local(t.tip) != (Point { x: 0.0, y: 0.0 })
+    });
+    let Some(tail) = tail else {
+        g.outline = flatten(&segs).into_iter().map(|p| body.to_abs(p)).collect();
+        return g;
+    };
+    let local = LocalTail {
+        tip: body.to_local(tail.tip),
+        base_width: tail.base_width.max(MIN_BASE_WIDTH),
+    };
+    if body.shape == BodyShape::Cloud {
+        let circles = thought_circles(&segs, &local, stroke_width.max(0.0));
+        let first = circles.first().map_or(local.tip, |c| c.0);
+        let bases = thought_base_points(&local, first);
+        g.outline = flatten(&segs).into_iter().map(|p| body.to_abs(p)).collect();
+        g.circles = circles
+            .into_iter()
+            .map(|(c, r)| (body.to_abs(c), r))
+            .collect();
+        g.bases = Some(bases.map(|p| body.to_abs(p)));
+        return g;
+    }
+    let [left, right] = tail_bases(&segs, &local);
+    let outline = merged_outline(&segs, [left, local.tip, right]);
+    g.outline = flatten(&outline)
+        .into_iter()
+        .map(|p| body.to_abs(p))
+        .collect();
+    g.bases = Some([body.to_abs(left), body.to_abs(right)]);
+    g
+}
+
+/// 拖动基部控制点到 `p` 时的新基部宽度（与 Snow Shot 相同：对话尾巴按
+/// 张角在真实轮廓上求弦长，思考尾巴按到尖端轴的垂距）。
+pub fn base_width_from_point(body: &Body, tail: &BubbleTail, p: Point) -> f64 {
+    let tip = body.to_local(tail.tip);
+    let p = body.to_local(p);
+    if body.shape == BodyShape::Cloud {
+        let length = tip.x.hypot(tip.y).max(f64::EPSILON);
+        return (2.0 * cross(tip, p).abs() / length).max(MIN_BASE_WIDTH);
+    }
+    if p.x == 0.0 && p.y == 0.0 {
+        return tail.base_width;
+    }
+    let axis = tip.y.atan2(tip.x);
+    let spread = wrap_angle(p.y.atan2(p.x) - axis).abs().min(MAX_HALF_ANGLE);
+    base_width_at_angle(&body.segments(), axis, spread).max(MIN_BASE_WIDTH)
+}
+
+/// 点 `p` 是否落在主体 + 尾巴上（填充区、轮廓附近或思考圆点）。
+pub fn hit(body: &Body, tail: Option<&BubbleTail>, p: Point, tolerance: f64) -> bool {
+    if body.bounds.contains(p) {
+        return true;
+    }
+    let g = geometry(body, tail, 0.0);
+    if point_in_polygon(&g.outline, p) {
+        return true;
+    }
+    if g.circles
+        .iter()
+        .any(|(c, r)| (p.x - c.x).hypot(p.y - c.y) <= r + tolerance)
+    {
+        return true;
+    }
+    let n = g.outline.len();
+    (0..n).any(|i| dist_to_segment(p, g.outline[i], g.outline[(i + 1) % n]) <= tolerance)
+}
+
+/// 主体按左上角不动长到至少 `width` × `height`（只长不缩）。
+pub fn grow(bounds: Rect, width: f64, height: f64) -> Rect {
+    if !width.is_finite() || !height.is_finite() {
+        return bounds;
+    }
+    Rect::new(
+        bounds.x,
+        bounds.y,
+        bounds.width.max(width),
+        bounds.height.max(height),
+    )
+}
+
+// ---- text layout ---------------------------------------------------------------
+
+/// 一次文字测量的结果（image px）。`lines` 是排版后的每一行（软换行已拆开）。
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Measured {
+    pub lines: Vec<String>,
+    pub width: f64,
+    pub height: f64,
+    pub line_height: f64,
+    /// 不可再拆的最宽片段（一个汉字 / 一个英文单词），换行宽度不能比它小。
+    pub min_width: f64,
+}
+
+/// 测量函数：`(文字, 字号, 换行宽度)`；`None` 表示不自动换行。
+pub type MeasureFn = fn(&str, f64, Option<f64>) -> Measured;
+
+/// 存在元素上的排版结果：预览和导出都按这些行逐行绘制，保证换行一致。
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct TextLayout {
+    pub lines: Vec<String>,
+    pub line_height: f64,
+}
+
+impl TextLayout {
+    pub fn from_measured(m: &Measured) -> Self {
+        Self {
+            lines: m.lines.clone(),
+            line_height: m.line_height,
+        }
+    }
+
+    pub fn scaled(&mut self, k: f64) {
+        self.line_height *= k;
+    }
+
+    pub fn block_height(&self) -> f64 {
+        self.lines.len() as f64 * self.line_height
+    }
+}
+
+/// 文字约束：主体至少多大、内容框多大。端口自 Snow Shot
+/// `speech_bubble_text_constraints`：宽度先于换行确定，高度不反过来影响宽度。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextConstraints {
+    pub body_width: f64,
+    pub body_height: f64,
+    pub content_width: f64,
+    pub content_height: f64,
+}
+
+pub fn text_constraints(
+    body: &Body,
+    stroke_width: f64,
+    minimum_width: f64,
+    ink_reserve: f64,
+    text_height: f64,
+) -> TextConstraints {
+    let finite = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let w0 = finite(body.bounds.width).max(1.0);
+    let h0 = finite(body.bounds.height).max(1.0);
+    let padding = TEXT_PADDING + finite(stroke_width) / 2.0 + finite(ink_reserve);
+    let g = finite(minimum_width).max(1.0);
+    let text_height = finite(text_height).max(1.0);
+    let (width, height, cw, ch) = match body.shape {
+        BodyShape::Ellipse | BodyShape::Diamond | BodyShape::Cloud => {
+            // 椭圆：内接矩形取 1/√2；菱形：0.5；云朵在 86% 半径的椭圆外，
+            // 居中 60% 的矩形在任意长宽比下都放得进那个椭圆。
+            let factor = match body.shape {
+                BodyShape::Ellipse => std::f64::consts::FRAC_1_SQRT_2,
+                BodyShape::Diamond => 0.5,
+                _ => 0.6,
+            };
+            let width = w0.max((g + 2.0 * padding) / factor);
+            let height = h0.max((text_height + 2.0 * padding) / factor);
+            (
+                width,
+                height,
+                width * factor - 2.0 * padding,
+                height * factor - 2.0 * padding,
+            )
+        }
+        BodyShape::Rect => {
+            let radius = finite(body.corner_radius);
+            let k = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
+            let candidate = (g + 2.0 * padding) / (1.0 - k);
+            let minimum = if candidate <= 2.0 * radius {
+                candidate
+            } else {
+                g + 2.0 * padding + 2.0 * k * radius
+            };
+            let width = w0.max(minimum);
+            let inset = padding + k * radius.min(width / 2.0);
+            let height = h0.max(text_height + 2.0 * inset);
+            (width, height, width - 2.0 * inset, height - 2.0 * inset)
+        }
+    };
+    TextConstraints {
+        body_width: width,
+        body_height: height,
+        content_width: cw.max(1.0),
+        content_height: ch.max(1.0),
+    }
+}
+
+/// 主体里文字可用的内容框（以主体中心居中）。
+pub fn content_rect(body: &Body, stroke_width: f64, ink_reserve: f64) -> Rect {
+    let c = text_constraints(body, stroke_width, 1.0, ink_reserve, 1.0);
+    let center = body.center();
+    Rect::new(
+        center.x - c.content_width / 2.0,
+        center.y - c.content_height / 2.0,
+        c.content_width,
+        c.content_height,
+    )
+}
+
+/// 带框文字 / 气泡的排版结果。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fitted {
+    pub bounds: Rect,
+    pub layout: TextLayout,
+}
+
+/// 把 `text` 排进主体：确定换行宽度 → 测量 → 主体按需长大。
+///
+/// `natural` 为 true 时（文字工具单击放置的带框文字）主体宽度跟着单行文字的
+/// 自然宽度走（最多 `MAX_NATURAL_WIDTH` 再换行）；为 false 时（拖出的气泡）
+/// 保持用户拖出的宽度，只在比最宽的单字还窄时变宽。
+pub fn fit_text(
+    body: &Body,
+    stroke_width: f64,
+    ink_reserve: f64,
+    font_size: f64,
+    text: &str,
+    natural: bool,
+    measure: MeasureFn,
+) -> Fitted {
+    let single = measure(text, font_size, None);
+    let mut g = single.min_width.max(1.0);
+    if natural {
+        g = g.max(single.width.min(MAX_NATURAL_WIDTH));
+    }
+    let first = text_constraints(body, stroke_width, g, ink_reserve, single.line_height);
+    let wrapped = measure(text, font_size, Some(first.content_width));
+    let height = if text.is_empty() {
+        single.line_height
+    } else {
+        wrapped.height
+    };
+    let c = text_constraints(body, stroke_width, g, ink_reserve, height);
+    Fitted {
+        bounds: grow(body.bounds, c.body_width, c.body_height),
+        layout: if text.is_empty() {
+            TextLayout {
+                lines: Vec::new(),
+                line_height: single.line_height,
+            }
+        } else {
+            TextLayout::from_measured(&wrapped)
+        },
+    }
+}
+
+/// 无框文字：不换行，外接框就是文字本身。
+pub fn fit_plain_text(origin: Point, font_size: f64, text: &str, measure: MeasureFn) -> Fitted {
+    let m = measure(text, font_size, None);
+    Fitted {
+        bounds: Rect::new(
+            origin.x,
+            origin.y,
+            m.width.max(1.0),
+            m.height.max(m.line_height).max(1.0),
+        ),
+        layout: TextLayout::from_measured(&m),
+    }
+}
+
+/// 每一行的落点：`(行, 锚点 x, 顶边 y, 是否以锚点居中)`。
+/// 带框文字在内容框里水平、垂直居中；无框文字从外接框左上角左对齐。
+pub fn line_origins<'a>(
+    bounds: Rect,
+    framed: Option<(&Body, f64, f64)>,
+    layout: &'a TextLayout,
+) -> Vec<(&'a str, f64, f64, bool)> {
+    let lh = layout.line_height;
+    match framed {
+        Some((body, stroke_width, ink)) => {
+            let content = content_rect(body, stroke_width, ink);
+            let cx = content.x + content.width / 2.0;
+            let top = content.y + (content.height - layout.block_height()) / 2.0;
+            layout
+                .lines
+                .iter()
+                .enumerate()
+                .map(|(i, l)| (l.as_str(), cx, top + i as f64 * lh, true))
+                .collect()
+        }
+        None => layout
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (l.as_str(), bounds.x, bounds.y + i as f64 * lh, false))
+            .collect(),
+    }
+}
+
+/// 不依赖平台字体的近似测量：汉字等宽 1em，拉丁字符 0.55em，行高 1.33em。
+/// 测试和 DirectWrite 失败时的兜底都用它。
+pub fn estimate_measure(text: &str, font_size: f64, wrap: Option<f64>) -> Measured {
+    let font_size = if font_size.is_finite() && font_size > 0.0 {
+        font_size
+    } else {
+        1.0
+    };
+    let line_height = (font_size * 1.33).max(1.0);
+    let char_w = |c: char| {
+        if (c as u32) >= 0x2E80 {
+            font_size
+        } else {
+            font_size * 0.55
+        }
+    };
+    let wide = |c: char| (c as u32) >= 0x2E80;
+    // 不可拆的片段：一个宽字符，或一段连续的非空白窄字符。
+    let mut min_width = 0.0_f64;
+    let mut run = 0.0;
+    for c in text.chars() {
+        if wide(c) || c.is_whitespace() {
+            min_width = min_width.max(run);
+            run = 0.0;
+            if wide(c) {
+                min_width = min_width.max(char_w(c));
+            }
+        } else {
+            run += char_w(c);
+        }
+    }
+    min_width = min_width.max(run);
+    let limit = wrap.filter(|w| w.is_finite() && *w > 0.0);
+    let mut lines: Vec<String> = Vec::new();
+    for para in text.split('\n') {
+        let para = para.trim_end_matches('\r');
+        let mut line = String::new();
+        let mut width = 0.0;
+        // 以「片段」为单位贪心排行：宽字符单独成片，窄字符按空白切词。
+        let mut pieces: Vec<String> = Vec::new();
+        let mut word = String::new();
+        for c in para.chars() {
+            if wide(c) {
+                if !word.is_empty() {
+                    pieces.push(std::mem::take(&mut word));
+                }
+                pieces.push(c.to_string());
+            } else if c.is_whitespace() {
+                word.push(c);
+                pieces.push(std::mem::take(&mut word));
+            } else {
+                word.push(c);
+            }
+        }
+        if !word.is_empty() {
+            pieces.push(word);
+        }
+        for piece in pieces {
+            let pw: f64 = piece.chars().map(char_w).sum();
+            if let Some(limit) = limit {
+                let visible = piece.trim_end().chars().map(char_w).sum::<f64>();
+                if !line.is_empty() && width + visible > limit + 1e-9 {
+                    lines.push(std::mem::take(&mut line));
+                    width = 0.0;
+                }
+            }
+            line.push_str(&piece);
+            width += pw;
+        }
+        lines.push(line);
+    }
+    let width = lines
+        .iter()
+        .map(|l| l.trim_end().chars().map(char_w).sum::<f64>())
+        .fold(0.0, f64::max);
+    Measured {
+        height: lines.len() as f64 * line_height,
+        lines,
+        width,
+        line_height,
+        min_width,
+    }
+}
+
+// ---- contour math (ported) -------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct LocalTail {
+    tip: Point,
+    base_width: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Segment {
+    start: Point,
+    control: Option<[Point; 2]>,
+    end: Point,
+}
+
+fn pt(x: f64, y: f64) -> Point {
+    Point { x, y }
+}
+fn subtract(a: Point, b: Point) -> Point {
+    pt(a.x - b.x, a.y - b.y)
+}
+fn cross(a: Point, b: Point) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+fn dot(a: Point, b: Point) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+fn mix(a: Point, b: Point, t: f64) -> Point {
+    pt(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+fn mid(a: f64, b: f64) -> f64 {
+    a + (b - a) * 0.5
+}
+fn line(start: Point, end: Point) -> Segment {
+    Segment {
+        start,
+        control: None,
+        end,
+    }
+}
+fn cubic(start: Point, c1: Point, c2: Point, end: Point) -> Segment {
+    Segment {
+        start,
+        control: Some([c1, c2]),
+        end,
+    }
+}
+fn wrap_angle(a: f64) -> f64 {
+    use std::f64::consts::{PI, TAU};
+    (a + PI).rem_euclid(TAU) - PI
+}
+
+impl Segment {
+    fn tangent(self, t: f64) -> Point {
+        if let Some([c1, c2]) = self.control {
+            let a = subtract(c1, self.start);
+            let b = subtract(c2, c1);
+            let c = subtract(self.end, c2);
+            mix(mix(a, b, t), mix(b, c, t), t)
+        } else {
+            subtract(self.end, self.start)
+        }
+    }
+    fn eval(self, t: f64) -> Point {
+        if let Some([c1, c2]) = self.control {
+            let a = mix(self.start, c1, t);
+            let b = mix(c1, c2, t);
+            let c = mix(c2, self.end, t);
+            mix(mix(a, b, t), mix(b, c, t), t)
+        } else {
+            mix(self.start, self.end, t)
+        }
+    }
+    fn split(self, t: f64) -> (Self, Self) {
+        if let Some([c1, c2]) = self.control {
+            let a = mix(self.start, c1, t);
+            let b = mix(c1, c2, t);
+            let c = mix(c2, self.end, t);
+            let d = mix(a, b, t);
+            let e = mix(b, c, t);
+            let middle = mix(d, e, t);
+            (
+                cubic(self.start, a, d, middle),
+                cubic(middle, e, c, self.end),
+            )
+        } else {
+            let middle = self.eval(t);
+            (line(self.start, middle), line(middle, self.end))
+        }
+    }
+    fn interval(self, a: f64, b: f64) -> Self {
+        if a <= 0.0 {
+            return self.split(b).0;
+        }
+        let after = self.split(a).1;
+        after.split((b - a) / (1.0 - a)).0
+    }
+    fn hull_len(self) -> f64 {
+        let d = |a: Point, b: Point| (a.x - b.x).hypot(a.y - b.y);
+        match self.control {
+            Some([c1, c2]) => d(self.start, c1) + d(c1, c2) + d(c2, self.end),
+            None => d(self.start, self.end),
+        }
+    }
+}
+
+/// 把首尾相接的分段展平成折线（不重复首点）。曲线大约每 2 px 一个点。
+fn flatten(segments: &[Segment]) -> Vec<Point> {
+    let mut out: Vec<Point> = Vec::new();
+    if let Some(first) = segments.first() {
+        out.push(first.start);
+    }
+    for s in segments {
+        match s.control {
+            None => out.push(s.end),
+            Some(_) => {
+                let n = (s.hull_len() / 2.0).ceil().clamp(2.0, 48.0) as usize;
+                for i in 1..=n {
+                    out.push(s.eval(i as f64 / n as f64));
+                }
+            }
+        }
+    }
+    // 去掉相邻重复点和与首点重合的末点。
+    out.dedup_by(|a, b| (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9);
+    if out.len() > 1 {
+        let (f, l) = (out[0], out[out.len() - 1]);
+        if (f.x - l.x).abs() < 1e-9 && (f.y - l.y).abs() < 1e-9 {
+            out.pop();
+        }
+    }
+    out
+}
+
+fn arc_segments(center: Point, rx: f64, ry: f64, start: f64, sweep: f64) -> Vec<Segment> {
+    let count = (sweep.abs() / std::f64::consts::FRAC_PI_2 - 1e-12)
+        .ceil()
+        .max(1.0) as usize;
+    let step = sweep / count as f64;
+    (0..count)
+        .map(|i| {
+            let a = start + step * i as f64;
+            let b = a + step;
+            let (sa, ca) = a.sin_cos();
+            let (sb, cb) = b.sin_cos();
+            let k = 4.0 / 3.0 * (step / 4.0).tan();
+            cubic(
+                pt(center.x + rx * ca, center.y + ry * sa),
+                pt(center.x + rx * (ca - k * sa), center.y + ry * (sa + k * ca)),
+                pt(center.x + rx * (cb + k * sb), center.y + ry * (sb - k * cb)),
+                pt(center.x + rx * cb, center.y + ry * sb),
+            )
+        })
+        .collect()
+}
+
+/// 以主体中心为原点的轮廓分段，顺时针（屏幕坐标 y 向下）。
+fn body_segments(shape: BodyShape, width: f64, height: f64, radius: f64) -> Vec<Segment> {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    let a = width / 2.0;
+    let b = height / 2.0;
+    if !(a > 0.0 && b > 0.0 && a.is_finite() && b.is_finite()) {
+        return Vec::new();
+    }
+    match shape {
+        BodyShape::Cloud => cloud_segments(width, height),
+        BodyShape::Ellipse => arc_segments(pt(0.0, 0.0), a, b, -FRAC_PI_2, TAU),
+        BodyShape::Diamond => {
+            let p = [pt(0.0, -b), pt(a, 0.0), pt(0.0, b), pt(-a, 0.0)];
+            (0..4).map(|i| line(p[i], p[(i + 1) % 4])).collect()
+        }
+        BodyShape::Rect => {
+            let r = radius.clamp(0.0, a.min(b));
+            let entries = [pt(-a + r, -b), pt(a, -b + r), pt(a - r, b), pt(-a, b - r)];
+            let exits = [pt(a - r, -b), pt(a, b - r), pt(-a + r, b), pt(-a, -b + r)];
+            let centers = [
+                pt(a - r, -b + r),
+                pt(a - r, b - r),
+                pt(-a + r, b - r),
+                pt(-a + r, -b + r),
+            ];
+            let angles = [-FRAC_PI_2, 0.0, FRAC_PI_2, PI];
+            let mut segments = Vec::with_capacity(8);
+            for i in 0..4 {
+                if (entries[i].x - exits[i].x).abs() > 1e-12
+                    || (entries[i].y - exits[i].y).abs() > 1e-12
+                {
+                    segments.push(line(entries[i], exits[i]));
+                }
+                if r > 0.0 {
+                    segments.extend(arc_segments(centers[i], r, r, angles[i], FRAC_PI_2));
+                }
+            }
+            segments
+        }
+    }
+}
+
+/// 手绘云朵：100 × 100 框里的 14 段三次曲线，大小不一的云团加内凹小扇贝，
+/// 四个极值点贴边，轮廓关于中心是星形的（端口自 Snow Shot）。
+fn cloud_segments(width: f64, height: f64) -> Vec<Segment> {
+    let map = |[x, y]: [f64; 2]| pt(width * (x / 100.0 - 0.5), height * (y / 100.0 - 0.5));
+    let mut start = map([47.0, 0.0]);
+    [
+        [[55.0, 0.0], [61.0, 4.0], [64.0, 11.5]],
+        [[72.0, 5.0], [84.0, 10.0], [85.0, 24.5]],
+        [[94.0, 22.0], [100.0, 30.0], [98.0, 43.5]],
+        [[99.4, 46.0], [100.0, 49.0], [100.0, 52.0]],
+        [[100.0, 61.0], [95.0, 68.0], [89.0, 69.0]],
+        [[90.0, 80.0], [82.0, 90.0], [73.0, 87.0]],
+        [[68.0, 98.0], [57.0, 100.0], [49.0, 92.0]],
+        [[45.0, 97.0], [41.0, 100.0], [36.0, 100.0]],
+        [[30.0, 100.0], [24.0, 96.0], [22.0, 89.0]],
+        [[11.0, 93.0], [3.0, 81.0], [7.0, 69.0]],
+        [[2.0, 65.0], [0.0, 60.0], [0.0, 54.0]],
+        [[0.0, 45.0], [4.0, 38.0], [10.0, 36.0]],
+        [[6.0, 24.0], [15.0, 12.0], [27.0, 16.0]],
+        [[30.0, 5.0], [38.0, 0.0], [47.0, 0.0]],
+    ]
+    .into_iter()
+    .map(|[a, b, end]| {
+        let end = map(end);
+        let segment = cubic(start, map(a), map(b), end);
+        start = end;
+        segment
+    })
+    .collect()
+}
+
+/// 用导数区间隔离三次方程的根，避免脆弱的闭式解。
+fn polynomial_roots(mut c: [f64; 4]) -> Vec<f64> {
+    let scale = c.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    if scale == 0.0 || !scale.is_finite() {
+        return Vec::new();
+    }
+    for value in &mut c {
+        *value /= scale;
+    }
+    let eval = |t: f64| ((c[0] * t + c[1]) * t + c[2]) * t + c[3];
+    let mut divisions = vec![0.0, 1.0];
+    let qa = 3.0 * c[0];
+    let qb = 2.0 * c[1];
+    let qc = c[2];
+    if qa.abs() <= 1e-14 {
+        if qb.abs() > 1e-14 {
+            divisions.push(-qc / qb);
+        }
+    } else {
+        let discriminant = qb * qb - 4.0 * qa * qc;
+        if discriminant >= 0.0 {
+            let root = discriminant.sqrt();
+            let q = -0.5 * (qb + root.copysign(qb));
+            if q != 0.0 {
+                divisions.push(q / qa);
+                divisions.push(qc / q);
+            } else {
+                divisions.push(-qb / (2.0 * qa));
+            }
+        }
+    }
+    divisions.retain(|t| t.is_finite() && (0.0..=1.0).contains(t));
+    divisions.sort_by(f64::total_cmp);
+    divisions.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+    let mut roots = Vec::new();
+    for &t in &divisions {
+        if eval(t).abs() < 1e-12 {
+            roots.push(t);
+        }
+    }
+    for pair in divisions.windows(2) {
+        let mut a = pair[0];
+        let mut b = pair[1];
+        let mut fa = eval(a);
+        if fa * eval(b) >= 0.0 {
+            continue;
+        }
+        for _ in 0..48 {
+            let m = mid(a, b);
+            let fm = eval(m);
+            if fa * fm <= 0.0 {
+                b = m;
+            } else {
+                a = m;
+                fa = fm;
+            }
+        }
+        roots.push(mid(a, b));
+    }
+    roots.sort_by(f64::total_cmp);
+    roots.dedup_by(|a, b| (*a - *b).abs() < 1e-10);
+    roots
+}
+
+/// 分段与直线 `from + s * direction` 的交点参数 t。
+fn intersections(segment: Segment, from: Point, direction: Point) -> Vec<f64> {
+    let coordinate_scale = [
+        segment.start.x,
+        segment.start.y,
+        segment.end.x,
+        segment.end.y,
+        from.x,
+        from.y,
+        direction.x,
+        direction.y,
+    ]
+    .into_iter()
+    .map(f64::abs)
+    .fold(1.0, f64::max);
+    let direction = pt(
+        direction.x / coordinate_scale,
+        direction.y / coordinate_scale,
+    );
+    let value = |p: Point| {
+        cross(
+            pt(
+                (p.x - from.x) / coordinate_scale,
+                (p.y - from.y) / coordinate_scale,
+            ),
+            direction,
+        )
+    };
+    let v0 = value(segment.start);
+    let v3 = value(segment.end);
+    if let Some([c1, c2]) = segment.control {
+        let v1 = value(c1);
+        let v2 = value(c2);
+        polynomial_roots([
+            -v0 + 3.0 * v1 - 3.0 * v2 + v3,
+            3.0 * v0 - 6.0 * v1 + 3.0 * v2,
+            -3.0 * v0 + 3.0 * v1,
+            v0,
+        ])
+    } else if (v3 - v0).abs() > f64::MIN_POSITIVE {
+        let t = -v0 / (v3 - v0);
+        if (0.0..=1.0).contains(&t) {
+            vec![t]
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    }
+}
+
+/// 中心沿 `angle` 方向到轮廓的距离。
+fn ray_radius(body: &[Segment], angle: f64) -> f64 {
+    let (sin, cos) = angle.sin_cos();
+    let direction = pt(cos, sin);
+    body.iter()
+        .flat_map(|segment| {
+            intersections(*segment, pt(0.0, 0.0), direction)
+                .into_iter()
+                .map(|t| dot(segment.eval(t), direction))
+        })
+        .filter(|radius| *radius > 0.0)
+        .fold(f64::INFINITY, f64::min)
+}
+
+fn point_inside_body(body: &[Segment], point: Point) -> bool {
+    if body.is_empty() || !point.x.is_finite() || !point.y.is_finite() {
+        return false;
+    }
+    let distance = point.x.hypot(point.y);
+    if distance == 0.0 {
+        return true;
+    }
+    let radius = ray_radius(body, point.y.atan2(point.x));
+    distance < radius - 1e-9 * radius.max(1.0)
+}
+
+fn visible_base(body: &[Segment], angle: f64, tip: Point) -> bool {
+    let (sin, cos) = angle.sin_cos();
+    let ray = pt(cos, sin);
+    let mut visible = false;
+    let mut along_flat_face = false;
+    for segment in body {
+        for t in intersections(*segment, pt(0.0, 0.0), ray) {
+            let point = segment.eval(t);
+            if dot(point, ray) <= 0.0 {
+                continue;
+            }
+            let tangent = segment.tangent(t);
+            let scale = tangent.x.abs().max(tangent.y.abs());
+            if scale == 0.0 {
+                continue;
+            }
+            let tangent = pt(tangent.x / scale, tangent.y / scale);
+            let outward = pt(tangent.y, -tangent.x);
+            let to_tip = subtract(tip, point);
+            let normal = dot(to_tip, outward);
+            // 沿平直边出去的腰会在这条边的远端才离开主体，不能用这里当基部。
+            let forward = dot(to_tip, tangent);
+            if segment.control.is_none()
+                && normal.abs() <= 1e-12
+                && ((t < 1.0 - 1e-10 && forward > 0.0) || (t > 1e-10 && forward < 0.0))
+            {
+                along_flat_face = true;
+            }
+            // 凸轮廓：落在支撑切线外侧的腰不会再穿回主体。
+            visible |= normal >= -1e-12;
+        }
+    }
+    visible && !along_flat_face
+}
+
+fn effective_half_angle(body: &[Segment], tail: &LocalTail) -> f64 {
+    let axis = tail.tip.y.atan2(tail.tip.x);
+    let radius = ray_radius(body, axis);
+    if tail.tip.x.hypot(tail.tip.y) <= radius + 1e-9 * radius.max(1.0) {
+        return 0.0;
+    }
+    let visible = |spread: f64| {
+        visible_base(body, axis - spread, tail.tip) && visible_base(body, axis + spread, tail.tip)
+    };
+    let mut low = 0.0;
+    let mut high = MAX_HALF_ANGLE;
+    // 在真实轮廓上解弦长，而不是用中心到边界的半径去缩放角度。
+    for _ in 0..36 {
+        let m = mid(low, high);
+        if base_width_at_angle(body, axis, m) < tail.base_width {
+            low = m;
+        } else {
+            high = m;
+        }
+    }
+    let requested = mid(low, high);
+    if visible(requested) {
+        return requested;
+    }
+    low = 0.0;
+    high = requested;
+    for _ in 0..36 {
+        let m = mid(low, high);
+        if visible(m) {
+            low = m;
+        } else {
+            high = m;
+        }
+    }
+    // 留一点余量，避开切点处的双重交点放大浮点误差。
+    low * (1.0 - 1e-5)
+}
+
+fn tail_bases(body: &[Segment], tail: &LocalTail) -> [Point; 2] {
+    let axis = tail.tip.y.atan2(tail.tip.x);
+    let spread = effective_half_angle(body, tail);
+    bases_at_angle(body, axis, spread)
+}
+
+fn base_width_at_angle(body: &[Segment], axis: f64, spread: f64) -> f64 {
+    let [left, right] = bases_at_angle(body, axis, spread);
+    (left.x - right.x).hypot(left.y - right.y)
+}
+
+fn bases_at_angle(body: &[Segment], axis: f64, spread: f64) -> [Point; 2] {
+    [-spread, spread].map(|offset| {
+        let angle = axis + offset;
+        let radius = ray_radius(body, angle);
+        let (sin, cos) = angle.sin_cos();
+        pt(radius * cos, radius * sin)
+    })
+}
+
+/// 主体轮廓 + 一个尾巴三角合成一条外轮廓：主体上被三角盖住的那段
+/// （两个基部之间）删掉，三角两条腰只保留主体外的部分，按极角排序首尾相接。
+fn merged_outline(body: &[Segment], triangle: [Point; 3]) -> Vec<Segment> {
+    let mut outline = Vec::new();
+    let mut candidates: Vec<(Segment, bool)> = body.iter().map(|s| (*s, false)).collect();
+    candidates.push((line(triangle[0], triangle[1]), true));
+    candidates.push((line(triangle[1], triangle[2]), true));
+    for (segment, is_tail) in candidates {
+        if (segment.start.x - segment.end.x).hypot(segment.start.y - segment.end.y) < 1e-12 {
+            continue;
+        }
+        let mut cuts = vec![0.0, 1.0];
+        if is_tail {
+            for edge in body {
+                let delta = subtract(segment.end, segment.start);
+                for t in intersections(*edge, segment.start, delta) {
+                    let p = edge.eval(t);
+                    let scale = delta.x.abs().max(delta.y.abs());
+                    if scale > 0.0 {
+                        let d = pt(delta.x / scale, delta.y / scale);
+                        let u = dot(subtract(p, segment.start), d) / (scale * dot(d, d));
+                        if (0.0..=1.0).contains(&u) {
+                            cuts.push(u);
+                        }
+                    }
+                }
+            }
+        } else {
+            for i in 0..3 {
+                cuts.extend(intersections(
+                    segment,
+                    triangle[i],
+                    subtract(triangle[(i + 1) % 3], triangle[i]),
+                ));
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-10);
+        for pair in cuts.windows(2) {
+            if pair[1] - pair[0] < 1e-10 {
+                continue;
+            }
+            let m = mid(pair[0], pair[1]);
+            let middle = segment.eval(m);
+            if is_tail {
+                // 腰在主体里面的部分不要。
+                let radius = ray_radius(body, middle.y.atan2(middle.x));
+                if middle.x.hypot(middle.y) <= radius + 1e-9 * radius.max(1.0) {
+                    continue;
+                }
+            } else {
+                // 主体上落在三角形里的那段（尾巴根部）不要：这就是接缝。
+                let tangent = subtract(
+                    segment.eval((m + 1e-6).min(1.0)),
+                    segment.eval((m - 1e-6).max(0.0)),
+                );
+                let outward = pt(tangent.y, -tangent.x);
+                if triangle_covers_outward(triangle, middle, outward) {
+                    continue;
+                }
+            }
+            outline.push(segment.interval(pair[0], pair[1]));
+        }
+    }
+    let angle = |p: Point| p.y.atan2(p.x).rem_euclid(std::f64::consts::TAU);
+    outline.sort_by(|a, b| angle(a.start).total_cmp(&angle(b.start)));
+    outline
+}
+
+fn triangle_covers_outward(triangle: [Point; 3], point: Point, outward: Point) -> bool {
+    // 三角形顶点顺序 left → tip → right 在屏幕坐标里可能是任一方向，
+    // 统一成正向再判断。
+    let orient = cross(
+        subtract(triangle[1], triangle[0]),
+        subtract(triangle[2], triangle[0]),
+    );
+    let tri = if orient < 0.0 {
+        [triangle[0], triangle[2], triangle[1]]
+    } else {
+        triangle
+    };
+    for i in 0..3 {
+        let edge = subtract(tri[(i + 1) % 3], tri[i]);
+        let delta = subtract(point, tri[i]);
+        let scale = edge
+            .x
+            .abs()
+            .max(edge.y.abs())
+            .max(delta.x.abs())
+            .max(delta.y.abs())
+            .max(1.0);
+        let edge = pt(edge.x / scale, edge.y / scale);
+        let value = cross(edge, pt(delta.x / scale, delta.y / scale));
+        if value < -1e-12 || value.abs() <= 1e-12 && cross(edge, outward) <= 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn segment_near_point(segment: Segment, point: Point, distance: f64, depth: u32) -> bool {
+    let mut min_x = segment.start.x.min(segment.end.x);
+    let mut max_x = segment.start.x.max(segment.end.x);
+    let mut min_y = segment.start.y.min(segment.end.y);
+    let mut max_y = segment.start.y.max(segment.end.y);
+    if let Some(controls) = segment.control {
+        for c in controls {
+            min_x = min_x.min(c.x);
+            max_x = max_x.max(c.x);
+            min_y = min_y.min(c.y);
+            max_y = max_y.max(c.y);
+        }
+    }
+    if point.x < min_x - distance
+        || point.x > max_x + distance
+        || point.y < min_y - distance
+        || point.y > max_y + distance
+    {
+        return false;
+    }
+    if segment.control.is_none() || depth >= 12 {
+        return dist_to_segment(point, segment.start, segment.end) <= distance;
+    }
+    let (a, b) = segment.split(0.5);
+    segment_near_point(a, point, distance, depth + 1)
+        || segment_near_point(b, point, distance, depth + 1)
+}
+
+/// 思考尾巴圆点：间距先压缩、再缩小圆点；描边间隙是硬下限，圆点之间、
+/// 圆点与主体都不会相碰（端口自 Snow Shot `thought_bubble::circles`）。
+fn thought_circles(body: &[Segment], tail: &LocalTail, stroke: f64) -> Vec<(Point, f64)> {
+    let distance = tail.tip.x.hypot(tail.tip.y);
+    if distance <= f64::EPSILON {
+        return Vec::new();
+    }
+    let axis = pt(tail.tip.x / distance, tail.tip.y / distance);
+    let boundary = ray_radius(body, axis.y.atan2(axis.x));
+    let available = (distance - boundary).max(0.0);
+    let gap = (tail.base_width * 0.22)
+        .min(available * 0.25)
+        .max(stroke + 1.0);
+    if available <= gap + stroke * 0.5 {
+        return Vec::new();
+    }
+    let requested = tail.base_width * 0.5;
+    let mut count =
+        ((available / (tail.base_width + gap)).ceil() as usize).clamp(1, MAX_TRAIL_CIRCLES);
+    let (weights, radius, weight_sum) = loop {
+        let weights: Vec<f64> = (0..count).map(|i| 0.68_f64.powi(i as i32)).collect();
+        // 终点是最后一个圆的圆心，不是它的外缘。
+        let sum = 2.0 * weights.iter().sum::<f64>() - weights[count - 1];
+        let radius = requested.min((available - gap * count as f64).max(0.0) / sum);
+        if count == 1 || radius * weights[count - 1] > 0.75 {
+            break (weights, radius, sum);
+        }
+        count -= 1;
+    };
+    let extra = (available - radius * weight_sum - gap * count as f64).max(0.0);
+    let spacing = gap + extra / count as f64;
+    let mut cursor = boundary + spacing;
+    let mut result = Vec::with_capacity(count);
+    for (i, weight) in weights.into_iter().enumerate() {
+        let r = radius * weight;
+        let center = if i + 1 == count {
+            tail.tip
+        } else {
+            pt(axis.x * (cursor + r), axis.y * (cursor + r))
+        };
+        let clear = r > 0.25
+            && !point_inside_body(body, center)
+            && !body
+                .iter()
+                .any(|s| segment_near_point(*s, center, r + stroke + 0.5, 0));
+        if clear {
+            result.push((center, r));
+        }
+        cursor += 2.0 * r + spacing;
+    }
+    result
+}
+
+fn thought_base_points(tail: &LocalTail, center: Point) -> [Point; 2] {
+    let length = tail.tip.x.hypot(tail.tip.y).max(f64::EPSILON);
+    let offset = pt(
+        -tail.tip.y / length * tail.base_width / 2.0,
+        tail.tip.x / length * tail.base_width / 2.0,
+    );
+    [
+        pt(center.x + offset.x, center.y + offset.y),
+        pt(center.x - offset.x, center.y - offset.y),
+    ]
+}
+
+// ---- small polygon helpers -------------------------------------------------------
+
+/// 偶奇规则的点在多边形内判断。
+pub fn point_in_polygon(poly: &[Point], p: Point) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[j]);
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+pub fn dist_to_segment(p: Point, a: Point, b: Point) -> f64 {
+    let vx = b.x - a.x;
+    let vy = b.y - a.y;
+    let len2 = vx * vx + vy * vy;
+    if len2 <= f64::EPSILON {
+        return (p.x - a.x).hypot(p.y - a.y);
+    }
+    let t = (((p.x - a.x) * vx + (p.y - a.y) * vy) / len2).clamp(0.0, 1.0);
+    (p.x - (a.x + t * vx)).hypot(p.y - (a.y + t * vy))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(shape: BodyShape, w: f64, h: f64) -> Body {
+        Body::new(Rect::new(100.0, 100.0, w, h), shape, 8.0)
+    }
+
+    fn on_outline(poly: &[Point], p: Point, tol: f64) -> bool {
+        let n = poly.len();
+        (0..n).any(|i| dist_to_segment(p, poly[i], poly[(i + 1) % n]) <= tol)
+    }
+
+    const SHAPES: [BodyShape; 4] = [
+        BodyShape::Rect,
+        BodyShape::Ellipse,
+        BodyShape::Diamond,
+        BodyShape::Cloud,
+    ];
+
+    #[test]
+    fn speech_tail_bases_sit_on_the_body_contour_for_every_shape() {
+        for shape in [BodyShape::Rect, BodyShape::Ellipse, BodyShape::Diamond] {
+            for tip in [
+                pt(150.0, 260.0),
+                pt(380.0, 130.0),
+                pt(40.0, 40.0),
+                pt(200.0, 20.0),
+            ] {
+                let b = body(shape, 200.0, 100.0);
+                let tail = BubbleTail {
+                    tip,
+                    base_width: 30.0,
+                };
+                let g = geometry(&b, Some(&tail), 2.0);
+                let [l, r] = g.bases.expect("visible tail");
+                let outline = b.outline();
+                assert!(on_outline(&outline, l, 0.6), "{shape:?} {tip:?} {l:?}");
+                assert!(on_outline(&outline, r, 0.6), "{shape:?} {tip:?} {r:?}");
+                // 对称：两个基部到尖端轴的角距相等。
+                let c = b.center();
+                let axis = (tip.y - c.y).atan2(tip.x - c.x);
+                let al = wrap_angle((l.y - c.y).atan2(l.x - c.x) - axis).abs();
+                let ar = wrap_angle((r.y - c.y).atan2(r.x - c.x) - axis).abs();
+                assert!((al - ar).abs() < 1e-6, "{shape:?} {al} {ar}");
+            }
+        }
+    }
+
+    #[test]
+    fn requested_base_width_is_the_chord_on_the_contour() {
+        let b = body(BodyShape::Rect, 200.0, 100.0);
+        let tail = BubbleTail {
+            tip: pt(170.0, 260.0),
+            base_width: 32.0,
+        };
+        let [l, r] = geometry(&b, Some(&tail), 2.0).bases.unwrap();
+        assert!(((l.x - r.x).hypot(l.y - r.y) - 32.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn merged_outline_has_no_seam_between_the_tail_bases() {
+        for shape in [BodyShape::Rect, BodyShape::Ellipse, BodyShape::Diamond] {
+            let b = body(shape, 200.0, 100.0);
+            let tail = BubbleTail {
+                tip: pt(160.0, 270.0),
+                base_width: 40.0,
+            };
+            let g = geometry(&b, Some(&tail), 2.0);
+            let [l, r] = g.bases.unwrap();
+            // 基部连线的中点在主体上，但不在合成轮廓上：根部没有横线。
+            let m = pt((l.x + r.x) / 2.0, (l.y + r.y) / 2.0);
+            assert!(!on_outline(&g.outline, m, 1.0), "{shape:?} seam at {m:?}");
+            // 尖端在轮廓上，且是轮廓最低点。
+            assert!(on_outline(&g.outline, tail.tip, 1e-6), "{shape:?}");
+            let lowest = g.outline.iter().map(|p| p.y).fold(f64::MIN, f64::max);
+            assert!((lowest - tail.tip.y).abs() < 1e-6);
+            // 合成轮廓关于中心是星形的：填充可以从中心扇形剖分。
+            let c = g.center;
+            let mut last = f64::NEG_INFINITY;
+            let mut wraps = 0;
+            for p in &g.outline {
+                let a = (p.y - c.y)
+                    .atan2(p.x - c.x)
+                    .rem_euclid(std::f64::consts::TAU);
+                if a + 1e-9 < last {
+                    wraps += 1;
+                }
+                last = a;
+            }
+            assert!(wraps <= 1, "{shape:?} outline not angularly ordered");
+        }
+    }
+
+    #[test]
+    fn tip_inside_the_body_draws_no_tail() {
+        let b = body(BodyShape::Ellipse, 200.0, 100.0);
+        let tail = BubbleTail {
+            tip: b.center(),
+            base_width: 32.0,
+        };
+        let g = geometry(&b, Some(&tail), 2.0);
+        assert!(g.bases.is_none());
+        assert_eq!(g.outline, b.outline());
+    }
+
+    #[test]
+    fn thought_trail_shrinks_toward_the_tip_and_never_touches_the_cloud() {
+        let b = body(BodyShape::Cloud, 200.0, 120.0);
+        let tail = BubbleTail {
+            tip: pt(120.0, 320.0),
+            base_width: 32.0,
+        };
+        let stroke = 2.0;
+        let g = geometry(&b, Some(&tail), stroke);
+        assert!(g.circles.len() >= 2, "{:?}", g.circles);
+        let last = g.circles.last().unwrap();
+        assert!((last.0.x - tail.tip.x).abs() < 1e-9 && (last.0.y - tail.tip.y).abs() < 1e-9);
+        for w in g.circles.windows(2) {
+            assert!(w[1].1 < w[0].1, "radii must shrink: {:?}", g.circles);
+            let d = (w[0].0.x - w[1].0.x).hypot(w[0].0.y - w[1].0.y);
+            assert!(d > w[0].1 + w[1].1 + stroke, "circles overlap");
+        }
+        let outline = b.outline();
+        for (c, r) in &g.circles {
+            let n = outline.len();
+            let nearest = (0..n)
+                .map(|i| dist_to_segment(*c, outline[i], outline[(i + 1) % n]))
+                .fold(f64::INFINITY, f64::min);
+            assert!(nearest > r + stroke, "circle touches the cloud");
+            assert!(!b.contains(*c));
+        }
+        // 圆点只有一个时（尖端很近）也不会碰主体。
+        let near = BubbleTail {
+            tip: pt(200.0, 236.0),
+            base_width: 32.0,
+        };
+        for (c, r) in geometry(&b, Some(&near), stroke).circles {
+            assert!(!b.contains(c) && r > 0.25);
+        }
+    }
+
+    #[test]
+    fn cloud_contour_touches_its_box_and_is_star_shaped() {
+        let b = body(BodyShape::Cloud, 200.0, 100.0);
+        let o = b.outline();
+        let min_x = o.iter().map(|p| p.x).fold(f64::MAX, f64::min);
+        let max_x = o.iter().map(|p| p.x).fold(f64::MIN, f64::max);
+        let min_y = o.iter().map(|p| p.y).fold(f64::MAX, f64::min);
+        let max_y = o.iter().map(|p| p.y).fold(f64::MIN, f64::max);
+        assert!((min_x - 100.0).abs() < 0.5 && (max_x - 300.0).abs() < 0.5);
+        assert!((min_y - 100.0).abs() < 0.5 && (max_y - 200.0).abs() < 0.5);
+        let segs = b.segments();
+        for i in 0..360 {
+            let a = (i as f64).to_radians();
+            let hits: usize = segs
+                .iter()
+                .map(|s| {
+                    intersections(*s, pt(0.0, 0.0), pt(a.cos(), a.sin()))
+                        .into_iter()
+                        .filter(|t| dot(s.eval(*t), pt(a.cos(), a.sin())) > 0.0)
+                        .count()
+                })
+                .sum();
+            assert!(hits >= 1, "ray {i}° misses the cloud");
+        }
+    }
+
+    #[test]
+    fn base_drag_changes_width_only() {
+        for shape in SHAPES {
+            let b = body(shape, 200.0, 100.0);
+            let tail = BubbleTail {
+                tip: pt(170.0, 280.0),
+                base_width: 20.0,
+            };
+            let [l, _] = geometry(&b, Some(&tail), 2.0).bases.unwrap();
+            // 把基部原地拖动：宽度不变。
+            let same = base_width_from_point(&b, &tail, l);
+            assert!((same - 20.0).abs() < 0.2, "{shape:?} {same}");
+            // 往外拖：变宽。
+            let c = b.center();
+            let out = pt(l.x + (l.x - c.x) * 0.0 - 30.0, l.y);
+            let wider = base_width_from_point(&b, &tail, out);
+            assert!(wider > same, "{shape:?} {wider} <= {same}");
+        }
+    }
+
+    #[test]
+    fn safe_content_rect_fits_every_contour() {
+        for shape in SHAPES {
+            for (w, h) in [(200.0, 100.0), (80.0, 240.0), (300.0, 40.0)] {
+                let b = Body::new(Rect::new(10.0, 20.0, w, h), shape, 12.0);
+                let r = content_rect(&b, 4.0, 2.0);
+                for p in [
+                    pt(r.x, r.y),
+                    pt(r.x + r.width, r.y),
+                    pt(r.x, r.y + r.height),
+                    pt(r.x + r.width, r.y + r.height),
+                ] {
+                    assert!(b.contains(p), "{shape:?} {w}x{h} corner {p:?} outside");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn constraints_grow_body_without_height_feeding_width() {
+        for shape in SHAPES {
+            let b = body(shape, 90.0, 40.0);
+            let short = text_constraints(&b, 2.0, 45.0, 4.0, 20.0);
+            let tall = text_constraints(&b, 2.0, 45.0, 4.0, 300.0);
+            assert_eq!(short.body_width, tall.body_width, "{shape:?}");
+            assert_eq!(short.content_width, tall.content_width, "{shape:?}");
+            assert!(tall.body_height > short.body_height);
+            assert!(tall.content_height >= 300.0 - 1e-9, "{shape:?}");
+            assert!(short.content_width >= 45.0 - 1e-9, "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn fit_text_wraps_inside_and_grows_from_the_top_left() {
+        for shape in SHAPES {
+            let b = body(shape, 160.0, 60.0);
+            let text = "这是一段比较长的说明文字，需要自动换行才能放进气泡里";
+            let f = fit_text(&b, 2.0, 0.0, 20.0, text, false, estimate_measure);
+            assert_eq!((f.bounds.x, f.bounds.y), (100.0, 100.0), "{shape:?}");
+            assert!(f.bounds.width >= 160.0 && f.bounds.height >= 60.0);
+            assert!(f.layout.lines.len() > 1, "{shape:?} did not wrap");
+            let grown = Body::new(f.bounds, shape, 8.0);
+            let content = content_rect(&grown, 2.0, 0.0);
+            assert!(
+                f.layout.block_height() <= content.height + 1e-6,
+                "{shape:?}"
+            );
+            for l in &f.layout.lines {
+                let m = estimate_measure(l, 20.0, None);
+                assert!(
+                    m.width <= content.width + 1e-6,
+                    "{shape:?} line {l} too wide"
+                );
+            }
+            // 文字变短不会让主体缩回去。
+            let again = Body::new(f.bounds, shape, 8.0);
+            let short = fit_text(&again, 2.0, 0.0, 20.0, "短", false, estimate_measure);
+            assert_eq!(short.bounds, f.bounds);
+        }
+    }
+
+    #[test]
+    fn natural_framed_text_stays_on_one_line() {
+        let b = Body::new(Rect::new(0.0, 0.0, 1.0, 1.0), BodyShape::Rect, 8.0);
+        let f = fit_text(&b, 2.0, 0.0, 20.0, "单行带框文字", true, estimate_measure);
+        assert_eq!(f.layout.lines.len(), 1);
+        assert!(f.bounds.width > 6.0 * 20.0);
+    }
+
+    #[test]
+    fn lines_are_centered_in_the_content_box() {
+        let b = body(BodyShape::Ellipse, 200.0, 120.0);
+        let layout = TextLayout {
+            lines: vec!["a".into(), "b".into()],
+            line_height: 20.0,
+        };
+        let o = line_origins(b.bounds, Some((&b, 2.0, 0.0)), &layout);
+        assert_eq!(o.len(), 2);
+        assert!((o[0].1 - 200.0).abs() < 1e-9 && o[0].3);
+        assert!((o[0].2 - 140.0).abs() < 1e-9 && (o[1].2 - 160.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hit_covers_body_tail_and_dots() {
+        let b = body(BodyShape::Rect, 200.0, 100.0);
+        let tail = BubbleTail {
+            tip: pt(150.0, 260.0),
+            base_width: 32.0,
+        };
+        assert!(hit(&b, Some(&tail), pt(200.0, 150.0), 2.0));
+        assert!(hit(&b, Some(&tail), pt(150.0, 250.0), 2.0));
+        assert!(!hit(&b, Some(&tail), pt(400.0, 400.0), 2.0));
+        let cloud = body(BodyShape::Cloud, 200.0, 100.0);
+        let g = geometry(&cloud, Some(&tail), 2.0);
+        let (c, _) = g.circles[0];
+        assert!(hit(&cloud, Some(&tail), c, 0.0));
+    }
+
+    #[test]
+    fn estimate_measure_wraps_cjk_per_char_and_latin_per_word() {
+        let m = estimate_measure("你好世界", 20.0, Some(45.0));
+        assert_eq!(m.lines, vec!["你好", "世界"]);
+        let m = estimate_measure("hello world again", 20.0, Some(70.0));
+        assert_eq!(m.lines.len(), 3, "{:?}", m.lines);
+        assert!((m.min_width - 5.0 * 11.0).abs() < 1e-9);
+    }
+}

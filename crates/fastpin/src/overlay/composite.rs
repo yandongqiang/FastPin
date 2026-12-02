@@ -80,14 +80,7 @@ pub fn apply_annotations(
                 // The body moves with `bounds`, but text_frame_coverage reads
                 // tail points directly. Translate them too or the exported
                 // tail stays in full-screen coordinates (usually clipped).
-                Shape::Text { tail: Some(t), .. } => {
-                    t.tip.x -= origin_x;
-                    t.tip.y -= origin_y;
-                    t.base1.x -= origin_x;
-                    t.base1.y -= origin_y;
-                    t.base2.x -= origin_x;
-                    t.base2.y -= origin_y;
-                }
+                Shape::Text { tail: Some(t), .. } => t.move_by(-origin_x, -origin_y),
                 _ => {}
             }
             local
@@ -118,13 +111,12 @@ fn draw_element(buf: &mut Bgra<'_>, el: &Element) {
     match &el.shape {
         Shape::Mosaic { points, block_size } => draw_mosaic(buf, points, *block_size),
         Shape::Text {
-            text,
             font_size,
             outline_width,
             outline_color,
             ..
         } => {
-            // 文字框边框走共享 coverage：先填充、后描边，最后贴文字。
+            // 文字框边框走共享 coverage：先填充、后描边，最后逐行贴文字。
             let coverage = element_coverage(el);
             if let (Some(mask), Some(fill)) = (&coverage.fill, el.fill) {
                 blend_mask(buf, mask, argb_to_bgra(fill));
@@ -132,15 +124,25 @@ fn draw_element(buf: &mut Bgra<'_>, el: &Element) {
             if let Some(mask) = &coverage.stroke {
                 blend_mask(buf, mask, color);
             }
-            draw_text(
-                buf,
-                el.bounds,
-                text,
-                *font_size,
-                crate::overlay::editor::element_text_argb(el),
-                *outline_width,
-                *outline_color,
-            );
+            let style = TextStyle {
+                font_size: *font_size,
+                argb: crate::overlay::editor::element_text_argb(el),
+                outline_width: *outline_width,
+                outline_color: *outline_color,
+            };
+            if let Some(placement) = crate::overlay::editor::text_placement(el) {
+                let centered = placement.centered.is_some();
+                for (line, x, y) in &placement.lines {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let anchor = TextAnchor {
+                        at: Point { x: *x, y: *y },
+                        centered,
+                    };
+                    draw_text(buf, anchor, line, style);
+                }
+            }
         }
         Shape::Badge {
             number,
@@ -400,105 +402,38 @@ pub fn element_coverage(el: &Element) -> ElementCoverage {
     }
 }
 
-/// 文字框的边框/填充 coverage，与 `Shape::Rect` / `Shape::Ellipse` 同一套 mask。
-/// 气泡在主体之外叠加尾巴（对话三角 / 思考小圆点轨迹），与主体共用
-/// stroke/fill；merge_masks 合并，不重叠处不会被压淡。
-fn text_frame_coverage(el: &Element, frame: TextFrame) -> ElementCoverage {
-    let (tail, corner_radius) = match &el.shape {
-        Shape::Text {
-            tail,
-            corner_radius,
-            ..
-        } => (*tail, *corner_radius),
-        _ => (None, 0.0),
+/// 文字框 / 气泡的边框与填充 coverage。几何来自 `bubble::geometry`（端口自
+/// Snow Shot）：对话气泡的主体和尾巴是一条无缝轮廓，所以描边在尾巴根部
+/// 没有接缝、填充也没有底边；思考气泡的圆点轨迹和云朵分开画。
+fn text_frame_coverage(el: &Element, _frame: TextFrame) -> ElementCoverage {
+    let Some(geometry) = crate::overlay::editor::text_geometry(el) else {
+        return ElementCoverage::default();
     };
-    // 圆角只作用于矩形主体（含矩形气泡）；椭圆/菱形/云朵保持原样。
-    let rounded = frame == TextFrame::Rect && corner_radius > 0.0;
-    let rounded_pts = if rounded {
-        rounded_rect_points(el.bounds, corner_radius)
-    } else {
-        Vec::new()
-    };
-    let body_outline = match frame {
-        TextFrame::Rect if rounded => {
-            let mut pts = rounded_pts.clone();
-            if let Some(first) = pts.first().copied() {
-                pts.push(first); // 闭合描边，和 rect_outline_points 一致
-            }
-            pts
-        }
-        TextFrame::Rect => rect_outline_points(el.bounds).to_vec(),
-        TextFrame::Ellipse => ellipse_ring(el.bounds, 96),
-        TextFrame::Diamond => {
-            let mut pts = diamond_points(el.bounds);
-            if let Some(first) = pts.first().copied() {
-                pts.push(first); // 闭合描边，和 rect_outline_points 一致
-            }
-            pts
-        }
-        // 思考气泡：云朵主体，不是椭圆。
-        TextFrame::ThoughtBubble => cloud_bubble_points(el.bounds),
-        TextFrame::None => Vec::new(),
-    };
-    let body_fill = match frame {
-        TextFrame::Rect if rounded => polygon_fill_mask(&rounded_pts),
-        TextFrame::Rect => rect_fill_mask(el.bounds),
-        TextFrame::Ellipse => ellipse_fill_mask(el.bounds),
-        TextFrame::Diamond => polygon_fill_mask(&diamond_points(el.bounds)),
-        TextFrame::ThoughtBubble => polygon_fill_mask(&cloud_bubble_points(el.bounds)),
-        TextFrame::None => None,
-    };
-
-    let mut fill = el.fill.and(body_fill);
+    let mut fill = el
+        .fill
+        .and_then(|_| star_fill_mask(&geometry.outline, geometry.center));
     let mut stroke = if el.stroke_enabled {
-        styled_mask(&body_outline, el.stroke_width, el.line_style, true)
+        let mut ring = geometry.outline.clone();
+        if let Some(first) = ring.first().copied() {
+            ring.push(first);
+        }
+        styled_mask(&ring, el.stroke_width, el.line_style, true)
     } else {
         None
     };
-
-    // 陈旧数据可能让 frame=None 的元素也带着 tail；预览不会画它，
-    // coverage 也不能在主体之外多画出尾巴。
-    let tail = tail.filter(|t| crate::overlay::editor::text_is_bubble(frame, Some(t)));
-    if let Some(t) = tail {
-        if frame != TextFrame::ThoughtBubble {
-            // 对话（含矩形/椭圆/菱形主体的气泡）：三角尾巴；主体和尾巴共用颜色/线型。
-            if el.fill.is_some() {
-                fill = merge_opt(fill, triangles_mask(&[(t.base1, t.base2, t.tip)]));
-            }
-            if el.stroke_enabled {
-                stroke = merge_opt(
-                    stroke,
-                    // 只描两条腰（base1 -> tip -> base2），不描底边：底边落在
-                    // 主体里面，描出来就是横在尾巴根部的一道线。
-                    styled_mask(
-                        &[t.base1, t.tip, t.base2],
-                        el.stroke_width,
-                        LineStyle::Solid,
-                        false,
-                    ),
-                );
-            }
-        } else if matches!(frame, TextFrame::ThoughtBubble) {
-            // 思考：脱离主体的小圆点轨迹，不画三角。
-            let mut dot_stroke: Option<CoverageMask> = None;
-            let mut dot_fill: Option<CoverageMask> = None;
-            for (center, r) in thought_tail_dots(t) {
-                let b = Rect::new(center.x - r, center.y - r, r * 2.0, r * 2.0);
-                let ring = styled_mask(
-                    &ellipse_ring(b, 24),
-                    el.stroke_width.min(r * 0.5).max(0.5),
-                    LineStyle::Solid,
-                    true,
-                );
-                dot_stroke = merge_opt(dot_stroke, ring);
-                dot_fill = merge_opt(dot_fill, ellipse_fill_mask(b));
-            }
-            if el.fill.is_some() {
-                fill = merge_opt(fill, dot_fill);
-            }
-            if el.stroke_enabled {
-                stroke = merge_opt(stroke, dot_stroke);
-            }
+    for &(center, r) in &geometry.circles {
+        let b = Rect::new(center.x - r, center.y - r, r * 2.0, r * 2.0);
+        if el.fill.is_some() {
+            fill = merge_opt(fill, ellipse_fill_mask(b));
+        }
+        if el.stroke_enabled {
+            let ring = styled_mask(
+                &ellipse_ring(b, 32),
+                el.stroke_width.min(r).max(0.5),
+                LineStyle::Solid,
+                true,
+            );
+            stroke = merge_opt(stroke, ring);
         }
     }
     ElementCoverage { fill, stroke }
@@ -512,57 +447,12 @@ fn merge_opt(a: Option<CoverageMask>, b: Option<CoverageMask>) -> Option<Coverag
     }
 }
 
-/// 菱形主体：上、右、下、左四个中点，顺时针闭合（描边与填充共用）。
-fn diamond_points(bounds: Rect) -> Vec<Point> {
-    let cx = bounds.x + bounds.width * 0.5;
-    let cy = bounds.y + bounds.height * 0.5;
-    vec![
-        Point { x: cx, y: bounds.y },
-        Point {
-            x: bounds.x + bounds.width,
-            y: cy,
-        },
-        Point {
-            x: cx,
-            y: bounds.y + bounds.height,
-        },
-        Point { x: bounds.x, y: cy },
-    ]
-}
-
-/// 云朵气泡主体：椭圆轮廓叠加周期波动，得到波浪状云朵。
-fn cloud_bubble_points(bounds: Rect) -> Vec<Point> {
-    let cx = bounds.x + bounds.width * 0.5;
-    let cy = bounds.y + bounds.height * 0.5;
-    let rx = (bounds.width * 0.5).max(1.0);
-    let ry = (bounds.height * 0.5).max(1.0);
-    let n = 96;
-    (0..n)
-        .map(|i| {
-            let theta = std::f64::consts::TAU * i as f64 / n as f64;
-            // 几个不同频率叠加，不要规则正弦波，才像云朵而不是花瓣。
-            let bump = 1.0
-                + 0.11 * (7.0 * theta).sin()
-                + 0.06 * (3.0 * theta).sin()
-                + 0.04 * (11.0 * theta + 0.7).sin()
-                + 0.05 * (2.0 * theta + 1.3).cos();
-            Point {
-                x: cx + rx * bump * theta.cos(),
-                y: cy + ry * bump * theta.sin(),
-            }
-        })
-        .collect()
-}
-
-/// 简单多边形填充：从质心扇形三角剖分，复用 `triangles_mask`。
-fn polygon_fill_mask(points: &[Point]) -> Option<CoverageMask> {
+/// 星形多边形填充：从 `center` 扇形三角剖分。气泡轮廓（含尾巴）关于主体
+/// 中心是星形的，扇形不会翻出轮廓外。
+fn star_fill_mask(points: &[Point], center: Point) -> Option<CoverageMask> {
     if points.len() < 3 {
         return None;
     }
-    let center = Point {
-        x: points.iter().map(|p| p.x).sum::<f64>() / points.len() as f64,
-        y: points.iter().map(|p| p.y).sum::<f64>() / points.len() as f64,
-    };
     let tris: Vec<(Point, Point, Point)> = points
         .windows(2)
         .map(|w| (center, w[0], w[1]))
@@ -573,25 +463,6 @@ fn polygon_fill_mask(points: &[Point]) -> Option<CoverageMask> {
         )))
         .collect();
     triangles_mask(&tris)
-}
-
-/// 思考气泡尾巴：从主体基部到尖端之间的两个小圆点，`base_width` 越大点越大。
-fn thought_tail_dots(t: crate::overlay::editor::BubbleTail) -> [(Point, f64); 2] {
-    let base_width = (t.base1.x - t.base2.x)
-        .hypot(t.base1.y - t.base2.y)
-        .max(4.0);
-    let r1 = (base_width * 0.22).clamp(1.5, 6.0);
-    let r2 = (base_width * 0.12).clamp(1.0, 3.5);
-    // 小圆点沿基部→尖端插值，不画三角。
-    let p1 = Point {
-        x: t.base1.x + (t.tip.x - t.base1.x) * 0.35,
-        y: t.base1.y + (t.tip.y - t.base1.y) * 0.35,
-    };
-    let p2 = Point {
-        x: t.base1.x + (t.tip.x - t.base1.x) * 0.7,
-        y: t.base1.y + (t.tip.y - t.base1.y) * 0.7,
-    };
-    [(p1, r1), (p2, r2)]
 }
 
 /// Union of fill and outline: the single mask the mask-based tests inspect.
@@ -1062,11 +933,13 @@ fn rect_outline_points(r: Rect) -> [Point; 5] {
 }
 
 /// Arc segments sampled per corner of a rounded rectangle.
+#[cfg(test)]
 const ROUNDED_ARC_SEGMENTS: usize = 8;
 
 /// Clockwise rounded-rectangle outline (left unclosed; the caller appends the
 /// first point for a closed stroke). `radius` is clamped to half the shorter
 /// side so the arcs never cross into the opposite corner.
+#[cfg(test)]
 fn rounded_rect_points(bounds: Rect, radius: f64) -> Vec<Point> {
     let r = radius
         .max(0.0)
@@ -1622,43 +1495,61 @@ fn blit_text_raster(buf: &mut Bgra<'_>, px_data: &[u8], w: u32, h: u32, x0: i32,
 /// no `bounds.width` clamp, matching the preview, which does not clip either.
 /// With `outline_width > 0` the glyph is first painted in `outline_color` at
 /// eight integer-pixel neighbours, then the normal fill goes down on top.
-fn draw_text(
-    buf: &mut Bgra<'_>,
-    bounds: Rect,
-    text: &str,
-    font_size: f64,
-    argb: u32,
-    outline_width: f64,
-    outline_color: u32,
-) {
-    draw_text_with_raster(
-        buf,
-        bounds,
-        text,
-        font_size,
-        argb,
-        outline_width,
-        outline_color,
-        text_raster::rasterize,
-    );
+/// 一段文字的绘制样式（字号、颜色、轮廓）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TextStyle {
+    pub font_size: f64,
+    pub argb: u32,
+    pub outline_width: f64,
+    pub outline_color: u32,
+}
+
+/// 一行文字的落点：`centered` 时 `at.x` 是行中心，否则是左边。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TextAnchor {
+    pub at: Point,
+    pub centered: bool,
+}
+
+fn draw_text(buf: &mut Bgra<'_>, anchor: TextAnchor, text: &str, style: TextStyle) {
+    draw_text_with_raster(buf, anchor, text, style, text_raster::rasterize);
 }
 
 /// Same text pipeline with an injectable rasterizer, so a unit test can fail
 /// the outline pass deterministically and verify the fill still runs.
 fn draw_text_with_raster<F>(
     buf: &mut Bgra<'_>,
-    bounds: Rect,
+    anchor: TextAnchor,
     text: &str,
-    font_size: f64,
-    argb: u32,
-    outline_width: f64,
-    outline_color: u32,
+    style: TextStyle,
     raster: F,
 ) where
     F: Fn(&str, f64, u32) -> crate::error::Result<(Vec<u8>, u32, u32)>,
 {
-    let x0 = bounds.x.floor() as i32;
-    let y0 = bounds.y.floor() as i32;
+    let TextStyle {
+        font_size,
+        argb,
+        outline_width,
+        outline_color,
+    } = style;
+    // 正文先栅格化：居中时要用它的宽度定左边，轮廓和正文必须对齐。
+    let fill = match raster(text, font_size, argb) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            crate::perf::log_app(&format!("text raster failed: {e}"));
+            None
+        }
+    };
+    let Some((px_data, w, h)) = fill else {
+        return;
+    };
+    let left = if anchor.centered {
+        anchor.at.x - w as f64 / 2.0
+    } else {
+        anchor.at.x
+    };
+    let x0 = left.floor() as i32;
+    let y0 = anchor.at.y.floor() as i32;
     if outline_width > 0.0 {
         let r = outline_width.round().max(1.0) as i32;
         match raster(text, font_size, outline_color) {
@@ -1687,13 +1578,6 @@ fn draw_text_with_raster<F>(
             }
         }
     }
-    let (px_data, w, h) = match raster(text, font_size, argb) {
-        Ok(v) => v,
-        Err(e) => {
-            crate::perf::log_app(&format!("text raster failed: {e}"));
-            return;
-        }
-    };
     // 栅格尺寸已由 raster_size 检查过；这里再独立复核一次，超预算只跳过这条
     // 标注，不影响同一张图上的其他元素。
     if !text_layer_within_budget(w, h, px_data.len()) {
@@ -1809,12 +1693,17 @@ mod tests {
             };
             draw_text_with_raster(
                 &mut buf,
-                Rect::new(2.0, 2.0, 8.0, 8.0),
+                TextAnchor {
+                    at: Point { x: 2.0, y: 2.0 },
+                    centered: false,
+                },
                 "x",
-                16.0,
-                fill_color,
-                2.0,
-                outline_color,
+                TextStyle {
+                    font_size: 16.0,
+                    argb: fill_color,
+                    outline_width: 2.0,
+                    outline_color,
+                },
                 raster,
             );
         }
@@ -1840,12 +1729,17 @@ mod tests {
             };
             draw_text_with_raster(
                 &mut buf,
-                Rect::new(2.0, 2.0, 8.0, 8.0),
+                TextAnchor {
+                    at: Point { x: 2.0, y: 2.0 },
+                    centered: false,
+                },
                 "x",
-                16.0,
-                fill_color,
-                0.0,
-                outline_color,
+                TextStyle {
+                    font_size: 16.0,
+                    argb: fill_color,
+                    outline_width: 0.0,
+                    outline_color,
+                },
                 fail_all,
             );
         }
@@ -2339,6 +2233,7 @@ mod tests {
                 corner_radius: crate::overlay::editor::DEFAULT_CORNER_RADIUS,
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
+                layout: Default::default(),
             },
         };
         apply_annotations(&mut px, 200, 64, stride, 0.0, 0.0, &[el]);
@@ -2380,12 +2275,20 @@ mod tests {
             };
             draw_text(
                 &mut buf,
-                bounds,
+                TextAnchor {
+                    at: Point {
+                        x: bounds.x,
+                        y: bounds.y,
+                    },
+                    centered: false,
+                },
                 "FastPin",
-                20.0,
-                0xFFFF_FFFF,
-                0.0,
-                0xFF00_0000,
+                TextStyle {
+                    font_size: 20.0,
+                    argb: 0xFFFF_FFFF,
+                    outline_width: 0.0,
+                    outline_color: 0xFF00_0000,
+                },
             );
         }
         let mut outlined = base;
@@ -2398,16 +2301,26 @@ mod tests {
             };
             draw_text(
                 &mut buf,
-                bounds,
+                TextAnchor {
+                    at: Point {
+                        x: bounds.x,
+                        y: bounds.y,
+                    },
+                    centered: false,
+                },
                 "FastPin",
-                20.0,
-                0xFFFF_FFFF,
-                3.0,
-                0xFFFF_0000,
+                TextStyle {
+                    font_size: 20.0,
+                    argb: 0xFFFF_FFFF,
+                    outline_width: 3.0,
+                    outline_color: 0xFFFF_0000,
+                },
             );
         }
         let painted = |px: &[u8]| {
-            px.chunks_exact(4)
+            px.as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|c| c[0] != 0 || c[1] != 0 || c[2] != 0)
                 .count()
         };
@@ -2445,6 +2358,7 @@ mod tests {
                 corner_radius: crate::overlay::editor::DEFAULT_CORNER_RADIUS,
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
+                layout: Default::default(),
             },
         };
         let cov = element_coverage(&el);
@@ -2457,9 +2371,7 @@ mod tests {
         // 菱形主体的气泡同样画三角尾巴：尾巴尖端在主体外，覆盖像素应增加。
         let mut bubble = el.clone();
         if let Shape::Text { tail, .. } = &mut bubble.shape {
-            *tail = Some(crate::overlay::editor::BubbleTail::default_for(
-                el.bounds, false,
-            ));
+            *tail = Some(crate::overlay::editor::BubbleTail::default_for(el.bounds));
         }
         let with_tail = element_mask(&bubble).expect("diamond bubble coverage");
         assert!(
@@ -2509,6 +2421,7 @@ mod tests {
                 corner_radius: 10.0,
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
+                layout: Default::default(),
             },
         };
         let cov = text_frame_coverage(&base, TextFrame::Rect);
@@ -2771,6 +2684,7 @@ mod tests {
                 corner_radius: 0.0,
                 outline_width: 0.0,
                 outline_color: 0,
+                layout: Default::default(),
             },
         };
         // Full-screen geometry; the crop starts at (200, 100). After the
@@ -2780,16 +2694,14 @@ mod tests {
             Rect::new(210.0, 120.0, 30.0, 20.0),
             BubbleTail {
                 tip: Point { x: 240.0, y: 160.0 },
-                base1: Point { x: 215.0, y: 135.0 },
-                base2: Point { x: 230.0, y: 135.0 },
+                base_width: 12.0,
             },
         );
         let in_crop = bubble(
             Rect::new(10.0, 20.0, 30.0, 20.0),
             BubbleTail {
                 tip: Point { x: 40.0, y: 60.0 },
-                base1: Point { x: 15.0, y: 35.0 },
-                base2: Point { x: 30.0, y: 35.0 },
+                base_width: 12.0,
             },
         );
 
@@ -2810,63 +2722,32 @@ mod tests {
         assert_eq!(exported, previewed, "tail landed away from the preview");
     }
 
-    /// Default tail bases must touch the chosen body outline (or be inside
-    /// it), not the old rectangular x=0.20W/0.36W positions that float in
-    /// space on an ellipse/diamond/cloud body.
+    /// Default tail bases must touch the chosen body outline: the merged
+    /// geometry puts them on the contour for every body shape.
     #[test]
     fn default_tail_bases_sit_on_each_body_outline() {
+        use crate::overlay::bubble::{geometry, Body, BodyShape};
         use crate::overlay::editor::BubbleTail;
         let bounds = Rect::new(10.0, 20.0, 60.0, 40.0);
-        let on_or_inside = |p: Point, poly: &[Point]| -> bool {
-            let mut inside = false;
-            for w in poly.windows(2) {
-                let (x1, y1) = (w[0].x, w[0].y);
-                let (x2, y2) = (w[1].x, w[1].y);
-                if (y1 > p.y) != (y2 > p.y) && p.x < (x2 - x1) * (p.y - y1) / (y2 - y1) + x1 {
-                    inside = !inside;
-                }
-                // The ellipse ring is a polygon approximation; an exact
-                // ellipse point can sit a fraction of a pixel outside it.
-                let dx = x2 - x1;
-                let dy = y2 - y1;
-                let t = (((p.x - x1) * dx + (p.y - y1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-                if ((p.x - (x1 + t * dx)).hypot(p.y - (y1 + t * dy))) <= 1.5 {
-                    return true;
-                }
-            }
-            inside
-        };
-        let mut diamond = diamond_points(bounds);
-        if let Some(first) = diamond.first().copied() {
-            diamond.push(first);
+        for shape in [BodyShape::Rect, BodyShape::Ellipse, BodyShape::Diamond] {
+            let body = Body::new(bounds, shape, 0.0);
+            let t = BubbleTail::default_for(bounds);
+            let g = geometry(&body, Some(&t), 2.0);
+            let [b1, b2] = g.bases.expect("visible tail");
+            let outline = body.outline();
+            let n = outline.len();
+            let near = |p: Point| {
+                (0..n).any(|i| {
+                    crate::overlay::bubble::dist_to_segment(p, outline[i], outline[(i + 1) % n])
+                        <= 1.0
+                })
+            };
+            assert!(near(b1) && near(b2), "{shape:?} base off body");
+            assert!(
+                t.tip.y > bounds.bottom(),
+                "{shape:?} tip must leave the body"
+            );
         }
-        let cases = [
-            (TextFrame::Rect, rect_outline_points(bounds).to_vec()),
-            (TextFrame::Ellipse, ellipse_ring(bounds, 96)),
-            (TextFrame::Diamond, diamond),
-            (TextFrame::ThoughtBubble, cloud_bubble_points(bounds)),
-        ];
-        for (frame, poly) in cases {
-            let t = BubbleTail::default_for_frame(bounds, frame);
-            assert!(on_or_inside(t.base1, &poly), "{frame:?} base1 off body");
-            assert!(on_or_inside(t.base2, &poly), "{frame:?} base2 off body");
-            let expected_tip_y = bounds.bottom()
-                + if frame == TextFrame::ThoughtBubble {
-                    26.0
-                } else {
-                    20.0
-                };
-            assert_eq!(t.tip.y, expected_tip_y, "{frame:?} tip offset changed");
-        }
-        // Existing callers keep the old rect defaults through the wrapper.
-        assert_eq!(
-            BubbleTail::default_for(bounds, false),
-            BubbleTail::default_for_frame(bounds, TextFrame::Rect)
-        );
-        assert_eq!(
-            BubbleTail::default_for(bounds, true),
-            BubbleTail::default_for_frame(bounds, TextFrame::ThoughtBubble)
-        );
     }
 
     /// The full "click 序号 → drop a bubble → export" chain, driven through the

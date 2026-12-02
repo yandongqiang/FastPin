@@ -96,9 +96,9 @@ impl Default for Hotkeys {
     }
 }
 
-/// Auto-start is deliberately not here: the `Run` registry value is the truth,
-/// and a copy in this file would desync the moment the user removes that entry
-/// from Task Manager. See `settings::autostart`.
+// Auto-start is deliberately not here: the `Run` registry value is the truth,
+// and a copy in this file would desync the moment the user removes that entry
+// from Task Manager. See `settings::autostart`.
 
 /// Which engine a feature uses: the bundled local model or one of the saved
 /// cloud APIs. Persisted as `local` / `cloud` so the file stays hand-editable.
@@ -243,15 +243,16 @@ impl Translation {
     /// 记录，让旧设置继续可用；之后界面保存会改写 `apis`，不再回写内嵌字段。
     pub fn migrate_legacy(&mut self) {
         if self.apis.is_empty() && !self.base_url.trim().is_empty() {
-            let mut api = CloudApi::default();
-            api.id = "api-1".into();
-            api.name = "默认 API".into();
-            api.base_url = self.base_url.clone();
-            api.model = self.model.clone();
-            api.target_language = self.target_language.clone();
-            api.prompt = self.prompt.clone();
-            api.timeout_seconds = self.timeout_seconds;
-            api.allow_insecure_http = self.allow_insecure_http;
+            let api = CloudApi {
+                id: "api-1".into(),
+                name: "默认 API".into(),
+                base_url: self.base_url.clone(),
+                model: self.model.clone(),
+                target_language: self.target_language.clone(),
+                prompt: self.prompt.clone(),
+                timeout_seconds: self.timeout_seconds,
+                allow_insecure_http: self.allow_insecure_http,
+            };
             self.apis.push(api);
             self.api_id = "api-1".into();
         }

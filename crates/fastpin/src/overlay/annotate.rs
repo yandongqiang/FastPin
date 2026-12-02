@@ -22,9 +22,9 @@ use gpui::{
 use crate::geom::{Point, Rect};
 use crate::overlay::composite::{element_coverage, spotlight_dim_mask, CoverageRun, ElementRuns};
 use crate::overlay::editor::{
-    badge_font_size, element_text_argb, spotlight_dim_argb, text_argb, text_is_bubble, ArrowEnds,
-    ArrowHead, BadgeStyle, Element, LineStyle, PressKind, Session, Shape, SpotlightKind, TextFrame,
-    Tool, TEXT_FONT_SIZE,
+    badge_font_size, element_text_argb, spotlight_dim_argb, tail_handles, text_placement,
+    ArrowEnds, ArrowHead, BadgeStyle, Element, LineStyle, PressKind, Session, Shape, SpotlightKind,
+    TextFrame, Tool, TEXT_FONT_SIZE,
 };
 use crate::overlay::{text_raster, theme, toolbar};
 
@@ -58,39 +58,70 @@ impl TextDraft {
         }
     }
 
-    /// 以已有文字元素为目标的草稿：落在元素左上角（与提交后的绘制位置
-    /// 一致），颜色与提交后相同，避免填充气泡里输入时看不见字。
+    /// 以已有文字元素为目标的草稿：缓冲区从元素现有文字开始（再次编辑），
+    /// 颜色与提交后相同，避免填充气泡里输入时看不见字。
     pub fn for_element(el: &Element) -> Self {
-        Self {
+        let buf = match &el.shape {
+            Shape::Text { text, .. } => text.clone(),
+            _ => String::new(),
+        };
+        let mut draft = Self {
             pt: Point {
                 x: el.bounds.x,
                 y: el.bounds.y,
             },
+            buf,
             target: Some(el.id),
             color: Some(element_text_argb(el)),
             ..Self::new(Point { x: 0.0, y: 0.0 })
-        }
+        };
+        draft.follow(el);
+        draft
     }
 
     /// 按一次按下 / 松开的结果打开输入框；不需要输入时返回 `None`。
-    /// 截图覆盖层和贴图共用，两边行为不再分叉。
-    pub fn for_press(session: &Session, press: PressKind, pt: Point) -> Option<Self> {
-        match press {
-            PressKind::Capture => None,
-            PressKind::RequestText => {
-                let mut draft = Self::new(pt);
-                draft.color = Some(text_argb(
-                    session.stroke_argb(),
-                    session.text_frame,
-                    session.fill_argb(),
-                ));
-                Some(draft)
+    /// 截图覆盖层和贴图共用，两边行为不再分叉。文字直接写进文档里的元素
+    /// （边输入边排版、主体跟着长大），提交 / 丢弃见 `commit_text_draft` /
+    /// `discard_text_draft`。
+    pub fn for_press(session: &mut Session, press: PressKind, pt: Point) -> Option<Self> {
+        let id = match press {
+            PressKind::Capture => return None,
+            PressKind::RequestText => session.start_text_at(pt),
+            PressKind::EditText(id) => {
+                if !session.start_text_edit(id) {
+                    return None;
+                }
+                id
             }
-            PressKind::EditText(id) => session
-                .elements
-                .iter()
-                .find(|e| e.id == id)
-                .map(Self::for_element),
+        };
+        session
+            .elements
+            .iter()
+            .find(|e| e.id == id)
+            .map(Self::for_element)
+    }
+
+    /// 把插入点（输入法候选框的位置）挪到元素最后一行。
+    fn follow(&mut self, el: &Element) {
+        let Some(placement) = text_placement(el) else {
+            return;
+        };
+        match placement.lines.last() {
+            Some((_, x, y)) => {
+                self.pt = Point {
+                    x: placement.centered.map_or(*x, |(left, _)| left),
+                    y: *y,
+                };
+            }
+            None => {
+                if let Some((left, width)) = placement.centered {
+                    let body_mid_y = el.bounds.y + el.bounds.height / 2.0;
+                    self.pt = Point {
+                        x: left + width / 2.0,
+                        y: body_mid_y - placement.line_height / 2.0,
+                    };
+                }
+            }
         }
     }
 
@@ -199,7 +230,7 @@ pub fn handle_common_toolbar(
     crate::perf::log_diag(&format!("dispatch id={id} tool_in={:?}", session.tool));
     // Undo/redo/cancel discard the draft instead, matching their keyboard paths.
     if matches!(id, toolbar::UNDO | toolbar::REDO | toolbar::CANCEL) {
-        if text.take().is_some() {
+        if discard_text_draft(session, text) {
             return true;
         }
     } else {
@@ -283,6 +314,7 @@ pub fn handle_common_toolbar(
     }
     if let Some(style) = LineStyle::from_id(id) {
         session.line_style = style;
+        session.restyle_selected(false);
         return true;
     }
     if let Some(tool) = Tool::from_id(id) {
@@ -327,12 +359,39 @@ pub fn handle_outline_color_toolbar(
 /// field -- canvas or toolbar -- has to run this or the typed text is lost.
 pub fn commit_text_draft(session: &mut Session, text: &mut Option<TextDraft>) {
     if let Some(edit) = text.take() {
-        // 对话气泡：先拖出主体，再把输入文字写回该元素；纯文字工具仍新建。
-        if let Some(id) = edit.target {
-            session.set_text(id, &edit.buf);
-        } else {
-            session.add_text(edit.pt, &edit.buf);
+        match edit.target {
+            Some(id) => session.commit_text(id, &edit.buf),
+            None => session.add_text(edit.pt, &edit.buf),
         }
+    }
+}
+
+/// 丢弃输入（撤销 / 重做 / 取消）：新建的文字消失，再次编辑的元素恢复原样。
+/// 返回是否真的有草稿被丢弃。
+pub fn discard_text_draft(session: &mut Session, text: &mut Option<TextDraft>) -> bool {
+    match text.take() {
+        Some(edit) => {
+            if let Some(id) = edit.target {
+                session.discard_text(id);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// 每次改动输入缓冲区后调用：把文字（含未上屏的组合串）实时写进元素并
+/// 重新排版，主体随之长大；插入点跟到最后一行。
+pub fn sync_text_draft(session: &mut Session, text: &mut Option<TextDraft>) {
+    let Some(edit) = text.as_mut() else {
+        return;
+    };
+    let Some(id) = edit.target else {
+        return;
+    };
+    session.update_text(id, &edit.buf);
+    if let Some(el) = session.elements.iter().find(|e| e.id == id) {
+        edit.follow(el);
     }
 }
 
@@ -341,6 +400,15 @@ pub fn commit_text_draft(session: &mut Session, text: &mut Option<TextDraft>) {
 /// "set once, draw many" flow work. Width, opacity and bubble size are
 /// sliders, not buttons, so they never route through here.
 pub fn handle_props(session: &mut Session, id: &str) -> bool {
+    let handled = handle_prop_defaults(session, id);
+    if handled {
+        // 选中的文字 / 气泡跟着改（Snow Shot：选中后改样式作用于该元素）。
+        session.restyle_selected(false);
+    }
+    handled
+}
+
+fn handle_prop_defaults(session: &mut Session, id: &str) -> bool {
     if id == toolbar::PROP_STROKE {
         session.stroke_enabled = !session.stroke_enabled;
         return true;
@@ -1109,6 +1177,7 @@ pub fn paint_marks(
     mosaic: &MosaicTiles,
     offset: Point,
     scale: f32,
+    selected: Option<u64>,
 ) {
     for (r, color) in &mosaic.tiles {
         window.paint_quad(fill(rect_to_bounds_at(*r, offset, scale), rgb(*color)));
@@ -1141,38 +1210,61 @@ pub fn paint_marks(
             }
         }
     }
-    paint_bubble_tail_handles(window, marks, offset, scale);
+    if let Some(el) = selected.and_then(|id| marks.iter().find(|e| e.id == id)) {
+        paint_selection(window, el, offset, scale);
+    }
 }
 
-/// 气泡尾巴控制点：尖端 + 两个基部，方形小柄，和拖动命中容差一致。
-fn paint_bubble_tail_handles(window: &mut Window, marks: &[Element], offset: Point, scale: f32) {
-    let half = 3.0_f32 / scale;
-    for el in marks {
-        // 带尾巴且确有边框才画控制点：矩形/椭圆/菱形主体的气泡同样可拖，
-        // 但 frame=None 的陈旧数据不能冒出看不见的尾巴手柄。
-        let Shape::Text {
-            frame,
-            tail: Some(t),
-            ..
-        } = &el.shape
-        else {
-            continue;
-        };
-        if !text_is_bubble(*frame, Some(t)) {
-            continue;
-        }
-        for p in [t.tip, t.base1, t.base2] {
-            window.paint_quad(fill(
-                Bounds {
-                    origin: point(
-                        px((p.x - offset.x) as f32 / scale - half),
-                        px((p.y - offset.y) as f32 / scale - half),
-                    ),
-                    size: size(px(half * 2.0), px(half * 2.0)),
-                },
-                theme::accent(),
-            ));
-        }
+/// 选中元素的指示：外接框细线 + （气泡）尾巴尖端 / 基部控制点。
+/// 和 Snow Shot 一样，控制点只在选中单个气泡时出现。
+fn paint_selection(window: &mut Window, el: &Element, offset: Point, scale: f32) {
+    let line = 1.0_f32;
+    let b = rect_to_bounds_at(el.bounds, offset, scale);
+    let pad = px(2.0);
+    let (x, y) = (b.origin.x - pad, b.origin.y - pad);
+    let (w, h) = (b.size.width + pad * 2.0, b.size.height + pad * 2.0);
+    let mut accent = theme::accent();
+    accent.a *= 0.7;
+    for edge in [
+        Bounds {
+            origin: point(x, y),
+            size: size(w, px(line)),
+        },
+        Bounds {
+            origin: point(x, y + h - px(line)),
+            size: size(w, px(line)),
+        },
+        Bounds {
+            origin: point(x, y),
+            size: size(px(line), h),
+        },
+        Bounds {
+            origin: point(x + w - px(line), y),
+            size: size(px(line), h),
+        },
+    ] {
+        window.paint_quad(fill(edge, accent));
+    }
+    let half = 4.0_f32;
+    for p in tail_handles(el) {
+        let c = point(
+            px((p.x - offset.x) as f32 / scale),
+            px((p.y - offset.y) as f32 / scale),
+        );
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(c.x - px(half + 1.0), c.y - px(half + 1.0)),
+                size: size(px(half * 2.0 + 2.0), px(half * 2.0 + 2.0)),
+            },
+            white(),
+        ));
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(c.x - px(half), c.y - px(half)),
+                size: size(px(half * 2.0), px(half * 2.0)),
+            },
+            theme::accent(),
+        ));
     }
 }
 
@@ -1254,13 +1346,9 @@ pub struct TextLayer<'a> {
     pub offset: Point,
     pub scale: f32,
     pub elements: &'a [Element],
+    /// 正在输入的草稿：只用来决定在哪个元素上画插入点，文字本身已经实时
+    /// 写进元素（`sync_text_draft`），颜色 / 轮廓跟元素走。
     pub draft: Option<&'a TextDraft>,
-    /// Stroke colour the draft is drawn in.
-    pub stroke: u32,
-    /// Glyph outline width for the draft, image px (0 = off).
-    pub outline_width: f64,
-    /// Glyph outline colour for the draft, ARGB.
-    pub outline_color: u32,
 }
 
 /// The eight integer-pixel neighbours used for a glyph outline. Same order in
@@ -1278,9 +1366,11 @@ fn text_outline_offsets(r: f32) -> [(f32, f32); 8] {
     ]
 }
 
-/// Committed text elements plus the draft, drawn exactly like the committed
-/// element will be -- same origin, face, size and colour, no box -- so typing
-/// is a live preview. An optional outline is painted first at eight offsets,
+/// Text elements, drawn line by line exactly where the export puts them
+/// (`editor::text_placement`): framed text and bubbles centre each wrapped line
+/// in the body's content box, plain text is left-aligned. The element being
+/// typed into already holds the live buffer (`sync_text_draft`), so the draft
+/// only adds a caret. An optional outline is painted first at eight offsets,
 /// then the fill on top, mirroring `composite::draw_text`.
 pub fn text_layer(layer: TextLayer<'_>) -> impl IntoElement {
     let TextLayer {
@@ -1289,15 +1379,12 @@ pub fn text_layer(layer: TextLayer<'_>) -> impl IntoElement {
         scale,
         elements,
         draft,
-        stroke,
-        outline_width,
-        outline_color,
     } = layer;
+    let editing = draft.and_then(|d| d.target);
     let committed: Vec<_> = elements
         .iter()
         .filter_map(|el| {
             let Shape::Text {
-                text,
                 font_size,
                 outline_width,
                 outline_color,
@@ -1306,78 +1393,72 @@ pub fn text_layer(layer: TextLayer<'_>) -> impl IntoElement {
             else {
                 return None;
             };
-            let left = (el.bounds.x - offset.x) as f32 / scale;
-            let top = (el.bounds.y - offset.y) as f32 / scale;
+            let placement = text_placement(el)?;
+            let caret = editing == Some(el.id);
+            let mut lines = placement.lines.clone();
+            if caret {
+                match lines.last_mut() {
+                    Some(last) => last.0.push('|'),
+                    None => {
+                        // 空文字：插入点落在内容框中央（带框）或左上角（纯文字）。
+                        let y = match placement.centered {
+                            Some(_) => {
+                                el.bounds.y + (el.bounds.height - placement.line_height) / 2.0
+                            }
+                            None => el.bounds.y,
+                        };
+                        let x = match placement.centered {
+                            Some((left, width)) => left + width / 2.0,
+                            None => el.bounds.x,
+                        };
+                        lines.push(("|".to_string(), x, y));
+                    }
+                }
+            }
             let size = px(*font_size as f32 / scale);
+            let line_height = px(placement.line_height as f32 / scale);
+            let line_div = |line: &str, x: f64, y: f64, dx: f32, dy: f32, color: u32| {
+                let top = (y - offset.y) as f32 / scale + dy;
+                let d = div()
+                    .absolute()
+                    .top(px(top))
+                    .h(line_height)
+                    .line_height(line_height)
+                    .whitespace_nowrap()
+                    .font_family(text_raster::FONT_FAMILY)
+                    .text_color(argb_color(color))
+                    .text_size(size);
+                let d = match placement.centered {
+                    // 居中：给一个以锚点为中心的宽盒子，让 GPUI 居中排这一行，
+                    // 盒子宽到足以放下任何一行，不会触发 GPUI 自己换行。
+                    Some(_) => {
+                        let half = 4096.0_f32;
+                        d.left(px((x - offset.x) as f32 / scale + dx - half))
+                            .w(px(half * 2.0))
+                            .flex()
+                            .justify_center()
+                    }
+                    None => d.left(px((x - offset.x) as f32 / scale + dx)),
+                };
+                d.child(line.to_string()).into_any_element()
+            };
             let mut parts: Vec<AnyElement> = Vec::new();
             if *outline_width > 0.0 {
                 let r = (*outline_width).round().max(1.0) as f32 / scale;
                 for (dx, dy) in text_outline_offsets(r) {
-                    parts.push(
-                        div()
-                            .absolute()
-                            .left(px(left + dx))
-                            .top(px(top + dy))
-                            .font_family(text_raster::FONT_FAMILY)
-                            .text_color(argb_color(*outline_color))
-                            .text_size(size)
-                            .child(text.clone())
-                            .into_any_element(),
-                    );
+                    for (line, x, y) in &lines {
+                        parts.push(line_div(line, *x, *y, dx, dy, *outline_color));
+                    }
                 }
             }
-            parts.push(
-                div()
-                    .absolute()
-                    .left(px(left))
-                    .top(px(top))
-                    .font_family(text_raster::FONT_FAMILY)
-                    .text_color(argb_color(element_text_argb(el)))
-                    .text_size(size)
-                    .child(text.clone())
-                    .into_any_element(),
-            );
-            Some(div().children(parts))
+            let color = element_text_argb(el);
+            for (line, x, y) in &lines {
+                parts.push(line_div(line, *x, *y, 0.0, 0.0, color));
+            }
+            let group = div().children(parts);
+            Some(if caret { group.occlude() } else { group })
         })
         .collect();
-    let draft = draft.map(|edit| {
-        let left = (edit.pt.x - offset.x) as f32 / scale;
-        let top = (edit.pt.y - offset.y) as f32 / scale;
-        let size = px(TEXT_FONT_SIZE as f32 / scale);
-        let mut parts: Vec<AnyElement> = Vec::new();
-        if outline_width > 0.0 {
-            let r = outline_width.round().max(1.0) as f32 / scale;
-            for (dx, dy) in text_outline_offsets(r) {
-                parts.push(
-                    div()
-                        .absolute()
-                        .left(px(left + dx))
-                        .top(px(top + dy))
-                        .min_w(px(40.))
-                        .font_family(text_raster::FONT_FAMILY)
-                        .text_color(argb_color(outline_color))
-                        .text_size(size)
-                        .occlude()
-                        .child(format!("{}|", edit.buf))
-                        .into_any_element(),
-                );
-            }
-        }
-        parts.push(
-            div()
-                .absolute()
-                .left(px(left))
-                .top(px(top))
-                .min_w(px(40.))
-                .font_family(text_raster::FONT_FAMILY)
-                .text_color(argb_color(edit.color.unwrap_or(stroke)))
-                .text_size(size)
-                .occlude()
-                .child(format!("{}|", edit.buf))
-                .into_any_element(),
-        );
-        div().children(parts)
-    });
     div()
         .absolute()
         .left(px(frame.x as f32))
@@ -1386,7 +1467,6 @@ pub fn text_layer(layer: TextLayer<'_>) -> impl IntoElement {
         .h(px(frame.height as f32))
         .overflow_hidden()
         .children(committed)
-        .children(draft)
 }
 
 /// Number bubbles live in the element tree like text (they are not a vector
@@ -2419,7 +2499,7 @@ mod tests {
         Point { x, y }
     }
 
-    /// 拖出气泡 -> 输入框以该气泡为目标，落在主体左上角。
+    /// 拖出气泡 -> 输入框以该气泡为目标，插入点落在主体中央。
     fn drag_bubble(s: &mut Session) -> (u64, Option<TextDraft>) {
         s.tool = Tool::SpeechBubble;
         s.pointer_pressed(p(10.0, 10.0));
@@ -2435,7 +2515,8 @@ mod tests {
         let (id, draft) = drag_bubble(&mut s);
         let mut draft = draft.expect("bubble opens a text field");
         assert_eq!(draft.target, Some(id));
-        assert_eq!((draft.pt.x, draft.pt.y), (10.0, 10.0));
+        let el = s.elements.iter().find(|e| e.id == id).unwrap();
+        assert!(el.bounds.contains(draft.pt), "caret inside the bubble body");
         draft.buf.push_str("你好");
         let mut slot = Some(draft);
         let before = s.elements.len();
@@ -2453,11 +2534,13 @@ mod tests {
     fn discarded_bubble_draft_does_not_capture_the_next_text() {
         let mut s = Session::new();
         let (bubble, draft) = drag_bubble(&mut s);
-        drop(draft); // 宿主丢弃输入框
+        let mut slot = draft;
+        assert!(discard_text_draft(&mut s, &mut slot)); // 宿主丢弃输入框
+        assert!(s.editing_id().is_none());
         s.tool = Tool::Text;
         let press = s.pointer_pressed(p(300.0, 300.0));
-        let mut draft = TextDraft::for_press(&s, press, p(300.0, 300.0)).expect("text field");
-        assert_eq!(draft.target, None);
+        let mut draft = TextDraft::for_press(&mut s, press, p(300.0, 300.0)).expect("text field");
+        assert_ne!(draft.target, Some(bubble));
         draft.buf.push_str("新文字");
         let mut slot = Some(draft);
         commit_text_draft(&mut s, &mut slot);
@@ -2474,5 +2557,29 @@ mod tests {
         let el = s.elements.iter().find(|e| e.id == id).unwrap();
         assert_eq!(draft.unwrap().color, Some(element_text_argb(el)));
         assert_ne!(element_text_argb(el), el.fill.unwrap());
+    }
+
+    /// 输入时文字实时写进气泡并重新排版：主体随文字长高，撤销回到空气泡。
+    #[test]
+    fn typing_updates_the_bubble_live_and_commit_is_one_undo_step() {
+        let mut s = Session::new();
+        let (id, draft) = drag_bubble(&mut s);
+        let mut slot = draft;
+        let h0 = s.elements[0].bounds.height;
+        for chunk in ["很长很长", "的一段说明文字", "，会换好几行，主体要跟着长高"]
+        {
+            slot.as_mut().unwrap().replace(None, chunk);
+            sync_text_draft(&mut s, &mut slot);
+        }
+        let el = s.elements.iter().find(|e| e.id == id).unwrap();
+        assert!(el.bounds.height > h0, "body grows while typing");
+        assert!(el.bounds.contains(slot.as_ref().unwrap().pt));
+        commit_text_draft(&mut s, &mut slot);
+        assert!(s.undo());
+        assert!(matches!(
+            &s.elements[0].shape,
+            Shape::Text { text, .. } if text.is_empty()
+        ));
+        assert_eq!(s.elements[0].bounds.height, h0);
     }
 }

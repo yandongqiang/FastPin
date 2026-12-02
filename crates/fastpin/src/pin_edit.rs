@@ -732,7 +732,7 @@ impl Render for PinToolbar {
                     Rc::new(move |argb, _: &mut Self, _, cx| {
                         if let Some(edit) = edit_for_group(group) {
                             let mut e = edit.borrow_mut();
-                            e.session.stroke = argb;
+                            e.session.set_stroke_color(argb);
                             e.color_open = false;
                         }
                         cx.notify();

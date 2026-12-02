@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_TEXT_METRICS,
+    DWRITE_LINE_METRICS, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
@@ -111,6 +111,91 @@ impl Drop for Apartment {
         if self.uninit {
             unsafe { windows::Win32::System::Com::CoUninitialize() };
         }
+    }
+}
+
+/// 用 DirectWrite 测量 `text`：换行宽度为 `wrap`（`None` 不自动换行），
+/// 返回逐行内容、尺寸、行高和最小可换行宽度。气泡排版用它决定主体大小，
+/// 预览和导出再按这些行逐行绘制，所以两边换行一致。失败时退回
+/// `bubble::estimate_measure`。
+pub fn measure(text: &str, font_size: f64, wrap: Option<f64>) -> crate::overlay::bubble::Measured {
+    match measure_dwrite(text, font_size, wrap) {
+        Ok(m) => m,
+        Err(e) => {
+            crate::perf::log_app(&format!("text measure failed: {e}"));
+            crate::overlay::bubble::estimate_measure(text, font_size, wrap)
+        }
+    }
+}
+
+fn measure_dwrite(
+    text: &str,
+    font_size: f64,
+    wrap: Option<f64>,
+) -> Result<crate::overlay::bubble::Measured> {
+    let _apartment = Apartment::join();
+    let font_size = if font_size.is_finite() && font_size > 0.0 {
+        font_size
+    } else {
+        1.0
+    };
+    unsafe {
+        let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let family = wide_null(FONT_FAMILY);
+        let locale = wide_null("");
+        let format = dwrite.CreateTextFormat(
+            PCWSTR(family.as_ptr()),
+            None::<&IDWriteFontCollection>,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            font_size as f32,
+            PCWSTR(locale.as_ptr()),
+        )?;
+        let (text, _) = truncate_text(text, MAX_TEXT_UNITS);
+        // 空文字也要量出一行的高度，主体按它留出输入行。
+        let probe = if text.is_empty() { " " } else { text };
+        let units: Vec<u16> = probe.encode_utf16().collect();
+        let max_extent = MAX_TEXT_WIDTH as f32;
+        let width = wrap
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .map(|w| (w as f32).min(max_extent))
+            .unwrap_or(max_extent);
+        let layout = dwrite.CreateTextLayout(&units, &format, width, max_extent)?;
+        if wrap.is_none() {
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        }
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&mut metrics)?;
+        let count = metrics.lineCount.max(1) as usize;
+        let mut line_metrics = vec![DWRITE_LINE_METRICS::default(); count];
+        let mut actual = 0u32;
+        layout.GetLineMetrics(Some(&mut line_metrics), &mut actual)?;
+        line_metrics.truncate(actual as usize);
+        let min_width = layout.DetermineMinWidth()? as f64;
+        let mut lines = Vec::with_capacity(line_metrics.len());
+        let mut at = 0usize;
+        let mut line_height = 0.0f64;
+        for lm in &line_metrics {
+            let end = (at + lm.length as usize).min(units.len());
+            let keep = end.saturating_sub(lm.newlineLength as usize).max(at);
+            lines.push(String::from_utf16_lossy(&units[at..keep]));
+            at = end;
+            line_height = line_height.max(lm.height as f64);
+        }
+        if line_height <= 0.0 {
+            line_height = font_size * 1.33;
+        }
+        if text.is_empty() {
+            lines.clear();
+        }
+        Ok(crate::overlay::bubble::Measured {
+            lines,
+            width: metrics.widthIncludingTrailingWhitespace as f64,
+            height: (metrics.height as f64).max(line_height),
+            line_height,
+            min_width: min_width.max(1.0),
+        })
     }
 }
 
@@ -242,6 +327,22 @@ mod tests {
     /// 正常尺寸用例需要略宽的预算，否则 124px 会先被 max_width 拒绝。
     fn normal() -> ImageBudget {
         ImageBudget::new(200, 100, 10_000, 100_000)
+    }
+
+    /// DirectWrite 测量：不换行时一行；给窄宽度时按字换行、行高一致，
+    /// 最小宽度不超过最宽的单字。
+    #[test]
+    fn measure_wraps_at_the_requested_width() {
+        let single = measure("FastPin 截图标注", 20.0, None);
+        assert_eq!(single.lines.len(), 1);
+        assert!(single.width > 0.0 && single.line_height > 0.0);
+        let wrapped = measure("FastPin 截图标注", 20.0, Some(single.width / 2.0));
+        assert!(wrapped.lines.len() >= 2, "{wrapped:?}");
+        assert_eq!(wrapped.lines.concat().replace(' ', ""), "FastPin截图标注");
+        assert!(wrapped.min_width <= single.width);
+        let empty = measure("", 20.0, None);
+        assert!(empty.lines.is_empty());
+        assert!(empty.line_height > 0.0);
     }
 
     #[test]

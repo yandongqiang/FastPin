@@ -1508,12 +1508,17 @@ impl PinView {
 
     // ---- close / detach / stitch -------------------------------------------
 
-    /// Esc: drops a text draft, else cancels an edit, else closes the group.
+    /// Esc: commits a text draft, else cancels an edit, else closes the group.
     fn close(&mut self, _: &ClosePin, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing() {
             let group = self.group();
-            let dropped = pin_edit::edit_for_group(group)
-                .is_some_and(|edit| edit.borrow_mut().text.take().is_some());
+            // Esc 提交正在输入的文字（Snow Shot / 截图覆盖层同款），不丢字。
+            let dropped = pin_edit::edit_for_group(group).is_some_and(|edit| {
+                let e = &mut *edit.borrow_mut();
+                let had = e.text.is_some();
+                annotate::commit_text_draft(&mut e.session, &mut e.text);
+                had
+            });
             if !dropped {
                 pin_edit::finish(cx, group, false, Vec::new());
             }
@@ -1680,7 +1685,8 @@ impl PinView {
             // The draft is not in history, so undoing past it would silently
             // drop the previous annotation while the text field stayed open.
             if undo {
-                if e.text.take().is_none() {
+                let e = &mut *e;
+                if !annotate::discard_text_draft(&mut e.session, &mut e.text) {
                     e.session.undo();
                 }
             } else if e.text.is_none() {
@@ -1723,7 +1729,7 @@ impl PinView {
             e.session.shape_open = false;
             annotate::commit_text_draft(&mut e.session, &mut e.text);
             let press = e.session.pointer_pressed(pt);
-            match TextDraft::for_press(&e.session, press, pt) {
+            match TextDraft::for_press(&mut e.session, press, pt) {
                 Some(draft) => {
                     e.text = Some(draft);
                     self.edit_down = None;
@@ -1767,7 +1773,9 @@ impl PinView {
             // 以前这里丢掉了返回值：贴图里拖出气泡后不会进入文字输入。
             let e = &mut *edit.borrow_mut();
             let press = e.session.pointer_released();
-            if let Some(draft) = TextDraft::for_press(&e.session, press, Point { x: 0.0, y: 0.0 }) {
+            if let Some(draft) =
+                TextDraft::for_press(&mut e.session, press, Point { x: 0.0, y: 0.0 })
+            {
                 e.text = Some(draft);
             }
         }
@@ -1785,11 +1793,14 @@ impl PinView {
         let Some(edit) = pin_edit::edit_for_group(group) else {
             return;
         };
-        let went = edit
-            .borrow_mut()
-            .text
-            .as_mut()
-            .is_some_and(|t| t.backspace());
+        let went = {
+            let e = &mut *edit.borrow_mut();
+            let went = e.text.as_mut().is_some_and(|t| t.backspace());
+            if went {
+                annotate::sync_text_draft(&mut e.session, &mut e.text);
+            }
+            went
+        };
         if went {
             refresh_group(cx, group);
             cx.notify();
@@ -2082,7 +2093,11 @@ impl PinView {
     fn open_menu(&mut self, cx: &mut Context<Self>) {
         let group = self.group();
         if let Some(edit) = pin_edit::edit_for_group(group) {
-            if edit.borrow_mut().text.take().is_some() {
+            let dropped = {
+                let e = &mut *edit.borrow_mut();
+                annotate::discard_text_draft(&mut e.session, &mut e.text)
+            };
+            if dropped {
                 refresh_group(cx, group);
                 cx.notify();
                 return;
@@ -2519,8 +2534,12 @@ impl EntityInputHandler for PinView {
         let Some(edit) = pin_edit::edit_for_group(group) else {
             return;
         };
-        if let Some(t) = edit.borrow_mut().text.as_mut() {
-            t.replace(range_utf16, new_text);
+        {
+            let e = &mut *edit.borrow_mut();
+            if let Some(t) = e.text.as_mut() {
+                t.replace(range_utf16, new_text);
+                annotate::sync_text_draft(&mut e.session, &mut e.text);
+            }
         }
         refresh_group(cx, group);
         cx.notify();
@@ -2538,8 +2557,12 @@ impl EntityInputHandler for PinView {
         let Some(edit) = pin_edit::edit_for_group(group) else {
             return;
         };
-        if let Some(t) = edit.borrow_mut().text.as_mut() {
-            t.replace_and_mark(range_utf16, new_text);
+        {
+            let e = &mut *edit.borrow_mut();
+            if let Some(t) = e.text.as_mut() {
+                t.replace_and_mark(range_utf16, new_text);
+                annotate::sync_text_draft(&mut e.session, &mut e.text);
+            }
         }
         refresh_group(cx, group);
         cx.notify();
@@ -2620,9 +2643,6 @@ impl Render for PinView {
                             scale,
                             elements: &e.session.elements,
                             draft: e.text.as_ref(),
-                            stroke: e.session.stroke_argb(),
-                            outline_width: e.session.text_outline_width,
-                            outline_color: e.session.text_outline_color,
                         })
                         .into_any_element(),
                     ])
@@ -2637,7 +2657,11 @@ impl Render for PinView {
                 (_, Tool::Select) => CursorStyle::Arrow,
                 _ => CursorStyle::Crosshair,
             };
-            edit_paint = Some((marks, masks, mosaic, offset, input));
+            let selected = e
+                .session
+                .selected_id
+                .filter(|_| matches!(e.session.tool, Tool::Select | Tool::SpeechBubble));
+            edit_paint = Some((marks, masks, mosaic, offset, input, selected));
         }
         // Border hot zones show the resize cursor; a drag in progress keeps it.
         if editing.is_none() {
@@ -2669,11 +2693,11 @@ impl Render for PinView {
                         on_up(e, window, cx);
                     }
                 });
-                if let Some((marks, masks, mosaic, offset, input)) = edit_paint {
+                if let Some((marks, masks, mosaic, offset, input, selected)) = edit_paint {
                     if let Some((focus, entity)) = input {
                         window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
                     }
-                    annotate::paint_marks(window, &marks, &masks, &mosaic, offset, scale);
+                    annotate::paint_marks(window, &marks, &masks, &mosaic, offset, scale, selected);
                 }
             },
         )

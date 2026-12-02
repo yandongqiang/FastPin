@@ -2,6 +2,7 @@
 
 pub(crate) mod annotate;
 mod assets;
+pub(crate) mod bubble;
 pub(crate) mod composite;
 pub(crate) mod editor;
 pub(crate) mod text_raster;
@@ -2020,7 +2021,7 @@ impl OverlayView {
             if self.phase == Phase::LongCapturing {
                 return;
             }
-            if self.text_edit.take().is_some() {
+            if annotate::discard_text_draft(&mut self.editor, &mut self.text_edit) {
                 cx.notify();
                 return;
             }
@@ -2129,7 +2130,7 @@ impl OverlayView {
             }
             _ => {
                 let press = self.editor.pointer_pressed(self.mouse);
-                if let Some(draft) = TextDraft::for_press(&self.editor, press, self.mouse) {
+                if let Some(draft) = TextDraft::for_press(&mut self.editor, press, self.mouse) {
                     self.down = false;
                     self.text_edit = Some(draft);
                 }
@@ -2274,7 +2275,7 @@ impl OverlayView {
             }
         }
         if event.button == MouseButton::Right {
-            if self.text_edit.take().is_some() {
+            if annotate::discard_text_draft(&mut self.editor, &mut self.text_edit) {
                 cx.notify();
                 return;
             }
@@ -2409,7 +2410,7 @@ impl OverlayView {
         if self.phase == Phase::Active {
             let press = self.editor.pointer_released();
             // 对话气泡：拖出主体松开后进入文字输入，输入框以该气泡为目标。
-            if let Some(draft) = TextDraft::for_press(&self.editor, press, self.mouse) {
+            if let Some(draft) = TextDraft::for_press(&mut self.editor, press, self.mouse) {
                 self.text_edit = Some(draft);
             }
             return false;
@@ -2526,7 +2527,7 @@ impl OverlayView {
     fn undo_action(&mut self, _: &UndoEdit, _: &mut Window, cx: &mut Context<Self>) {
         // The draft is not in history, so undoing past it would silently drop the
         // previous annotation while the text field stayed on screen.
-        if self.text_edit.take().is_none() {
+        if !annotate::discard_text_draft(&mut self.editor, &mut self.text_edit) {
             self.editor.undo();
         }
         cx.notify();
@@ -2546,6 +2547,7 @@ impl OverlayView {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(edit) = self.text_edit.as_mut() {
             if event.keystroke.key == "backspace" && edit.backspace() {
+                annotate::sync_text_draft(&mut self.editor, &mut self.text_edit);
                 cx.notify();
             }
             return;
@@ -4509,7 +4511,7 @@ impl OverlayView {
                 alpha: self.editor.alpha,
             },
             Rc::new(|argb, this: &mut Self, _, cx| {
-                this.editor.stroke = argb;
+                this.editor.set_stroke_color(argb);
                 this.color_open = false;
                 cx.notify();
             }),
@@ -5350,9 +5352,6 @@ impl OverlayView {
                         scale,
                         elements: marks,
                         draft: self.text_edit.as_ref(),
-                        stroke: self.editor.stroke_argb(),
-                        outline_width: self.editor.text_outline_width,
-                        outline_color: self.editor.text_outline_color,
                     })
                     .into_any_element(),
                 ]),
@@ -5413,6 +5412,7 @@ impl EntityInputHandler for OverlayView {
     ) {
         if let Some(edit) = self.text_edit.as_mut() {
             edit.replace(range_utf16, new_text);
+            annotate::sync_text_draft(&mut self.editor, &mut self.text_edit);
             cx.notify();
         }
     }
@@ -5427,6 +5427,7 @@ impl EntityInputHandler for OverlayView {
     ) {
         if let Some(edit) = self.text_edit.as_mut() {
             edit.replace_and_mark(range_utf16, new_text);
+            annotate::sync_text_draft(&mut self.editor, &mut self.text_edit);
             cx.notify();
         }
     }
@@ -5513,6 +5514,11 @@ impl Render for OverlayView {
         // The canvas paint closure is `move`: give it its own `Rc` handle so the
         // original stays available for `text_layer` later in this same frame.
         let paint_marks = marks.clone();
+        // 选中指示和尾巴控制点只在选择 / 气泡工具下出现（Snow Shot 同款）。
+        let selected = self
+            .editor
+            .selected_id
+            .filter(|_| matches!(self.editor.tool, Tool::Select | Tool::SpeechBubble));
 
         div()
             .id("overlay-root")
@@ -5568,6 +5574,7 @@ impl Render for OverlayView {
                                     candidates,
                                     show_magnifier,
                                     show_guides,
+                                    selected,
                                 },
                             );
                         },
@@ -5741,6 +5748,7 @@ struct OverlayPaint {
     candidates: Vec<crate::smart_selection::Candidate>,
     show_magnifier: bool,
     show_guides: bool,
+    selected: Option<u64>,
 }
 
 fn paint_overlay(window: &mut Window, bounds: Bounds<Pixels>, paint: OverlayPaint) {
@@ -5759,6 +5767,7 @@ fn paint_overlay(window: &mut Window, bounds: Bounds<Pixels>, paint: OverlayPain
         candidates,
         show_magnifier,
         show_guides,
+        selected,
     } = paint;
     let origin = Point { x: 0.0, y: 0.0 };
     let hole = shown.map(|r| annotate::rect_to_bounds(r, scale));
@@ -5837,14 +5846,14 @@ fn paint_overlay(window: &mut Window, bounds: Bounds<Pixels>, paint: OverlayPain
                 if let Some(runs) = &dim {
                     annotate::paint_spotlight(window, runs, origin, scale);
                 }
-                annotate::paint_marks(window, &marks, &masks, &mosaic, origin, scale);
+                annotate::paint_marks(window, &marks, &masks, &mosaic, origin, scale, selected);
             });
         }
         None => {
             if let Some(runs) = &dim {
                 annotate::paint_spotlight(window, runs, origin, scale);
             }
-            annotate::paint_marks(window, &marks, &masks, &mosaic, origin, scale);
+            annotate::paint_marks(window, &marks, &masks, &mosaic, origin, scale, selected);
         }
     }
     if phase == Phase::Selecting && show_magnifier {

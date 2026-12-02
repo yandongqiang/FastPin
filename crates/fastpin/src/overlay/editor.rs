@@ -329,88 +329,108 @@ pub fn element_text_argb(el: &Element) -> u32 {
     }
 }
 
-/// 气泡尾巴：`tip` 是指向目标的尖端；`base1` / `base2` 是主体上两个基部。
-/// 对话气泡画三角尾巴；思考气泡在尖端前画小圆点轨迹。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BubbleTail {
-    pub tip: Point,
-    pub base1: Point,
-    pub base2: Point,
+/// 气泡尾巴：尖端 + 基部宽度，几何见 `bubble`。基部不存，由主体轮廓和
+/// 「中心 → 尖端」方向算出来，所以根部始终贴着主体、两条腰与主体无缝相接。
+pub use super::bubble::BubbleTail;
+use super::bubble::{self, Body, BodyShape, MeasureFn, TextLayout};
+
+impl TextFrame {
+    /// 对应的几何主体形状；纯文字没有主体。
+    pub fn body_shape(self) -> Option<BodyShape> {
+        Some(match self {
+            Self::None => return None,
+            Self::Rect => BodyShape::Rect,
+            Self::Ellipse => BodyShape::Ellipse,
+            Self::Diamond => BodyShape::Diamond,
+            Self::ThoughtBubble => BodyShape::Cloud,
+        })
+    }
 }
 
-impl BubbleTail {
-    /// Thin wrapper kept for existing callers/tests: the historical defaults
-    /// assume a rectangular body (thought = cloud-body trail).
-    pub fn default_for(bounds: Rect, thought: bool) -> Self {
-        let frame = if thought {
-            TextFrame::ThoughtBubble
-        } else {
-            TextFrame::Rect
-        };
-        Self::default_for_frame(bounds, frame)
+/// 带框文字 / 气泡的主体；纯文字和其他元素返回 `None`。
+pub fn text_body(el: &Element) -> Option<Body> {
+    match &el.shape {
+        Shape::Text {
+            frame,
+            corner_radius,
+            ..
+        } => Some(Body::new(el.bounds, frame.body_shape()?, *corner_radius)),
+        _ => None,
     }
+}
 
-    /// Frame-aware defaults: the two bases must sit ON the chosen body
-    /// outline, otherwise a tail on an ellipse/diamond/cloud body floats in
-    /// empty space with a visible gap. The tip offset is unchanged.
-    pub fn default_for_frame(bounds: Rect, frame: TextFrame) -> Self {
-        let thought = frame == TextFrame::ThoughtBubble;
-        let tip = Point {
-            x: bounds.x + bounds.width * 0.28,
-            y: bounds.y + bounds.height + if thought { 26.0 } else { 20.0 },
-        };
-        let y = bounds.y + bounds.height * if thought { 0.92 } else { 0.95 };
-        let cx = bounds.x + bounds.width * 0.5;
-        let cy = bounds.y + bounds.height * 0.5;
-        let rx = (bounds.width * 0.5).max(1.0);
-        let ry = (bounds.height * 0.5).max(1.0);
-        let (base1, base2) = match frame {
-            // 矩形/对话气泡：维持原来的 x=0.20W / 0.36W，中点正对尖端。
-            TextFrame::Rect | TextFrame::None => (
-                Point {
-                    x: bounds.x + bounds.width * 0.20,
-                    y,
-                },
-                Point {
-                    x: bounds.x + bounds.width * 0.36,
-                    y,
-                },
-            ),
-            // 椭圆：在 y 处解椭圆方程求横向半宽。
-            TextFrame::Ellipse => {
-                let t = ((y - cy) / ry).clamp(-1.0, 1.0);
-                let half = rx * (1.0 - t * t).sqrt();
-                (Point { x: cx - half, y }, Point { x: cx + half, y })
-            }
-            // 菱形：边界到中心的距离随纵向偏移线性收缩。
-            TextFrame::Diamond => {
-                let half = rx * (1.0 - ((y - cy).abs() / ry).min(1.0));
-                (Point { x: cx - half, y }, Point { x: cx + half, y })
-            }
-            // 云朵：在略放宽的椭圆上求半宽，再收紧一点避开波浪起伏，
-            // 让两个圆点基部仍落在云朵内；圆点轨迹语义不变。
-            TextFrame::ThoughtBubble => {
-                let t = ((y - cy) / (ry * 1.05)).clamp(-1.0, 1.0);
-                let half = (rx * 1.05 * (1.0 - t * t).sqrt()).min(rx * 0.52);
-                (Point { x: cx - half, y }, Point { x: cx + half, y })
-            }
-        };
-        Self { tip, base1, base2 }
+/// 元素上真正参与绘制的尾巴：只有气泡（有主体）才有。
+pub fn visible_tail(el: &Element) -> Option<&BubbleTail> {
+    match &el.shape {
+        Shape::Text { frame, tail, .. } if text_is_bubble(*frame, tail.as_ref()) => tail.as_ref(),
+        _ => None,
     }
+}
 
-    fn move_by(&mut self, dx: f64, dy: f64) {
-        for p in [&mut self.tip, &mut self.base1, &mut self.base2] {
-            p.x += dx;
-            p.y += dy;
-        }
-    }
+/// 主体 + 尾巴的展平几何（预览、导出、命中共用）。
+pub fn text_geometry(el: &Element) -> Option<bubble::Geometry> {
+    let body = text_body(el)?;
+    let width = if el.stroke_enabled {
+        el.stroke_width
+    } else {
+        0.0
+    };
+    Some(bubble::geometry(&body, visible_tail(el), width))
+}
 
-    fn scaled(&mut self, k: f64) {
-        for p in [&mut self.tip, &mut self.base1, &mut self.base2] {
-            p.x *= k;
-            p.y *= k;
-        }
-    }
+/// 文字的一行：内容、锚点 x、顶边 y。`centered` 时 x 是行中心。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextPlacement {
+    pub lines: Vec<(String, f64, f64)>,
+    pub line_height: f64,
+    /// 带框文字：行在 `(left, width)` 的内容框里水平居中。
+    pub centered: Option<(f64, f64)>,
+}
+
+/// 文字元素每一行的落点，预览（GPUI）和导出（DirectWrite）都按它逐行画，
+/// 所以两边换行位置一致。
+pub fn text_placement(el: &Element) -> Option<TextPlacement> {
+    let Shape::Text {
+        text,
+        font_size,
+        layout,
+        outline_width,
+        ..
+    } = &el.shape
+    else {
+        return None;
+    };
+    // 老数据 / 测试数据没有排版结果：按原文换行，行高 1.33em。
+    let fallback;
+    let layout = if layout.lines.is_empty() && !text.is_empty() {
+        fallback = TextLayout {
+            lines: text.split('\n').map(str::to_string).collect(),
+            line_height: font_size * 1.33,
+        };
+        &fallback
+    } else {
+        layout
+    };
+    let stroke = if el.stroke_enabled {
+        el.stroke_width
+    } else {
+        0.0
+    };
+    let body = text_body(el);
+    let framed = body.as_ref().map(|b| (b, stroke, *outline_width));
+    let origins = bubble::line_origins(el.bounds, framed, layout);
+    let centered = body.map(|b| {
+        let c = bubble::content_rect(&b, stroke, *outline_width);
+        (c.x, c.width)
+    });
+    Some(TextPlacement {
+        lines: origins
+            .into_iter()
+            .map(|(l, x, y, _)| (l.to_string(), x, y))
+            .collect(),
+        line_height: layout.line_height,
+        centered,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -465,6 +485,8 @@ pub enum Shape {
         outline_width: f64,
         /// 文字轮廓颜色，ARGB。
         outline_color: u32,
+        /// 排版结果（换行后的行 + 行高）。预览和导出逐行照画。
+        layout: TextLayout,
     },
     /// Number bubble at `bounds`'s centre carrying `number`. `radius` is the
     /// outer size in image px (older files defaulted to `BADGE_RADIUS`), and
@@ -598,11 +620,13 @@ impl Element {
                 tail,
                 corner_radius,
                 outline_width,
+                layout,
                 ..
             } => {
                 *font_size *= k;
                 *corner_radius *= k;
                 *outline_width *= k;
+                layout.scaled(k);
                 if let Some(t) = tail {
                     t.scaled(k);
                 }
@@ -640,61 +664,52 @@ impl Element {
             Shape::Mosaic { points, block_size } => {
                 hit_path(p, points, mosaic_brush_radius(*block_size))
             }
-            Shape::Text { frame, tail, .. } => {
-                // 陈旧数据可能同时带着 tail 和 frame=None；预览不画尾巴，
-                // 命中检测也不能把看不见的手柄暴露出来。
-                self.bounds.contains(p)
-                    || (text_is_bubble(*frame, tail.as_ref())
-                        && tail.is_some_and(|t| tail_hit(t, p, 8.0)))
-            }
+            // 带框文字 / 气泡：主体、尾巴、思考圆点都能抓；纯文字只看外接框。
+            // frame=None 的陈旧尾巴不参与（`visible_tail` 已过滤）。
+            Shape::Text { .. } => match text_body(self) {
+                Some(body) => {
+                    self.bounds.contains(p) || bubble::hit(&body, visible_tail(self), p, 4.0)
+                }
+                None => self.bounds.contains(p),
+            },
             _ => self.bounds.contains(p),
         }
     }
 }
 
-/// 尾巴控制点命中容差；返回 `None` 表示不在任何尾巴控制点上。
+/// 尾巴控制点（尖端 / 基部）命中；返回 `None` 表示不在任何控制点上。
+/// 基部控制点取两个基部里离指针近的那个，拖动时都改同一个宽度。
 pub fn tail_drag_at(el: &Element, p: Point, tol: f64) -> Option<BubbleDrag> {
-    // 只要元素带着尾巴（Rect / Ellipse / Diamond / 对话 / 思考气泡都可能），
-    // 三个控制点就都可拖；但 frame=None 的陈旧数据不该露出隐形手柄。
-    let Shape::Text {
-        frame,
-        tail: Some(t),
-        ..
-    } = &el.shape
-    else {
+    let t = *visible_tail(el)?;
+    let near = |q: Point| (p.x - q.x).hypot(p.y - q.y) <= tol;
+    let kind = if near(t.tip) {
+        BubbleDragKind::TailTip
+    } else if text_geometry(el)
+        .and_then(|g| g.bases)
+        .is_some_and(|[b1, b2]| near(b1) || near(b2))
+    {
+        BubbleDragKind::TailBase
+    } else {
         return None;
     };
-    if !text_is_bubble(*frame, Some(t)) {
-        return None;
-    }
-    if (p.x - t.tip.x).hypot(p.y - t.tip.y) <= tol {
-        return Some(BubbleDrag {
-            id: el.id,
-            kind: BubbleDragKind::TailTip,
-            original: *t,
-        });
-    }
-    if (p.x - t.base1.x).hypot(p.y - t.base1.y) <= tol {
-        return Some(BubbleDrag {
-            id: el.id,
-            kind: BubbleDragKind::TailBase1,
-            original: *t,
-        });
-    }
-    if (p.x - t.base2.x).hypot(p.y - t.base2.y) <= tol {
-        return Some(BubbleDrag {
-            id: el.id,
-            kind: BubbleDragKind::TailBase2,
-            original: *t,
-        });
-    }
-    None
+    Some(BubbleDrag {
+        id: el.id,
+        kind,
+        original: t,
+    })
 }
 
-fn tail_hit(t: BubbleTail, p: Point, tol: f64) -> bool {
-    (p.x - t.tip.x).hypot(p.y - t.tip.y) <= tol
-        || (p.x - t.base1.x).hypot(p.y - t.base1.y) <= tol
-        || (p.x - t.base2.x).hypot(p.y - t.base2.y) <= tol
+/// 选中元素的控制点位置（尖端 + 两个基部，基部在尾巴藏进主体时没有）。
+pub fn tail_handles(el: &Element) -> Vec<Point> {
+    let Some(t) = visible_tail(el) else {
+        return Vec::new();
+    };
+    let mut pts = vec![t.tip];
+    if let Some([b1, b2]) = text_geometry(el).and_then(|g| g.bases) {
+        pts.push(b1);
+        pts.push(b2);
+    }
+    pts
 }
 
 fn hit_path(p: Point, points: &[Point], tolerance: f64) -> bool {
@@ -747,6 +762,14 @@ enum Command {
         before: BubbleTail,
         after: BubbleTail,
     },
+    /// 整个元素替换（文字提交、改已选元素的样式）。`coalesce` 的连续替换
+    /// （拖滑块）合并成一条撤销记录。
+    Replace {
+        id: u64,
+        before: Box<Element>,
+        after: Box<Element>,
+        coalesce: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -780,6 +803,42 @@ impl History {
             self.undo.remove(0);
         }
         self.redo.clear();
+    }
+
+    /// 执行一条替换；和栈顶同一元素的可合并替换合成一条（保留最早的 before）。
+    fn execute_replace(
+        &mut self,
+        doc: &mut Vec<Element>,
+        id: u64,
+        before: Element,
+        after: Element,
+        coalesce: bool,
+    ) {
+        if coalesce {
+            if let Some(Command::Replace {
+                id: top,
+                after: top_after,
+                coalesce: true,
+                ..
+            }) = self.undo.last_mut()
+            {
+                if *top == id {
+                    **top_after = after.clone();
+                    put_element(doc, after);
+                    self.redo.clear();
+                    return;
+                }
+            }
+        }
+        self.execute(
+            doc,
+            Command::Replace {
+                id,
+                before: Box::new(before),
+                after: Box::new(after),
+                coalesce,
+            },
+        );
     }
 
     pub fn undo(&mut self, doc: &mut Vec<Element>) -> bool {
@@ -840,6 +899,18 @@ fn apply(doc: &mut Vec<Element>, cmd: &Command, undo: bool) {
                 }
             }
         }
+        Command::Replace { before, after, .. } => {
+            let target = if undo { before } else { after };
+            put_element(doc, (**target).clone());
+        }
+    }
+}
+
+/// 按 id 原地替换元素；不存在时追加。
+fn put_element(doc: &mut Vec<Element>, el: Element) {
+    match doc.iter_mut().find(|e| e.id == el.id) {
+        Some(slot) => *slot = el,
+        None => doc.push(el),
     }
 }
 
@@ -938,9 +1009,10 @@ pub enum PressKind {
 /// 选中状态下拖动的气泡尾巴控制点。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BubbleDragKind {
+    /// 拖尖端：改方向和长度，根部沿主体轮廓滑动。
     TailTip,
-    TailBase1,
-    TailBase2,
+    /// 拖基部：改尾巴根部宽度。
+    TailBase,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1003,6 +1075,81 @@ pub struct Session {
     mosaic_block: i32,
     /// Rect or Ellipse cutout for newly drawn spotlights.
     pub spotlight_kind: SpotlightKind,
+    /// 文字测量：正式构建用 DirectWrite，测试用平台无关的估算。
+    pub measure: MeasureFn,
+    /// 正在输入的文字元素（见 `start_text_at` / `start_text_edit`）。
+    editing: Option<TextEdit>,
+    /// 按下落在已有元素上：拖动即整体移动（选择工具、气泡工具共用）。
+    moving: bool,
+    /// 按下的是已经选中的文字元素：松开时没拖动就重新编辑它。
+    reedit: Option<u64>,
+}
+
+/// 一次文字输入：目标元素 + 开始前的快照（新建的文字没有快照）。
+#[derive(Clone, Debug)]
+struct TextEdit {
+    id: u64,
+    base: Option<Element>,
+    /// 排版的起点：已有元素用它原来的外接框，新建文字用点击处 1×1。
+    base_bounds: Rect,
+}
+
+#[cfg(not(test))]
+fn default_measure() -> MeasureFn {
+    super::text_raster::measure
+}
+
+#[cfg(test)]
+fn default_measure() -> MeasureFn {
+    bubble::estimate_measure
+}
+
+/// 文字元素按当前文字重新排版：带框文字 / 气泡按 Snow Shot 的约束换行并
+/// 让主体从左上角长大（只长不缩，起点是 `base_bounds`）；纯文字外接框就是
+/// 文字本身。尖端是绝对坐标，主体长大时尾巴尖不动。
+pub fn refit_text(el: &mut Element, base_bounds: Rect, measure: MeasureFn) {
+    let stroke = if el.stroke_enabled {
+        el.stroke_width
+    } else {
+        0.0
+    };
+    let Shape::Text {
+        text,
+        font_size,
+        frame,
+        tail,
+        corner_radius,
+        outline_width,
+        layout,
+        ..
+    } = &mut el.shape
+    else {
+        return;
+    };
+    let fitted = match frame.body_shape() {
+        Some(shape) => bubble::fit_text(
+            &Body::new(base_bounds, shape, *corner_radius),
+            stroke,
+            *outline_width,
+            *font_size,
+            text,
+            // 文字工具放的带框文字没有尾巴，宽度跟着文字走；拖出的气泡保持
+            // 用户拖出的宽度，在里面换行。
+            tail.is_none(),
+            measure,
+        ),
+        None => bubble::fit_plain_text(
+            Point {
+                x: base_bounds.x,
+                y: base_bounds.y,
+            },
+            *font_size,
+            text,
+            measure,
+        ),
+    };
+    *layout = fitted.layout;
+    el.bounds = fitted.bounds;
 }
 
 impl Default for Session {
@@ -1044,6 +1191,10 @@ impl Session {
             bubble_body: TextFrame::Rect,
             mosaic_block: ann.clamped_mosaic_block(),
             spotlight_kind: SpotlightKind::default(),
+            measure: default_measure(),
+            editing: None,
+            moving: false,
+            reedit: None,
         }
     }
 
@@ -1062,11 +1213,19 @@ impl Session {
     /// Set opacity from a percentage, rounding and clamping.
     pub fn set_alpha(&mut self, percent: f64) {
         self.alpha = percent.round().clamp(0.0, 100.0) as u8;
+        self.restyle_selected(true);
+    }
+
+    /// 调色板选色：改默认描边色，并作用到选中的文字 / 气泡。
+    pub fn set_stroke_color(&mut self, argb: u32) {
+        self.stroke = argb;
+        self.restyle_selected(false);
     }
 
     /// Set the default stroke width, clamped to the slider's range.
     pub fn set_stroke_width(&mut self, width: f64) {
         self.stroke_width = width.clamp(super::toolbar::STROKE_MIN, super::toolbar::STROKE_MAX);
+        self.restyle_selected(true);
     }
 
     /// Set the badge radius, clamped to the popup slider's range.
@@ -1080,6 +1239,7 @@ impl Session {
     /// Set the corner radius, clamped to the properties slider's range.
     pub fn set_corner_radius(&mut self, radius: f64) {
         self.corner_radius = radius.clamp(super::toolbar::CORNER_MIN, super::toolbar::CORNER_MAX);
+        self.restyle_selected(true);
     }
 
     /// Set the glyph outline width, clamped to the properties slider's range.
@@ -1088,11 +1248,105 @@ impl Session {
             super::toolbar::TEXT_OUTLINE_MIN,
             super::toolbar::TEXT_OUTLINE_MAX,
         );
+        self.restyle_selected(true);
     }
 
     /// Set the glyph outline colour; the alpha byte is respected on export.
     pub fn set_text_outline_color(&mut self, argb: u32) {
         self.text_outline_color = argb;
+        self.restyle_selected(false);
+    }
+
+    /// 当前选中、且可以被属性栏改样式的文字 / 气泡元素 id。
+    /// 像 Snow Shot 一样：用选择工具或气泡工具选中后，改形状、描边、填充、
+    /// 圆角、轮廓都作用在这个元素上（同时也是之后新建元素的默认值）。
+    fn restyle_target(&self) -> Option<u64> {
+        if !matches!(self.tool, Tool::Select | Tool::SpeechBubble) {
+            return None;
+        }
+        let id = self.selected_id?;
+        self.elements
+            .iter()
+            .find(|e| e.id == id && matches!(e.shape, Shape::Text { .. }))
+            .map(|e| e.id)
+    }
+
+    /// 把会话里的样式写到选中的文字 / 气泡上，记一条可撤销的替换。
+    /// `coalesce` 用于滑块：连续拖动只留一条撤销记录。
+    pub fn restyle_selected(&mut self, coalesce: bool) {
+        let Some(id) = self.restyle_target() else {
+            return;
+        };
+        let Some(before) = self.elements.iter().find(|e| e.id == id).cloned() else {
+            return;
+        };
+        let mut after = before.clone();
+        after.stroke = self.stroke_argb();
+        after.stroke_width = self.stroke_width;
+        after.stroke_enabled = self.stroke_enabled;
+        after.line_style = self.line_style;
+        after.fill = self.fill_argb();
+        if let Shape::Text {
+            frame,
+            tail,
+            corner_radius,
+            outline_width,
+            outline_color,
+            ..
+        } = &mut after.shape
+        {
+            if tail.is_some() {
+                if self.bubble_body.is_bubble_body() {
+                    *frame = self.bubble_body;
+                }
+            } else if *frame != TextFrame::None && self.text_frame.is_text_frame() {
+                // 已有边框的文字可以换边框形状；纯文字保持纯文字。
+                if self.text_frame != TextFrame::None {
+                    *frame = self.text_frame;
+                }
+            }
+            *corner_radius = self.corner_radius;
+            *outline_width = self.text_outline_width;
+            *outline_color = self.text_outline_color;
+        }
+        refit_text(&mut after, before.bounds, self.measure);
+        if after != before {
+            self.history
+                .execute_replace(&mut self.elements, id, before, after, coalesce);
+        }
+    }
+
+    /// 选中文字 / 气泡时把它的样式读回会话，属性栏显示的就是它的样式，
+    /// 接着新建的元素也沿用（Snow Shot 选中元素后工具跟随元素样式）。
+    fn adopt_style(&mut self, id: u64) {
+        let Some(el) = self.elements.iter().find(|e| e.id == id) else {
+            return;
+        };
+        let Shape::Text {
+            frame,
+            tail,
+            corner_radius,
+            outline_width,
+            outline_color,
+            ..
+        } = &el.shape
+        else {
+            return;
+        };
+        self.stroke = el.stroke | 0xFF00_0000;
+        self.alpha = ((((el.stroke >> 24) & 0xFF) as f64) * 100.0 / 255.0).round() as u8;
+        self.stroke_width = el.stroke_width;
+        self.stroke_enabled = el.stroke_enabled;
+        self.fill_enabled = el.fill.is_some();
+        self.line_style = el.line_style;
+        self.corner_radius = *corner_radius;
+        self.text_outline_width = *outline_width;
+        self.text_outline_color = *outline_color;
+        if tail.is_some() && frame.is_bubble_body() {
+            self.bubble_body = *frame;
+        } else if frame.is_text_frame() {
+            self.text_frame = *frame;
+        }
     }
 
     pub fn visible(&self) -> impl Iterator<Item = &Element> {
@@ -1114,35 +1368,60 @@ impl Session {
         self.dragging = true;
         self.move_dx = 0.0;
         self.move_dy = 0.0;
-        if self.tool == Tool::Select {
-            // 气泡尾巴控制点优先于整体移动；与 `Command::Move` 互斥。
+        self.moving = false;
+        self.reedit = None;
+        self.bubble_drag = None;
+        if matches!(self.tool, Tool::Select | Tool::SpeechBubble) {
+            // 尾巴控制点只在选中的气泡上出现，优先于整体移动。
             if let Some(drag) = self
-                .elements
-                .iter()
-                .rev()
-                .find_map(|e| tail_drag_at(e, pt, 8.0))
+                .selected_id
+                .and_then(|id| self.elements.iter().find(|e| e.id == id))
+                .and_then(|e| tail_drag_at(e, pt, 8.0))
             {
-                self.selected_id = Some(drag.id);
                 self.bubble_drag = Some(drag);
-                self.dragging = true;
                 crate::perf::log_diag(&format!("pointer_pressed bubble tail {:?}", drag.kind));
                 return PressKind::Capture;
             }
-            self.bubble_drag = None;
-            self.selected_id = self
+            // 气泡工具只抓气泡（点空白处照常拖出新气泡）；选择工具抓任何元素。
+            let bubble_tool = self.tool == Tool::SpeechBubble;
+            let hit = self
                 .elements
                 .iter()
                 .rev()
-                .find(|e| e.hit_test(pt))
-                .map(|e| e.id);
-            crate::perf::log_diag(&format!(
-                "pointer_pressed tool=Select selected={:?} (no draft)",
-                self.selected_id
-            ));
-            return PressKind::Capture;
+                .find(|e| e.hit_test(pt) && (!bubble_tool || visible_tail(e).is_some()))
+                .map(|e| (e.id, matches!(e.shape, Shape::Text { .. })));
+            if let Some((id, is_text)) = hit {
+                if is_text && self.selected_id == Some(id) {
+                    self.reedit = Some(id);
+                }
+                self.selected_id = Some(id);
+                self.moving = true;
+                if is_text {
+                    self.adopt_style(id);
+                }
+                crate::perf::log_diag(&format!("pointer_pressed select id={id}"));
+                return PressKind::Capture;
+            }
+            self.selected_id = None;
+            if !bubble_tool {
+                crate::perf::log_diag("pointer_pressed tool=Select selected=None (no draft)");
+                return PressKind::Capture;
+            }
         }
         if self.tool == Tool::Text {
             self.dragging = false;
+            // 点在已有文字（含带框文字、气泡）上：重新编辑它，而不是叠一段新字。
+            if let Some(id) = self
+                .elements
+                .iter()
+                .rev()
+                .find(|e| matches!(e.shape, Shape::Text { .. }) && e.hit_test(pt))
+                .map(|e| e.id)
+            {
+                self.selected_id = Some(id);
+                crate::perf::log_diag(&format!("pointer_pressed tool=Text re-edit id={id}"));
+                return PressKind::EditText(id);
+            }
             crate::perf::log_diag("pointer_pressed tool=Text (requests text field, no draft)");
             return PressKind::RequestText;
         }
@@ -1164,6 +1443,7 @@ impl Session {
             }
             return PressKind::Capture;
         }
+        self.selected_id = None;
         self.draft = Some(self.create_draft(pt));
         crate::perf::log_diag(&format!(
             "draft created tool={:?} shape={:?} bounds={}x{}",
@@ -1179,19 +1459,27 @@ impl Session {
         if !self.dragging {
             return;
         }
-        if self.tool == Tool::Select {
-            if let Some(drag) = self.bubble_drag {
-                if let Some(el) = self.elements.iter_mut().find(|e| e.id == drag.id) {
-                    if let Shape::Text { tail: Some(t), .. } = &mut el.shape {
-                        match drag.kind {
-                            BubbleDragKind::TailTip => t.tip = pt,
-                            BubbleDragKind::TailBase1 => t.base1 = pt,
-                            BubbleDragKind::TailBase2 => t.base2 = pt,
+        if let Some(drag) = self.bubble_drag {
+            if let Some(el) = self.elements.iter_mut().find(|e| e.id == drag.id) {
+                let body = text_body(el);
+                if let (Some(body), Shape::Text { tail: Some(t), .. }) = (body, &mut el.shape) {
+                    match drag.kind {
+                        // 尖端拖进主体里就不跟（Snow Shot 会把被吞掉的尾巴删掉，
+                        // 这里保留上一个有效位置，避免尾巴“消失”）。
+                        BubbleDragKind::TailTip => {
+                            if !body.contains(pt) {
+                                t.tip = pt;
+                            }
+                        }
+                        BubbleDragKind::TailBase => {
+                            t.base_width = bubble::base_width_from_point(&body, t, pt);
                         }
                     }
                 }
-                return;
             }
+            return;
+        }
+        if self.moving {
             if let Some(id) = self.selected_id {
                 let dx = pt.x - self.press.x;
                 let dy = pt.y - self.press.y;
@@ -1201,6 +1489,9 @@ impl Session {
                 self.move_dx += dx;
                 self.move_dy += dy;
                 self.press = pt;
+                if self.move_dx.abs() + self.move_dy.abs() > 2.0 {
+                    self.reedit = None;
+                }
             }
             return;
         }
@@ -1244,7 +1535,8 @@ impl Session {
             }
             return PressKind::Capture;
         }
-        if self.tool == Tool::Select {
+        if std::mem::take(&mut self.moving) {
+            let reedit = self.reedit.take();
             if let Some(id) = self.selected_id {
                 if self.move_dx != 0.0 || self.move_dy != 0.0 {
                     if let Some(el) = self.elements.iter_mut().find(|e| e.id == id) {
@@ -1260,6 +1552,11 @@ impl Session {
                     );
                 }
             }
+            // 再次单击已选中的文字 / 气泡（没拖动）：进入文字编辑。
+            return match reedit {
+                Some(id) => PressKind::EditText(id),
+                None => PressKind::Capture,
+            };
         }
         let mut edit_text = None;
         if let Some(mut draft) = self.draft.take() {
@@ -1271,6 +1568,11 @@ impl Session {
                 let is_badge = matches!(draft.shape, Shape::Badge { .. });
                 let is_bubble =
                     matches!(draft.shape, Shape::Text { .. }) && self.tool == Tool::SpeechBubble;
+                if is_bubble {
+                    // 主体至少容得下一行字（Snow Shot 的文字约束），尖端不动。
+                    let base = draft.bounds;
+                    refit_text(&mut draft, base, self.measure);
+                }
                 let id = draft.id;
                 crate::perf::log_diag(&format!(
                     "commit shape={:?} count_after={}",
@@ -1284,8 +1586,9 @@ impl Session {
                 if is_badge {
                     self.renumber_badges();
                 }
-                // 拖出主体后松开：像 Snow Shot 一样进入文字输入，文字提交给这个元素。
+                // 拖出主体后松开：像 Snow Shot 一样选中它并进入文字输入。
                 if is_bubble {
+                    self.selected_id = Some(id);
                     edit_text = Some(id);
                 }
             } else {
@@ -1303,37 +1606,27 @@ impl Session {
         }
     }
 
-    /// 把对话气泡创建后的文字输入写入已创建的元素。
-    pub fn set_text(&mut self, id: u64, text: &str) {
-        let trimmed = text.trim();
-        if let Some(el) = self.elements.iter_mut().find(|e| e.id == id) {
-            if let Shape::Text { text, .. } = &mut el.shape {
-                *text = trimmed.to_string();
-            }
-        }
+    // ---- text editing --------------------------------------------------------
+
+    /// 正在输入的文字元素 id。
+    pub fn editing_id(&self) -> Option<u64> {
+        self.editing.as_ref().map(|e| e.id)
     }
 
-    pub fn add_text(&mut self, pt: Point, text: &str) {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let bounds = Rect::new(
-            pt.x,
-            pt.y,
-            (trimmed.chars().count() as f64 * 12.0).max(40.0),
-            28.0,
-        );
+    /// 文字工具在 `pt` 新建一段文字：元素立即进入文档（不进历史），边输入
+    /// 边排版；提交时才记一条 `Add`，丢弃则直接移除。
+    pub fn start_text_at(&mut self, pt: Point) -> u64 {
+        self.abort_text_edit();
         // 文字工具只建纯文字 / 带框文字，从不带尾巴；气泡只由气泡工具创建。
         let frame = if self.text_frame.is_text_frame() {
             self.text_frame
         } else {
             TextFrame::None
         };
-        let tail = None;
-        let el = Element {
+        let base_bounds = Rect::new(pt.x, pt.y, 1.0, 1.0);
+        let mut el = Element {
             id: self.alloc_id(),
-            bounds,
+            bounds: base_bounds,
             stroke: self.stroke_argb(),
             stroke_width: self.stroke_width,
             line_style: self.line_style,
@@ -1342,19 +1635,137 @@ impl Session {
             arrow_ends: self.arrow_ends,
             arrow_head: self.arrow_head,
             shape: Shape::Text {
-                text: trimmed.to_string(),
+                text: String::new(),
                 font_size: TEXT_FONT_SIZE,
                 frame,
-                tail,
+                tail: None,
                 corner_radius: self.corner_radius,
                 outline_width: self.text_outline_width,
                 outline_color: self.text_outline_color,
+                layout: TextLayout::default(),
             },
         };
-        self.history.execute(&mut self.elements, Command::Add(el));
+        refit_text(&mut el, base_bounds, self.measure);
+        let id = el.id;
+        self.elements.push(el);
+        self.editing = Some(TextEdit {
+            id,
+            base: None,
+            base_bounds,
+        });
+        id
+    }
+
+    /// 编辑已有文字元素（刚拖出的气泡、再次单击的文字）。返回是否开始。
+    pub fn start_text_edit(&mut self, id: u64) -> bool {
+        if self.editing_id() == Some(id) {
+            return true;
+        }
+        self.abort_text_edit();
+        let Some(el) = self
+            .elements
+            .iter()
+            .find(|e| e.id == id && matches!(e.shape, Shape::Text { .. }))
+        else {
+            return false;
+        };
+        self.editing = Some(TextEdit {
+            id,
+            base_bounds: el.bounds,
+            base: Some(el.clone()),
+        });
+        true
+    }
+
+    /// 输入过程中的实时更新：写入（含输入法未上屏的）文字并重新排版，
+    /// 主体随文字长大。不进历史。
+    pub fn update_text(&mut self, id: u64, text: &str) {
+        let Some(edit) = self.editing.as_ref().filter(|e| e.id == id) else {
+            return;
+        };
+        let base_bounds = edit.base_bounds;
+        let measure = self.measure;
+        if let Some(el) = self.elements.iter_mut().find(|e| e.id == id) {
+            if let Shape::Text { text: t, .. } = &mut el.shape {
+                if t == text {
+                    return;
+                }
+                *t = text.to_string();
+            }
+            refit_text(el, base_bounds, measure);
+        }
+    }
+
+    /// 提交输入。新建的文字：非空才记一条 `Add`。已有元素：记一条
+    /// `Replace`（撤销回到输入前，例如刚拖出的空气泡）；纯文字被删空就
+    /// 删除元素，气泡被删空保留主体（Snow Shot 的空提交保留气泡）。
+    pub fn commit_text(&mut self, id: u64, text: &str) {
+        let Some(edit) = self.editing.take().filter(|e| e.id == id) else {
+            return;
+        };
+        let trimmed = text.trim();
+        let measure = self.measure;
+        let Some(mut el) = self.elements.iter().find(|e| e.id == id).cloned() else {
+            return;
+        };
+        if let Shape::Text { text: t, .. } = &mut el.shape {
+            *t = trimmed.to_string();
+        }
+        refit_text(&mut el, edit.base_bounds, measure);
+        let framed = matches!(&el.shape, Shape::Text { frame, .. } if *frame != TextFrame::None);
+        match edit.base {
+            None => {
+                self.elements.retain(|e| e.id != id);
+                if !trimmed.is_empty() {
+                    self.history.execute(&mut self.elements, Command::Add(el));
+                }
+            }
+            Some(before) => {
+                put_element(&mut self.elements, before.clone());
+                if trimmed.is_empty() && !framed {
+                    self.selected_id = self.selected_id.filter(|s| *s != id);
+                    self.history
+                        .execute(&mut self.elements, Command::Remove { id, el: before });
+                } else if el != before {
+                    self.history
+                        .execute_replace(&mut self.elements, id, before, el, false);
+                }
+            }
+        }
+    }
+
+    /// 放弃输入：新建的文字直接消失，已有元素恢复到输入前。
+    pub fn discard_text(&mut self, id: u64) {
+        if self.editing_id() == Some(id) {
+            self.abort_text_edit();
+        }
+    }
+
+    fn abort_text_edit(&mut self) {
+        let Some(edit) = self.editing.take() else {
+            return;
+        };
+        match edit.base {
+            None => self.elements.retain(|e| e.id != edit.id),
+            Some(before) => put_element(&mut self.elements, before),
+        }
+    }
+
+    /// 把文字直接写进已有元素（等价于一次编辑 + 提交）。
+    pub fn set_text(&mut self, id: u64, text: &str) {
+        if self.start_text_edit(id) {
+            self.commit_text(id, text);
+        }
+    }
+
+    /// 在 `pt` 新建一段文字（等价于一次输入 + 提交）；空文字不建。
+    pub fn add_text(&mut self, pt: Point, text: &str) {
+        let id = self.start_text_at(pt);
+        self.commit_text(id, text);
     }
 
     pub fn undo(&mut self) -> bool {
+        self.abort_text_edit();
         self.selected_id = None;
         let did = self.history.undo(&mut self.elements);
         if did {
@@ -1364,6 +1775,7 @@ impl Session {
     }
 
     pub fn redo(&mut self) -> bool {
+        self.abort_text_edit();
         self.selected_id = None;
         let did = self.history.redo(&mut self.elements);
         if did {
@@ -1373,6 +1785,7 @@ impl Session {
     }
 
     pub fn clear(&mut self) {
+        self.abort_text_edit();
         let snapshot = self.elements.clone();
         self.history
             .execute(&mut self.elements, Command::Clear { snapshot });
@@ -1384,6 +1797,8 @@ impl Session {
         self.draft = None;
         self.dragging = false;
         self.bubble_drag = None;
+        self.moving = false;
+        self.reedit = None;
     }
 
     /// Next free badge number: badges are numbered 1..n in document order.
@@ -1450,10 +1865,11 @@ impl Session {
                 text: String::new(),
                 font_size: TEXT_FONT_SIZE,
                 frame: self.bubble_body,
-                tail: Some(BubbleTail::default_for_frame(bounds, self.bubble_body)),
+                tail: Some(BubbleTail::default_for(bounds)),
                 corner_radius: self.corner_radius,
                 outline_width: self.text_outline_width,
                 outline_color: self.text_outline_color,
+                layout: TextLayout::default(),
             },
             _ => Shape::Rect,
         };
@@ -1578,10 +1994,8 @@ fn update_draft(draft: &mut Element, start: Point, current: Point) {
     }
     // 主体范围变化时重算尾巴默认落点；气泡都带尾巴，不依赖 frame 是不是
     // 传统的对话/思考两种。已手动拖动的尾巴在 pointer_released 后再调。
-    if let Shape::Text { frame, tail, .. } = &mut draft.shape {
-        if tail.is_some() {
-            *tail = Some(BubbleTail::default_for_frame(draft.bounds, *frame));
-        }
+    if let Shape::Text { tail: Some(t), .. } = &mut draft.shape {
+        *t = BubbleTail::default_for(draft.bounds);
     }
 }
 
@@ -2039,7 +2453,7 @@ mod tests {
     #[test]
     fn speech_bubble_tail_drag_targets_tip_and_bases() {
         let bounds = Rect::new(0.0, 0.0, 100.0, 30.0);
-        let tail = BubbleTail::default_for(bounds, false);
+        let tail = BubbleTail::default_for(bounds);
         let el = Element {
             id: 1,
             bounds,
@@ -2054,6 +2468,7 @@ mod tests {
                 corner_radius: DEFAULT_CORNER_RADIUS,
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
+                layout: Default::default(),
             },
             stroke_enabled: true,
             fill: None,
@@ -2064,21 +2479,21 @@ mod tests {
             tail_drag_at(&el, tail.tip, 4.0).unwrap().kind,
             BubbleDragKind::TailTip
         );
-        assert_eq!(
-            tail_drag_at(&el, tail.base1, 4.0).unwrap().kind,
-            BubbleDragKind::TailBase1
-        );
-        assert_eq!(
-            tail_drag_at(&el, tail.base2, 4.0).unwrap().kind,
-            BubbleDragKind::TailBase2
-        );
+        let handles = tail_handles(&el);
+        assert_eq!(handles.len(), 3, "tip + two bases");
+        for base in &handles[1..] {
+            assert_eq!(
+                tail_drag_at(&el, *base, 4.0).unwrap().kind,
+                BubbleDragKind::TailBase
+            );
+        }
         assert!(tail_drag_at(&el, pt(500.0, 500.0), 4.0).is_none());
     }
 
     #[test]
     fn dragging_tail_tip_moves_it_and_undo_restores_it() {
         let bounds = Rect::new(0.0, 0.0, 100.0, 30.0);
-        let tail = BubbleTail::default_for(bounds, false);
+        let tail = BubbleTail::default_for(bounds);
         let mut s = Session::new();
         s.tool = Tool::Select;
         s.elements.push(Element {
@@ -2095,13 +2510,15 @@ mod tests {
                 corner_radius: DEFAULT_CORNER_RADIUS,
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
+                layout: Default::default(),
             },
             stroke_enabled: true,
             fill: None,
             arrow_ends: ArrowEnds::End,
             arrow_head: ArrowHead::Filled,
         });
-
+        // 控制点只在选中的气泡上可拖。
+        s.selected_id = Some(1);
         s.pointer_pressed(tail.tip);
         s.pointer_moved(pt(tail.tip.x + 50.0, tail.tip.y + 20.0));
         s.pointer_released();
@@ -2214,15 +2631,19 @@ mod tests {
     }
 
     #[test]
-    fn text_bounds_count_characters_not_bytes() {
+    fn text_bounds_follow_measured_width_not_bytes() {
         let mut s = Session::new();
         s.add_text(pt(0.0, 0.0), "你好");
         let ascii = {
             let mut t = Session::new();
-            t.add_text(pt(0.0, 0.0), "ab");
+            t.add_text(pt(0.0, 0.0), "abcd");
             t.elements[0].bounds.width
         };
-        assert_eq!(s.elements[0].bounds.width, ascii);
+        // 两个汉字 6 字节、四个拉丁字母 4 字节；外接框按测量宽度而不是字节。
+        let cjk = s.elements[0].bounds.width;
+        assert!(cjk > 0.0 && ascii > 0.0);
+        assert!((cjk - 2.0 * TEXT_FONT_SIZE).abs() < 1e-6, "{cjk}");
+        assert!(ascii < cjk * 1.2, "{ascii} vs {cjk}");
     }
 
     #[test]
@@ -2743,11 +3164,9 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*frame, TextFrame::Diamond);
-                assert_eq!(
-                    *t,
-                    BubbleTail::default_for_frame(el.bounds, TextFrame::Diamond)
-                );
-                assert_ne!(*t, BubbleTail::default_for(el.bounds, false));
+                // 默认尾巴从主体下方伸出，尖端在主体外。
+                assert!(t.tip.y > el.bounds.y + el.bounds.height);
+                assert!(!text_body(el).unwrap().contains(t.tip));
             }
             other => panic!("expected diamond bubble, got {other:?}"),
         }
@@ -2765,8 +3184,10 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*frame, TextFrame::ThoughtBubble);
-                assert_eq!(*t, BubbleTail::default_for(thought.bounds, true));
-                assert_ne!(*t, BubbleTail::default_for(thought.bounds, false));
+                assert!(t.tip.y > thought.bounds.y + thought.bounds.height);
+                // 思考气泡画圆点轨迹，不画三角。
+                let g = text_geometry(thought).unwrap();
+                assert!(!g.circles.is_empty());
             }
             other => panic!("expected thought bubble, got {other:?}"),
         }
@@ -2782,7 +3203,7 @@ mod tests {
     #[test]
     fn diamond_bubble_tail_handles_are_draggable() {
         let bounds = Rect::new(10.0, 10.0, 100.0, 50.0);
-        let tail = BubbleTail::default_for(bounds, false);
+        let tail = BubbleTail::default_for(bounds);
         let el = Element {
             id: 7,
             bounds,
@@ -2797,6 +3218,7 @@ mod tests {
                 corner_radius: DEFAULT_CORNER_RADIUS,
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
+                layout: Default::default(),
             },
             stroke_enabled: true,
             fill: None,
@@ -2807,20 +3229,20 @@ mod tests {
         assert_eq!(drag.id, el.id);
         assert_eq!(drag.kind, BubbleDragKind::TailTip);
         assert_eq!(drag.original, tail);
-        assert_eq!(
-            tail_drag_at(&el, tail.base1, 8.0).map(|d| d.kind),
-            Some(BubbleDragKind::TailBase1)
-        );
-        assert_eq!(
-            tail_drag_at(&el, tail.base2, 8.0).map(|d| d.kind),
-            Some(BubbleDragKind::TailBase2)
-        );
+        let handles = tail_handles(&el);
+        assert_eq!(handles.len(), 3);
+        for base in &handles[1..] {
+            assert_eq!(
+                tail_drag_at(&el, *base, 8.0).map(|d| d.kind),
+                Some(BubbleDragKind::TailBase)
+            );
+        }
     }
 
     #[test]
     fn stale_tail_with_no_frame_has_no_drag_handles() {
         let bounds = Rect::new(10.0, 10.0, 100.0, 50.0);
-        let tail = BubbleTail::default_for(bounds, false);
+        let tail = BubbleTail::default_for(bounds);
         let make = |frame| Element {
             id: 7,
             bounds,
@@ -2835,6 +3257,7 @@ mod tests {
                 corner_radius: DEFAULT_CORNER_RADIUS,
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
+                layout: Default::default(),
             },
             stroke_enabled: true,
             fill: None,
@@ -2843,7 +3266,7 @@ mod tests {
         };
         let stale = make(TextFrame::None);
         assert!(tail_drag_at(&stale, tail.tip, 8.0).is_none());
-        assert!(tail_drag_at(&stale, tail.base1, 8.0).is_none());
+        assert!(tail_handles(&stale).is_empty());
         assert!(!stale.hit_test(tail.tip));
         // Rect/Ellipse/Diamond bubble bodies legitimately carry tails.
         let framed = make(TextFrame::Diamond);
@@ -2898,6 +3321,7 @@ mod tests {
                 corner_radius: 8.0,
                 outline_width: 3.0,
                 outline_color: 0xFF00_0000,
+                layout: Default::default(),
             },
             stroke_enabled: true,
             fill: None,
@@ -2965,5 +3389,311 @@ mod tests {
             0x8000_0000
         );
         assert_ne!(text_argb(red, TextFrame::Rect, Some(red)), red);
+    }
+
+    // ---- Snow Shot 气泡生命周期（端口自 snow-draw-engine 的 speech_bubble_*_tests） ----
+
+    fn drag_bubble(s: &mut Session, from: Point, to: Point) -> u64 {
+        s.tool = Tool::SpeechBubble;
+        s.pointer_pressed(from);
+        s.pointer_moved(to);
+        match s.pointer_released() {
+            PressKind::EditText(id) => id,
+            other => panic!("expected EditText, got {other:?}"),
+        }
+    }
+
+    fn text_of(s: &Session, id: u64) -> Option<String> {
+        s.elements
+            .iter()
+            .find(|e| e.id == id)
+            .and_then(|e| match &e.shape {
+                Shape::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn bubble_creation_selects_it_and_requests_text_edit() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(130.0, 70.0));
+        assert_eq!(s.selected_id, Some(id));
+        assert!(s.start_text_edit(id));
+        assert_eq!(s.editing_id(), Some(id));
+    }
+
+    #[test]
+    fn committed_text_grows_body_from_top_left_and_undo_restores_empty_body() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(110.0, 50.0));
+        let created = s.elements.iter().find(|e| e.id == id).unwrap().clone();
+        let tip = visible_tail(&created).unwrap().tip;
+        assert!(s.start_text_edit(id));
+        let long = "一段很长的说明文字需要自动换行并且让主体长高";
+        s.update_text(id, long);
+        let live = s.elements.iter().find(|e| e.id == id).unwrap().clone();
+        assert_eq!(
+            (live.bounds.x, live.bounds.y),
+            (created.bounds.x, created.bounds.y)
+        );
+        assert!(
+            live.bounds.height > created.bounds.height,
+            "body must grow taller"
+        );
+        assert_eq!(
+            live.bounds.width, created.bounds.width,
+            "width stays, text wraps"
+        );
+        assert!(matches!(&live.shape, Shape::Text { layout, .. } if layout.lines.len() > 1));
+        assert_eq!(
+            visible_tail(&live).unwrap().tip,
+            tip,
+            "tip keeps its canvas position"
+        );
+        s.commit_text(id, long);
+        assert_eq!(text_of(&s, id).as_deref(), Some(long));
+        // 撤销文字提交：回到没有文字的主体（Snow Shot 同款），再撤销才删掉气泡。
+        assert!(s.undo());
+        let back = s.elements.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(text_of(&s, id).as_deref(), Some(""));
+        assert_eq!(back.bounds, created.bounds);
+        assert!(s.undo());
+        assert!(s.elements.is_empty());
+    }
+
+    #[test]
+    fn deleting_text_never_shrinks_below_the_dragged_body() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(0.0, 0.0), pt(200.0, 120.0));
+        let created = s.elements[0].bounds;
+        s.start_text_edit(id);
+        s.update_text(
+            id,
+            "很多很多很多很多很多很多很多很多很多很多很多很多很多很多字",
+        );
+        s.update_text(id, "短");
+        assert_eq!(s.elements[0].bounds, created);
+    }
+
+    #[test]
+    fn empty_commit_keeps_the_bubble_but_removes_emptied_plain_text() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(110.0, 60.0));
+        s.start_text_edit(id);
+        s.commit_text(id, "   ");
+        assert_eq!(s.elements.len(), 1, "empty commit keeps the bubble body");
+
+        s.add_text(pt(300.0, 300.0), "plain");
+        let plain = s.elements.last().unwrap().id;
+        s.set_text(plain, "");
+        assert!(s.elements.iter().all(|e| e.id != plain));
+        assert!(s.undo());
+        assert_eq!(text_of(&s, plain).as_deref(), Some("plain"));
+    }
+
+    #[test]
+    fn discarding_an_edit_restores_the_element_and_drops_new_text() {
+        let mut s = Session::new();
+        s.add_text(pt(10.0, 10.0), "keep");
+        let id = s.elements[0].id;
+        let before = s.elements[0].clone();
+        s.start_text_edit(id);
+        s.update_text(id, "changed and longer");
+        s.discard_text(id);
+        assert_eq!(s.elements[0], before);
+
+        let fresh = s.start_text_at(pt(100.0, 100.0));
+        s.update_text(fresh, "typing");
+        assert_eq!(s.elements.len(), 2);
+        s.discard_text(fresh);
+        assert_eq!(s.elements.len(), 1);
+        assert!(!s.history.can_redo());
+    }
+
+    #[test]
+    fn tail_handles_only_on_the_selected_bubble() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(110.0, 60.0));
+        let tip = visible_tail(&s.elements[0]).unwrap().tip;
+        s.selected_id = None;
+        s.tool = Tool::Select;
+        s.pointer_pressed(tip);
+        assert!(
+            s.bubble_drag.is_none(),
+            "unselected bubble exposes no handles"
+        );
+        s.pointer_released();
+        s.selected_id = Some(id);
+        s.pointer_pressed(tip);
+        assert_eq!(s.bubble_drag.map(|d| d.kind), Some(BubbleDragKind::TailTip));
+        s.pointer_released();
+    }
+
+    #[test]
+    fn base_drag_updates_width_and_undo_restores_it() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(170.0, 90.0));
+        s.tool = Tool::Select;
+        s.selected_id = Some(id);
+        let el = s.elements[0].clone();
+        let before = *visible_tail(&el).unwrap();
+        let [b1, b2] = text_geometry(&el).unwrap().bases.unwrap();
+        // 把基部沿底边往外拉：宽度变大。
+        let outward = if b1.x < b2.x {
+            pt(b1.x - 20.0, b1.y)
+        } else {
+            pt(b1.x + 20.0, b1.y)
+        };
+        s.pointer_pressed(b1);
+        assert_eq!(
+            s.bubble_drag.map(|d| d.kind),
+            Some(BubbleDragKind::TailBase)
+        );
+        s.pointer_moved(outward);
+        s.pointer_released();
+        let after = *visible_tail(&s.elements[0]).unwrap();
+        assert!(
+            after.base_width > before.base_width,
+            "{after:?} vs {before:?}"
+        );
+        assert_eq!(after.tip, before.tip);
+        assert!(s.undo());
+        assert_eq!(*visible_tail(&s.elements[0]).unwrap(), before);
+    }
+
+    #[test]
+    fn tip_dragged_into_the_body_is_ignored() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(110.0, 60.0));
+        s.tool = Tool::Select;
+        s.selected_id = Some(id);
+        let tip = visible_tail(&s.elements[0]).unwrap().tip;
+        s.pointer_pressed(tip);
+        s.pointer_moved(pt(60.0, 35.0));
+        s.pointer_released();
+        assert_eq!(visible_tail(&s.elements[0]).unwrap().tip, tip);
+    }
+
+    #[test]
+    fn bubble_tool_click_selects_bubble_and_restyles_it() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(110.0, 60.0));
+        s.selected_id = None;
+        let count = s.elements.len();
+        // 气泡工具单击已有气泡：选中，不新建。
+        s.pointer_pressed(pt(60.0, 35.0));
+        assert_eq!(s.pointer_released(), PressKind::Capture);
+        assert_eq!(s.selected_id, Some(id));
+        assert_eq!(s.elements.len(), count);
+        // 改形状 / 填充 / 颜色都作用于选中的气泡。
+        s.bubble_body = TextFrame::Ellipse;
+        s.restyle_selected(false);
+        s.fill_enabled = true;
+        s.restyle_selected(false);
+        s.set_stroke_color(0xFF00_AA00);
+        let el = s.elements.iter().find(|e| e.id == id).unwrap();
+        assert!(matches!(
+            &el.shape,
+            Shape::Text {
+                frame: TextFrame::Ellipse,
+                ..
+            }
+        ));
+        assert!(el.fill.is_some());
+        assert_eq!(el.stroke & 0x00FF_FFFF, 0x00_AA00);
+        // 每次改样式各一条撤销。
+        assert!(s.undo());
+        assert!(s.undo());
+        assert!(s.undo());
+        let el = s.elements.iter().find(|e| e.id == id).unwrap();
+        assert!(matches!(
+            &el.shape,
+            Shape::Text {
+                frame: TextFrame::Rect,
+                ..
+            }
+        ));
+        assert!(el.fill.is_none());
+    }
+
+    #[test]
+    fn slider_restyle_coalesces_into_one_undo_step() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(110.0, 60.0));
+        s.tool = Tool::Select;
+        s.selected_id = Some(id);
+        let original = s.elements[0].stroke_width;
+        for w in [3.0, 4.0, 5.0, 6.0] {
+            s.set_stroke_width(w);
+        }
+        assert_eq!(s.elements[0].stroke_width, 6.0);
+        assert!(s.undo());
+        assert_eq!(s.elements[0].stroke_width, original);
+        assert_eq!(s.elements.len(), 1);
+    }
+
+    #[test]
+    fn restyle_does_not_touch_selection_under_drawing_tools() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(110.0, 60.0));
+        s.selected_id = Some(id);
+        s.tool = Tool::Rect;
+        let before = s.elements[0].clone();
+        s.set_stroke_width(9.0);
+        assert_eq!(s.elements[0], before);
+    }
+
+    #[test]
+    fn second_click_on_selected_text_reedits_it() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(110.0, 60.0));
+        s.tool = Tool::Select;
+        s.selected_id = None;
+        s.pointer_pressed(pt(60.0, 35.0));
+        assert_eq!(
+            s.pointer_released(),
+            PressKind::Capture,
+            "first click selects"
+        );
+        s.pointer_pressed(pt(60.0, 35.0));
+        assert_eq!(
+            s.pointer_released(),
+            PressKind::EditText(id),
+            "second click edits"
+        );
+        // 拖动不算重新编辑。
+        s.pointer_pressed(pt(60.0, 35.0));
+        s.pointer_moved(pt(90.0, 50.0));
+        assert_eq!(s.pointer_released(), PressKind::Capture);
+    }
+
+    #[test]
+    fn text_tool_click_on_existing_text_reedits_instead_of_stacking() {
+        let mut s = Session::new();
+        s.add_text(pt(10.0, 10.0), "hello");
+        let id = s.elements[0].id;
+        s.tool = Tool::Text;
+        assert_eq!(s.pointer_pressed(pt(14.0, 14.0)), PressKind::EditText(id));
+        assert_eq!(s.pointer_pressed(pt(400.0, 400.0)), PressKind::RequestText);
+    }
+
+    #[test]
+    fn plain_text_wraps_only_on_newlines_and_framed_text_is_centred() {
+        let mut s = Session::new();
+        s.add_text(pt(0.0, 0.0), "第一行\n第二行");
+        let el = &s.elements[0];
+        let p = text_placement(el).unwrap();
+        assert_eq!(p.lines.len(), 2);
+        assert!(p.centered.is_none());
+        assert_eq!(p.lines[0].1, 0.0);
+
+        s.text_frame = TextFrame::Ellipse;
+        s.add_text(pt(100.0, 100.0), "居中");
+        let el = s.elements.last().unwrap();
+        let p = text_placement(el).unwrap();
+        let (left, width) = p.centered.unwrap();
+        assert!((p.lines[0].1 - (left + width / 2.0)).abs() < 1e-9);
+        let c = el.bounds.x + el.bounds.width / 2.0;
+        assert!((p.lines[0].1 - c).abs() < 1e-6);
     }
 }

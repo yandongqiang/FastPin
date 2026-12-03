@@ -79,15 +79,6 @@ impl Default for GpuLifecycleState {
 }
 
 impl GpuLifecycleState {
-    pub fn generation(self) -> u64 {
-        match self {
-            GpuLifecycleState::Ready { generation }
-            | GpuLifecycleState::Lost { generation, .. }
-            | GpuLifecycleState::Resetting { generation }
-            | GpuLifecycleState::Recreated { generation } => generation,
-        }
-    }
-
     /// A resource stamped with `generation` may be used.
     pub fn is_usable(self, generation: u64) -> bool {
         match self {
@@ -107,15 +98,6 @@ impl GpuLifecycleState {
             self,
             GpuLifecycleState::Ready { .. } | GpuLifecycleState::Recreated { .. }
         )
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            GpuLifecycleState::Ready { .. } => "ready",
-            GpuLifecycleState::Lost { .. } => "lost",
-            GpuLifecycleState::Resetting { .. } => "resetting",
-            GpuLifecycleState::Recreated { .. } => "recreated",
-        }
     }
 }
 
@@ -177,10 +159,12 @@ impl GpuLifecycle {
         self.generation
     }
 
+    #[cfg(test)]
     pub fn reset_count(&self) -> u32 {
         self.resets
     }
 
+    #[cfg(test)]
     pub fn recovery_failures(&self) -> u32 {
         self.recovery_failures
     }
@@ -286,10 +270,6 @@ impl GpuLifecycle {
     pub fn accepts_new_work(&self) -> bool {
         self.state.accepts_new_work()
     }
-
-    pub fn is_resetting(&self) -> bool {
-        matches!(self.state, GpuLifecycleState::Resetting { .. })
-    }
 }
 
 /// Should the overlay rebuild and re-publish its DComp freeze visual?
@@ -356,10 +336,6 @@ pub fn is_usable(generation: u64) -> bool {
 
 pub fn accepts_new_work() -> bool {
     lock().accepts_new_work()
-}
-
-pub fn is_resetting() -> bool {
-    lock().is_resetting()
 }
 
 /// Classifies and records a device loss from a failed GPU call. Returns true

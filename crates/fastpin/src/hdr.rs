@@ -8,16 +8,19 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE
 pub const REFERENCE_WHITE_NITS: f32 = 80.0;
 
 /// Scale scene-referred scRGB (1.0 = 80 nits) so SDR white maps to 1.0.
+#[cfg(test)]
 pub fn white_level_adjust(sample: f32, input_nits: f32, output_nits: f32) -> f32 {
     let out = output_nits.max(1.0);
     sample * (input_nits / out)
 }
 
+#[cfg(test)]
 pub fn tonemap_linear(scrgb: f32, sdr_white_nits: f32) -> f32 {
     white_level_adjust(scrgb, REFERENCE_WHITE_NITS, sdr_white_nits)
 }
 
 /// C# SrgbOETFShader: step at 0.0031308, 1.055 * x^(1/2.4) - 0.055 else * 12.92.
+#[cfg(test)]
 pub fn srgb_oetf(linear: f32) -> f32 {
     let x = linear.abs();
     if x <= 0.0031308 {
@@ -28,6 +31,7 @@ pub fn srgb_oetf(linear: f32) -> f32 {
     }
 }
 
+#[cfg(test)]
 pub fn tonemap_srgb8(scrgb: f32, sdr_white_nits: f32) -> u8 {
     let v = srgb_oetf(tonemap_linear(scrgb, sdr_white_nits)).clamp(0.0, 1.0);
     (v * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8

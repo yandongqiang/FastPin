@@ -198,6 +198,7 @@ impl ImageBudget {
         max_bytes: MAX_BYTES,
     };
 
+    #[cfg(test)]
     pub const fn new(max_width: u64, max_height: u64, max_pixels: u64, max_bytes: u64) -> Self {
         ImageBudget {
             max_width,
@@ -344,16 +345,6 @@ impl ImageBudget {
         out.resize(bytes, 0);
         Ok(out)
     }
-
-    /// Fallibly grows `buf` by `extra` bytes, keeping its contents. Used by
-    /// the stitcher before `extend_from_slice`, which would otherwise abort on
-    /// an infallible reallocation.
-    pub fn try_grow(&self, buf: &mut Vec<u8>, extra: usize) -> Result<(), BudgetError> {
-        buf.try_reserve(extra)
-            .map_err(|_| BudgetError::AllocFailed {
-                bytes: buf.len().saturating_add(extra) as u64,
-            })
-    }
 }
 
 /// The budget every production path uses.
@@ -383,6 +374,7 @@ impl Drop for MemoryPermit {
 }
 
 /// Bytes currently reserved by long-lived image buffers. For diagnostics.
+#[cfg(test)]
 pub fn live_bytes() -> u64 {
     LIVE_BYTES.load(Ordering::Relaxed)
 }

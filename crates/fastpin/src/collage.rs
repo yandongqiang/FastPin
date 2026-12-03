@@ -65,6 +65,7 @@ pub enum StitchingMethod {
 
 /// Template types for TemplateBased stitching.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum TemplateType {
     TwoImages,
     ThreeImages,
@@ -195,23 +196,17 @@ pub struct RectPx {
     pub height: u32,
 }
 
-impl RectPx {
-    pub fn is_empty(&self) -> bool {
-        self.width == 0 || self.height == 0
-    }
-}
+impl RectPx {}
 
 /// An item in the collage: an image with optional transform and label.
 #[derive(Clone, Debug)]
 pub struct CollageItem {
     pub id: u64,
-    pub label: String,
     pub width: u32,
     pub height: u32,
     /// Optional user transform (rotation/flip). For now we only track
     /// 90° rotations and horizontal flips as they affect dimensions.
     pub rotation: i8, // 0, 1, 2, 3 (×90° clockwise)
-    pub flipped_h: bool,
 }
 
 impl CollageItem {
@@ -290,6 +285,7 @@ pub struct PdfComposedPage {
 }
 
 impl PdfComposedPage {
+    #[cfg(test)]
     pub fn is_valid(&self) -> bool {
         self.page_mm.0 > 0.0
             && self.page_mm.1 > 0.0
@@ -788,14 +784,12 @@ pub fn calculate_collage_layout(
 mod tests {
     use super::*;
 
-    fn item(id: u64, w: u32, h: u32, label: &str) -> CollageItem {
+    fn item(id: u64, w: u32, h: u32, _label: &str) -> CollageItem {
         CollageItem {
             id,
-            label: label.into(),
             width: w,
             height: h,
             rotation: 0,
-            flipped_h: false,
         }
     }
 

@@ -5,17 +5,15 @@
 //! 的 `Input` 覆盖在单元格上。所有编辑原语都直接调用 `crate::table` 的纯逻辑，
 //! 每次修改前克隆当前文档压入撤销栈（上限 100 步）。
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     actions, canvas, div, point, prelude::*, px, size, App, BorderStyle, Bounds, Context,
     CursorStyle, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, SharedString, Stateful, Window,
-    WindowBounds, WindowHandle, WindowOptions,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
@@ -46,18 +44,10 @@ fn repeated_click_cell(
     let dy = (f32::from(position.y) - f32::from(at_position.y)).abs();
     (dx <= DOUBLE_CLICK_SLOP && dy <= DOUBLE_CLICK_SLOP).then_some(cell)
 }
-/// 窗口里除表格外的高度：标题栏（gpui-component `TITLE_BAR_HEIGHT`）+ 工具栏 +
-/// 状态栏 + 表格容器的上下内边距。
-const CHROME_H: f32 = 34.0 + 46.0 + 38.0 + 32.0;
-/// 表格容器的左右内边距 + 边框 / 滚动条余量。
-const CHROME_W: f32 = 32.0 + 12.0;
-const MIN_WINDOW_W: f32 = 760.0;
-const MIN_WINDOW_H: f32 = 420.0;
 
 actions!(
     table_window,
     [
-        CloseTable,
         TableMerge,
         TableSplit,
         TableUndo,
@@ -78,101 +68,11 @@ actions!(
 );
 
 thread_local! {
-    static TABLE_WINDOWS: RefCell<Vec<(u64, WindowHandle<TableWindowView>)>> =
-        const { RefCell::new(Vec::new()) };
     static KEYS_BOUND: Cell<bool> = const { Cell::new(false) };
 }
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// 按表格行列数估算窗口大小：刚好放下表格时窗口不出现滚动条，大表格则封顶，
-/// 由表格区域自己滚动。上限同时避开任务栏与屏幕边缘。
-fn preferred_window_size(doc: &TableDoc, screen: Option<gpui::Size<Pixels>>) -> gpui::Size<Pixels> {
-    // 留出窗口边框与屏幕边距；没有屏幕信息时用 1440×1000 兜底。
-    let width_cap = screen
-        .map(|s| f32::from(s.width) - 80.0)
-        .unwrap_or(1440.0)
-        .clamp(MIN_WINDOW_W, 1440.0);
-    let height_cap = screen
-        .map(|s| f32::from(s.height) - 120.0)
-        .unwrap_or(1000.0)
-        .clamp(MIN_WINDOW_H, 1000.0);
-
-    let grid_w = doc.cols() as f32 * CELL_W + CHROME_W;
-    let grid_h = doc.rows() as f32 * ROW_H + CHROME_H;
-    size(
-        px(grid_w.max(MIN_WINDOW_W).min(width_cap)),
-        px(grid_h.max(MIN_WINDOW_H).min(height_cap)),
-    )
-}
-
-/// 打开（或激活）表格编辑窗口。识别完成后的入口。
-pub fn show_table_window(doc: TableDoc, cx: &mut App) {
-    bind_keys(cx);
-    prune_closed(cx);
-    let wanted = preferred_window_size(&doc, cx.primary_display().map(|d| d.visible_bounds().size));
-
-    // 已经有一个编辑窗口时直接载入新的识别结果并调整大小，避免结果被丢掉。
-    if let Some(handle) = TABLE_WINDOWS.with(|slot| slot.borrow().last().map(|(_, handle)| *handle))
-    {
-        let updated = handle
-            .update(cx, |view, window, cx| {
-                view.replace_doc(doc.clone(), cx);
-                window.resize(wanted);
-                window.activate_window();
-                window.focus(&view.focus_handle, cx);
-            })
-            .is_ok();
-        if updated {
-            return;
-        }
-        // 句柄已失效：上面已经清理过，继续走新建流程。
-        prune_closed(cx);
-    }
-
-    let bounds = Bounds::centered(None, wanted, cx);
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let opened = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            focus: true,
-            show: true,
-            is_movable: true,
-            is_resizable: true,
-            is_minimizable: true,
-            window_min_size: Some(size(px(MIN_WINDOW_W), px(MIN_WINDOW_H))),
-            ..gpui_kit::component::TitleBar::window_options()
-        },
-        |window, cx| {
-            let input = cx.new(|cx| InputState::new(window, cx));
-            cx.new(|cx| TableWindowView::new(cx, doc, input))
-        },
-    );
-    let handle = match opened {
-        Ok(h) => h,
-        Err(e) => {
-            crate::perf::log_app(&format!("table window failed: {e}"));
-            return;
-        }
-    };
-    if handle
-        .update(cx, |view, window, cx| {
-            // 识别是从截图覆盖层发起的：新建的编辑器必须显式置前，否则仍停留
-            // 在截图会话的窗口上，看起来像「没有跳转」。
-            window.activate_window();
-            window.focus(&view.focus_handle, cx);
-            window.on_window_should_close(cx, move |_, cx| {
-                forget(id);
-                cx.refresh_windows();
-                true
-            });
-        })
-        .is_err()
-    {
-        return;
-    }
-    TABLE_WINDOWS.with(|slot| slot.borrow_mut().push((id, handle)));
-}
-
+/// 表格编辑器的快捷键（`KEY_CONTEXT` 内生效，优先于识别结果窗口的同名键）。
+/// Esc 不在这里绑：内嵌时交给识别结果窗口的 `CloseRecognition`，走它的关闭清理。
 fn bind_keys(cx: &mut App) {
     if KEYS_BOUND.get() {
         return;
@@ -180,7 +80,6 @@ fn bind_keys(cx: &mut App) {
     KEYS_BOUND.set(true);
     let context = Some(KEY_CONTEXT);
     cx.bind_keys(vec![
-        KeyBinding::new("escape", CloseTable, context),
         KeyBinding::new("ctrl-m", TableMerge, context),
         KeyBinding::new("ctrl-shift-m", TableSplit, context),
         KeyBinding::new("ctrl-z", TableUndo, context),
@@ -200,17 +99,6 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("left", TableMoveLeft, context),
         KeyBinding::new("right", TableMoveRight, context),
     ]);
-}
-
-fn prune_closed(cx: &mut App) {
-    TABLE_WINDOWS.with(|slot| {
-        slot.borrow_mut()
-            .retain(|(_, handle)| handle.update(cx, |_, _, _| ()).is_ok());
-    });
-}
-
-fn forget(id: u64) {
-    TABLE_WINDOWS.with(|slot| slot.borrow_mut().retain(|(open, _)| *open != id));
 }
 
 #[derive(Clone, Copy)]
@@ -248,13 +136,10 @@ pub struct TableWindowView {
 }
 
 impl TableWindowView {
-    fn new(cx: &mut Context<Self>, doc: TableDoc, input: Entity<InputState>) -> Self {
-        Self::build(cx, doc, input, false)
-    }
-
     /// 识别结果窗口内嵌的表格编辑器：状态与编辑逻辑与独立窗口完全一致，
     /// 只是不画标题栏、工具栏放在表格下方。
     pub fn new_embedded(cx: &mut Context<Self>, doc: TableDoc, input: Entity<InputState>) -> Self {
+        bind_keys(cx);
         Self::build(cx, doc, input, true)
     }
 
@@ -354,10 +239,11 @@ impl TableWindowView {
         if self.doc.is_empty() {
             return;
         }
-        let (top, left) = self
-            .selection
-            .map(|r| (r.top as i32, r.left as i32))
-            .unwrap_or((0, 0));
+        // 还没有选区时，第一下方向键先选中左上角，而不是直接跳到第二格。
+        let Some((top, left)) = self.selection.map(|r| (r.top as i32, r.left as i32)) else {
+            self.select_cell(0, 0, cx);
+            return;
+        };
         let row = (top + dr).clamp(0, self.doc.rows() as i32 - 1) as usize;
         let col = (left + dc).clamp(0, self.doc.cols() as i32 - 1) as usize;
         self.select_cell(row, col, cx);
@@ -585,10 +471,6 @@ impl TableWindowView {
     }
 
     // ---- Action 处理 ------------------------------------------------------
-
-    fn on_close(&mut self, _: &CloseTable, window: &mut Window, _cx: &mut Context<Self>) {
-        window.remove_window();
-    }
 
     fn on_merge(&mut self, _: &TableMerge, _window: &mut Window, cx: &mut Context<Self>) {
         self.merge(cx);
@@ -868,16 +750,7 @@ impl TableWindowView {
             .child(tool_button("table-csv", "保存 CSV", true).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.save_csv(cx)),
-            ))
-            // 内嵌时由识别结果窗口负责关闭，避免出现两个「关闭」。
-            .when(!self.embedded, |row| {
-                row.child(tool_separator()).child(
-                    tool_button("table-close", "关闭", true).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| this.on_close(&CloseTable, window, cx)),
-                    ),
-                )
-            });
+            ));
         row
     }
 
@@ -1190,7 +1063,6 @@ impl Render for TableWindowView {
             .text_color(theme::primary_fg())
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::on_close))
             .on_action(cx.listener(Self::on_merge))
             .on_action(cx.listener(Self::on_split))
             .on_action(cx.listener(Self::on_undo))
@@ -1264,19 +1136,6 @@ fn menu_item(id: &'static str, label: &'static str) -> Stateful<gpui::Div> {
 mod tests {
     use super::*;
 
-    fn doc(rows: usize, cols: usize) -> TableDoc {
-        let tsv = (0..rows)
-            .map(|r| {
-                (0..cols)
-                    .map(|c| format!("{r}{c}"))
-                    .collect::<Vec<_>>()
-                    .join("\t")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        table::from_tsv(&tsv).unwrap()
-    }
-
     #[test]
     fn second_click_near_the_first_one_edits_the_original_cell() {
         let now = Instant::now();
@@ -1300,32 +1159,5 @@ mod tests {
             repeated_click_cell(Some((origin, (2, 3), stale.unwrap())), origin, now),
             None
         );
-    }
-
-    #[test]
-    fn window_size_follows_the_table_and_caps_at_the_screen() {
-        let small = preferred_window_size(&doc(2, 2), None);
-        assert_eq!(
-            small,
-            size(px(MIN_WINDOW_W), px(MIN_WINDOW_H)),
-            "small tables use the minimum window"
-        );
-
-        let wide = preferred_window_size(&doc(2, 8), None);
-        assert!(
-            f32::from(wide.width) > f32::from(small.width),
-            "more columns make the window wider"
-        );
-
-        let taller = preferred_window_size(&doc(20, 2), None);
-        assert!(
-            f32::from(taller.height) > f32::from(small.height),
-            "more rows make the window taller"
-        );
-
-        let huge = preferred_window_size(&doc(200, 40), Some(size(px(1920.), px(1080.))));
-        assert!(f32::from(huge.width) <= 1440.0);
-        assert!(f32::from(huge.height) <= 1000.0);
-        assert!(f32::from(huge.height) <= 1080.0 - 120.0);
     }
 }

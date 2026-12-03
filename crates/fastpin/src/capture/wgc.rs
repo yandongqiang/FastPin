@@ -208,10 +208,6 @@ pub fn start_live(
 }
 
 impl WgcLive {
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
     /// Polls for the first frame, only used right after `start_live`.
     pub fn wait_first(&self, timeout: Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;

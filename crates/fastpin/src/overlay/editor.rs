@@ -63,8 +63,10 @@ pub enum LineStyle {
 }
 
 impl LineStyle {
+    #[cfg(test)]
     pub const ALL: [Self; 3] = [Self::Solid, Self::Dashed, Self::Cloud];
 
+    #[cfg(test)]
     pub fn id(self) -> &'static str {
         match self {
             Self::Solid => super::toolbar::LINE_SOLID,
@@ -81,14 +83,6 @@ impl LineStyle {
             _ => return None,
         })
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Solid => "实线",
-            Self::Dashed => "虚线",
-            Self::Cloud => "云线",
-        }
-    }
 }
 
 /// Which ends of an arrow carry a head.
@@ -102,8 +96,10 @@ pub enum ArrowEnds {
 }
 
 impl ArrowEnds {
+    #[cfg(test)]
     pub const ALL: [Self; 4] = [Self::Start, Self::End, Self::Both, Self::Neither];
 
+    #[cfg(test)]
     pub fn id(self) -> &'static str {
         match self {
             Self::Start => super::toolbar::PROP_ARROW_START,
@@ -130,15 +126,6 @@ impl ArrowEnds {
     pub fn has_end(self) -> bool {
         matches!(self, Self::End | Self::Both)
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Start => "起点箭头",
-            Self::End => "终点箭头",
-            Self::Both => "两端箭头",
-            Self::Neither => "无箭头",
-        }
-    }
 }
 
 /// Arrow head shape. `Filled` is the existing QQ-style solid wedge; `Open`
@@ -152,8 +139,10 @@ pub enum ArrowHead {
 }
 
 impl ArrowHead {
+    #[cfg(test)]
     pub const ALL: [Self; 3] = [Self::Filled, Self::Open, Self::Bar];
 
+    #[cfg(test)]
     pub fn id(self) -> &'static str {
         match self {
             Self::Filled => super::toolbar::PROP_HEAD_FILLED,
@@ -170,14 +159,6 @@ impl ArrowHead {
             _ => return None,
         })
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Filled => "实心箭头",
-            Self::Open => "开口箭头",
-            Self::Bar => "线条箭头",
-        }
-    }
 }
 
 /// Bubble appearance of the number tool: a filled disc, a ring, or a square.
@@ -190,16 +171,6 @@ pub enum BadgeStyle {
 }
 
 impl BadgeStyle {
-    pub const ALL: [Self; 3] = [Self::Filled, Self::Hollow, Self::Square];
-
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Filled => super::toolbar::PROP_BADGE_FILLED,
-            Self::Hollow => super::toolbar::PROP_BADGE_HOLLOW,
-            Self::Square => super::toolbar::PROP_BADGE_SQUARE,
-        }
-    }
-
     pub fn from_id(id: &str) -> Option<Self> {
         Some(match id {
             super::toolbar::PROP_BADGE_FILLED => Self::Filled,
@@ -207,14 +178,6 @@ impl BadgeStyle {
             super::toolbar::PROP_BADGE_SQUARE => Self::Square,
             _ => return None,
         })
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Filled => "实心圆",
-            Self::Hollow => "空心圆",
-            Self::Square => "方形",
-        }
     }
 }
 
@@ -241,6 +204,18 @@ pub enum TextFrame {
 }
 
 impl TextFrame {
+    #[cfg(test)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "无边框",
+            Self::Rect => "矩形边框",
+            Self::Ellipse => "椭圆边框",
+            Self::Diamond => "菱形边框",
+            Self::ThoughtBubble => "云朵气泡",
+        }
+    }
+
+    #[cfg(test)]
     pub const ALL: [Self; 5] = [
         Self::None,
         Self::Rect,
@@ -287,16 +262,6 @@ impl TextFrame {
             super::toolbar::PROP_TEXT_THOUGHT => Self::ThoughtBubble,
             _ => return None,
         })
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::None => "无边框",
-            Self::Rect => "矩形边框",
-            Self::Ellipse => "椭圆边框",
-            Self::Diamond => "菱形边框",
-            Self::ThoughtBubble => "云朵气泡",
-        }
     }
 }
 
@@ -1007,12 +972,6 @@ impl Tool {
     /// inline there.
     pub fn is_arrow(self) -> bool {
         matches!(self, Tool::Arrow | Tool::PolylineArrow | Tool::CurveArrow)
-    }
-
-    /// Tools that drag out a draft on press-move-release and commit on release
-    /// via the shared tiny-discard check. The eraser deletes on click instead.
-    pub fn is_drawing(self) -> bool {
-        !matches!(self, Tool::Select | Tool::Eraser | Tool::Text)
     }
 }
 
@@ -1879,6 +1838,7 @@ impl Session {
     }
 
     /// 把文字直接写进已有元素（等价于一次编辑 + 提交）。
+    #[cfg(test)]
     pub fn set_text(&mut self, id: u64, text: &str) {
         if self.start_text_edit(id) {
             self.commit_text(id, text);
@@ -2182,18 +2142,18 @@ impl FilledArrow {
     }
 
     // Exercised by the geometry tests below; nothing in the UI asks yet.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn neck_width(self) -> f64 {
         dist(self.neck_left, self.neck_right)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn head_width(self) -> f64 {
         dist(self.left, self.right)
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn dist(a: Point, b: Point) -> f64 {
     let dx = a.x - b.x;
     let dy = a.y - b.y;

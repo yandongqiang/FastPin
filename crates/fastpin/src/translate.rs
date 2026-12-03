@@ -45,7 +45,6 @@ pub struct CloudApiConfig {
     pub target_language: String,
     pub prompt: String,
     pub timeout_seconds: u32,
-    pub allow_insecure_http: bool,
     pub key: String,
 }
 
@@ -105,7 +104,6 @@ pub fn resolve_cloud_api(api_id: &str) -> Result<CloudApiConfig> {
         target_language: api.target_language.clone(),
         prompt: api.prompt.clone(),
         timeout_seconds: api.timeout_seconds,
-        allow_insecure_http: api.allow_insecure_http,
         key,
     })
 }
@@ -245,26 +243,6 @@ pub fn is_insecure_http(base_url: &str) -> bool {
     // 解析失败时 post_json 同样会失败，不会真的发出请求；这里保守兜底为
     // true，宁可多提示一次也不能把可疑地址当成安全的 HTTPS 放行。
     true
-}
-
-/// The vault entry is optional: local gateways commonly take no key.
-pub fn api_key() -> Result<String> {
-    let vault = PasswordVault::new()?;
-    let Ok(cred) = vault.Retrieve(
-        &HSTRING::from(VAULT_RESOURCE),
-        &HSTRING::from(VAULT_ACCOUNT),
-    ) else {
-        return Ok(String::new());
-    };
-    cred.RetrievePassword()?;
-    Ok(cred.Password()?.to_string())
-}
-
-/// Replaces the stored key. An empty value removes the entry rather than
-/// storing a blank one, so `api_key` keeps reporting "no key" the same way it
-/// does before the user ever opens the settings window.
-pub fn set_api_key(key: &str) -> Result<()> {
-    set_api_key_in(VAULT_RESOURCE, key)
 }
 
 /// Shared vault writer: backs up the old credential before removing it and
@@ -784,7 +762,6 @@ mod tests {
             target_language: "zh-CN".into(),
             prompt: String::new(),
             timeout_seconds: 30,
-            allow_insecure_http: false,
             key: String::new(),
         };
         let image = "data:image/png;base64,AA==".to_string();

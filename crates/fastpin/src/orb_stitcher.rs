@@ -107,6 +107,7 @@ pub struct OrbFrameResult {
     /// Rows added to the canvas by this frame (0 when nothing was committed).
     pub growth: usize,
     /// Branch snow chose for this frame.
+    #[cfg(test)]
     pub branch: StitchBranch,
 }
 
@@ -320,6 +321,7 @@ impl OrbStitcher {
                 report: ScrollReport::default(),
                 accepted: false,
                 growth: 0,
+                #[cfg(test)]
                 branch: StitchBranch::NoMovement,
             }));
         };
@@ -382,27 +384,6 @@ impl OrbStitcher {
             .checked_bytes(w as u64, h as u64, 4)
             .map_err(StitchError::Budget)?;
         Ok((bgra, w as u32, h as u32))
-    }
-
-    /// Copies rows from the canvas into a BGRA buffer (screen space).
-    pub fn copy_rows(
-        &self,
-        top: usize,
-        rows: usize,
-        destination: &mut [u8],
-    ) -> Result<(), StitchError> {
-        // Snow's copy_rows is vertical-axis only; for horizontal sessions the
-        // caller uses finish() instead.
-        if self.axis != Axis::Vertical {
-            return Err(StitchError::InvalidFrame {
-                width: 0,
-                height: 0,
-                rows: 0,
-            });
-        }
-        self.inner
-            .copy_rows(top as u32, rows as u32, destination)
-            .map_err(map_snow_error)
     }
 
     /// Screen-space preview geometry for a given target width: the downsample
@@ -479,6 +460,7 @@ impl OrbStitcher {
     /// Snow's `render_scaled_axis` downsamples straight from the tiled canvas,
     /// so this never materializes the full (possibly 16384px tall) image.
     /// `None` is returned before the first frame established a canvas.
+    #[cfg(test)]
     pub fn preview_snapshot(
         &self,
         target_width: u32,
@@ -690,11 +672,6 @@ impl OrbStitcher {
             reset: false,
         }))
     }
-
-    /// Snapshot stats, for the worker's `FrameResult.stats` field.
-    pub fn stats(&self) -> StitchStats {
-        self.stats
-    }
 }
 
 /// Maps a snow decision into the FastPin `ScrollReport` shape the verdict
@@ -716,6 +693,7 @@ fn map_decision(decision: &StitchDecision) -> OrbFrameResult {
                     report,
                     accepted: true,
                     growth,
+                    #[cfg(test)]
                     branch,
                 };
             }
@@ -756,6 +734,7 @@ fn map_decision(decision: &StitchDecision) -> OrbFrameResult {
         report,
         accepted: false,
         growth: 0,
+        #[cfg(test)]
         branch,
     }
 }

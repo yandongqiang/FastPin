@@ -370,7 +370,6 @@ fn blit_image(
 #[derive(Clone)]
 struct PdfImage {
     id: u64,
-    label: String,
     pixels: Arc<Vec<u8>>,
     width: u32,
     height: u32,
@@ -382,11 +381,9 @@ impl PdfImage {
     fn to_collage_item(&self) -> CollageItem {
         CollageItem {
             id: self.id,
-            label: self.label.clone(),
             width: self.width,
             height: self.height,
             rotation: self.rotation,
-            flipped_h: self.flipped_h,
         }
     }
 }
@@ -631,11 +628,9 @@ impl ImageEntry {
     fn to_collage_item(&self) -> CollageItem {
         CollageItem {
             id: self.id,
-            label: self.label.clone(),
             width: self.width,
             height: self.height,
             rotation: self.rotation,
-            flipped_h: self.flipped_h,
         }
     }
 }
@@ -1137,7 +1132,6 @@ impl CollageWindowView {
             .iter()
             .map(|e| PdfImage {
                 id: e.id,
-                label: e.label.clone(),
                 pixels: e.pixels.clone(),
                 width: e.width,
                 height: e.height,

@@ -9,7 +9,6 @@ pub use d3d::{drop_gpu_resources, texture_desc, Gpu, GpuShaders, RestoreGpu};
 pub use monitors::{
     dxgi_allowed, enumerate_monitors, foreground_covers_monitor, monitor_from_foreground,
     query_d3d_fullscreen_notification, query_monitor_exclusive, virtual_desktop, MonitorInfo,
-    VirtualDesktop,
 };
 pub use wgc::{start_live, WgcLive};
 

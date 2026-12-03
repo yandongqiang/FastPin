@@ -147,6 +147,7 @@ impl TableDoc {
     pub fn is_empty(&self) -> bool {
         self.rows() == 0 || self.cols() == 0
     }
+    #[cfg(test)]
     pub fn first_row_is_header(&self) -> bool {
         self.first_row_is_header
     }
@@ -345,24 +346,6 @@ impl TableDoc {
             self.slots[r][c].cell.text.clear();
         }
         true
-    }
-
-    /// 选区内的锚点坐标（去重，按行列顺序）。
-    pub fn anchors_in(&self, range: TableRange) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
-        if !range.is_valid() || self.is_empty() {
-            return out;
-        }
-        let bottom = range.bottom.min(self.rows() - 1);
-        let right = range.right.min(self.cols() - 1);
-        for r in range.top..=bottom {
-            for c in range.left..=right {
-                if self.is_anchor(r, c) {
-                    out.push((r, c));
-                }
-            }
-        }
-        out
     }
 }
 
@@ -808,45 +791,6 @@ pub fn to_html(doc: &TableDoc) -> String {
         out.push_str("</tr>\n");
     }
     out.push_str("</table>");
-    out
-}
-
-/// 导出为 Markdown 表格片段（合并单元格按锚点文本输出，非锚点留空）。
-/// 与 `to_tsv` 一样，合并格只在其左上角输出一次，便于在结果窗口里以纯文本查看。
-pub fn to_markdown(doc: &TableDoc) -> String {
-    if doc.is_empty() {
-        return String::new();
-    }
-    let escape = |text: &str| text.replace('|', "\\|").replace('\n', "<br>");
-    let mut out = String::new();
-    let mut row = |cells: &mut Vec<String>| {
-        out.push('|');
-        for cell in cells.drain(..) {
-            out.push(' ');
-            out.push_str(&cell);
-            out.push_str(" |");
-        }
-        out.push('\n');
-    };
-    let mut cells = Vec::with_capacity(doc.cols());
-    for r in 0..doc.rows() {
-        cells.clear();
-        for c in 0..doc.cols() {
-            cells.push(if doc.is_anchor(r, c) {
-                escape(doc.cell_text(r, c))
-            } else {
-                String::new()
-            });
-        }
-        row(&mut cells);
-        if r == 0 {
-            cells.clear();
-            for _ in 0..doc.cols() {
-                cells.push("---".to_string());
-            }
-            row(&mut cells);
-        }
-    }
     out
 }
 

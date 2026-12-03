@@ -214,18 +214,6 @@ pub fn are_adjacent(a: IRect, b: IRect, min_shared: i32) -> bool {
     (touch_x && shared_v >= min_shared) || (touch_y && shared_h >= min_shared)
 }
 
-/// Scales each edge coordinate about `anchor` independently. Two tiles that
-/// share an edge coordinate map it to the same rounded value, so a group
-/// zoomed this way stays gap-free; scaling origin+size would not.
-pub fn scale_edges(rect: IRect, anchor: (i32, i32), factor: f32) -> IRect {
-    let s = |v: i32, a: i32| a + ((v - a) as f32 * factor).round() as i32;
-    let left = s(rect.left, anchor.0);
-    let top = s(rect.top, anchor.1);
-    let right = s(rect.right, anchor.0).max(left + 1);
-    let bottom = s(rect.bottom, anchor.1).max(top + 1);
-    IRect::new(left, top, right, bottom)
-}
-
 /// Keep fractional edges between zoom steps; round only at the HWND boundary.
 pub fn zoom_rect(rect: Rect, anchor: (i32, i32), factor: f64) -> Rect {
     Rect::new(
@@ -260,6 +248,7 @@ pub struct TileImage<'a> {
 /// Largest canvas side `compose` will produce; matches the long-capture
 /// budget and the D3D texture limit the result may be shown with. Derived from
 /// the shared image budget so the two cannot drift apart.
+#[cfg(test)]
 pub const MAX_CANVAS_SIDE: i32 = crate::image_budget::MAX_SIDE as i32;
 
 /// Why a group could not be composited. The budget is the interesting case —
@@ -566,18 +555,6 @@ mod tests {
         assert!(!are_adjacent(a, IRect::new(101, 20, 150, 60), 16));
         assert!(!are_adjacent(a, IRect::new(100, 92, 150, 140), 16));
         assert!(!are_adjacent(a, IRect::new(90, 0, 150, 60), 16));
-    }
-
-    #[test]
-    fn scale_edges_keeps_shared_edges_shared() {
-        let a = IRect::new(0, 0, 33, 50);
-        let b = IRect::new(33, 0, 70, 50);
-        for f in [1.1f32, 1.0 / 1.1, 1.331, 0.75] {
-            let sa = scale_edges(a, (17, 5), f);
-            let sb = scale_edges(b, (17, 5), f);
-            assert_eq!(sa.right, sb.left, "factor {f}");
-            assert_eq!(sa.top, sb.top);
-        }
     }
 
     fn solid(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {

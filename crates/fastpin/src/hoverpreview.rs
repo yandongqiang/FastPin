@@ -35,6 +35,7 @@ pub struct RegionRequest {
 
 impl RegionRequest {
     /// Canvas rows in the request.
+    #[cfg(test)]
     pub fn rows(&self) -> u32 {
         self.bottom.saturating_sub(self.top)
     }
@@ -74,6 +75,7 @@ impl HoverPreview {
         self.reconcile();
     }
 
+    #[cfg(test)]
     pub fn enabled(&self) -> bool {
         self.enabled
     }
@@ -88,6 +90,7 @@ impl HoverPreview {
         self.reconcile();
     }
 
+    #[cfg(test)]
     pub fn cropping(&self) -> bool {
         self.cropping
     }

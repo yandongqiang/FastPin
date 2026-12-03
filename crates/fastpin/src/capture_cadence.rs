@@ -90,6 +90,7 @@ impl CaptureCadence {
     }
 
     /// Current target frame rate.
+    #[cfg(test)]
     pub fn target_fps(&self) -> u32 {
         self.target_fps
     }
@@ -102,6 +103,7 @@ impl CaptureCadence {
     }
 
     /// The stage currently limiting throughput (diagnostics only).
+    #[cfg(test)]
     pub fn limiting_stage(&self) -> LimitingStage {
         self.limiting
     }

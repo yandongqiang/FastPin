@@ -137,12 +137,6 @@ pub fn log_app(msg: &str) {
     append_log(Target::App, msg);
 }
 
-/// Append one line to `logs/crash.log`, the panic hook's target. Kept apart
-/// from app.log so a crash is greppable; same never-fail rule.
-pub fn log_crash(msg: &str) {
-    append_log(Target::Crash, msg);
-}
-
 /// panic hook 专用：直接算出 `logs/crash.log` 的绝对路径，不依赖后台 writer
 /// 的 `LOG_DIR_CACHE` 是否已初始化，也不依赖 writer 线程已经启动。
 /// LOCALAPPDATA 缺失时返回 None，调用方静默降级。
@@ -202,22 +196,6 @@ pub fn log_app_sync(msg: &str) {
         .join("app.log");
     let line = format!("{} {msg}", now_stamp());
     let _ = write_log_line_sync(&path, &line);
-}
-
-/// 同步版 diag.log：注解链路里"崩了也要留痕"的关键节点使用，格式与回退
-/// 顺序都与异步 `log_diag` 一致（profile 优先，exe 旁兜底）。
-pub fn log_diag_sync(msg: &str) {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let line = format!("t={ts} [diag] {msg}");
-    let paths = diag_paths();
-    for p in [&paths.profile, &paths.exe_side].into_iter().flatten() {
-        if write_log_line_sync(p, &line) {
-            break;
-        }
-    }
 }
 
 /// Annotation event-chain diagnostics. Mirrors the whole "button id -> tool ->

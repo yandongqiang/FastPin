@@ -797,6 +797,7 @@ impl Gpu {
 
     /// BGRA8 only — every caller reads back `CapturedDesktop::sdr_display`, which
     /// `to_sdr_bgra` has already tonemapped.
+    #[cfg(test)]
     pub fn read_bgra(
         &self,
         ctx: &ID3D11DeviceContext,

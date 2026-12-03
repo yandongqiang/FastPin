@@ -42,14 +42,9 @@ pub const DEFAULT_DARK_APPEARANCE: &str = "Default Dark";
 
 /// 旧版 `dark()` 的明暗启发式：真实变体的明暗由 `ThemeConfig.mode` 决定，
 /// 这里只按名字猜测，供纯逻辑调用方与测试兼容，UI 不再依赖。
+#[cfg(test)]
 pub fn appearance_dark(name: &str) -> bool {
     name.trim().to_ascii_lowercase().contains("dark")
-}
-
-/// 兼容用途：主题标签就是 registry 里的注册名，下拉由 `theme::available_themes`
-/// 提供；这里原样返回手改的配置值，方便在设置页发现拼写错误。
-pub fn appearance_label(name: &str) -> String {
-    name.trim().to_string()
 }
 
 impl Default for Settings {
@@ -70,6 +65,7 @@ impl Default for Settings {
 impl Settings {
     /// 仅按名字猜测明暗，供纯逻辑调用方与测试兼容；真实变体的明暗由
     /// 应用主题时的 `ThemeConfig.mode` 决定，UI 不再依赖这里。
+    #[cfg(test)]
     pub fn dark(&self) -> bool {
         appearance_dark(&self.appearance)
     }
@@ -635,6 +631,7 @@ impl Export {
     /// cannot appear in a Windows file name. Unknown `{...}` placeholders are
     /// left verbatim so a typo is visible in the resulting file name instead of
     /// being silently dropped.
+    #[cfg(test)]
     pub fn expand_name(&self, date: &str, time: &str) -> String {
         self.expand_name_for(date, time, None)
     }
@@ -912,6 +909,7 @@ pub enum StitchingMethod {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[derive(Default)]
+#[allow(clippy::enum_variant_names)] // serde names are the persisted config values
 pub enum TemplateType {
     #[default]
     TwoImages,
@@ -921,18 +919,7 @@ pub enum TemplateType {
     NineImages,
 }
 
-impl TemplateType {
-    /// Capacity of each template (max images per page).
-    pub fn capacity(&self) -> usize {
-        match self {
-            TemplateType::TwoImages => 2,
-            TemplateType::ThreeImages => 3,
-            TemplateType::FourImages => 4,
-            TemplateType::SixImages => 6,
-            TemplateType::NineImages => 9,
-        }
-    }
-}
+impl TemplateType {}
 
 /// Paper sizes in millimetres.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1237,6 +1224,7 @@ impl SelectionBorderStyle {
         }
     }
 
+    #[cfg(test)]
     pub fn from_id(id: &str) -> Self {
         match id {
             "solid" => Self::Solid,
@@ -1266,6 +1254,7 @@ impl SmartSelectionMode {
 
     /// Round-trips anything, defaulting to [`Self::WindowSubElement`] the way
     /// snow-shot's `smartSelectionModeFromId` does.
+    #[cfg(test)]
     pub fn from_id(id: &str) -> Self {
         match id {
             "window" => Self::Window,
@@ -2676,7 +2665,7 @@ mod tests {
     }
 
     #[test]
-    fn appearance_dark_and_label_are_compatibility_helpers() {
+    fn appearance_dark_is_a_name_heuristic() {
         // 真实明暗由 ThemeConfig.mode 决定；这里只验证历史名字启发式。
         assert!(!appearance_dark(DEFAULT_APPEARANCE));
         for name in [
@@ -2691,10 +2680,6 @@ mod tests {
         assert!(!appearance_dark("Catppuccin Mocha"));
         assert!(!appearance_dark(""));
         assert!(!appearance_dark("nonsense"));
-        // 标签保持注册名原文，空白由手工编辑产生时会被去掉。
-        assert_eq!(appearance_label("  Catppuccin Latte  "), "Catppuccin Latte");
-        assert_eq!(appearance_label("nonsense"), "nonsense");
-        assert_eq!(appearance_label(""), "");
     }
 
     #[test]

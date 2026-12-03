@@ -9,7 +9,9 @@ pub(crate) mod text_raster;
 pub(crate) mod theme;
 pub(crate) mod toolbar;
 
-pub use assets::{AppAssets, ToolbarAssets};
+pub use assets::AppAssets;
+#[cfg(test)]
+pub(crate) use assets::ToolbarAssets;
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -3995,120 +3997,6 @@ impl OverlayView {
                     Err(e) => this.show_panel("翻译失败", e.to_string(), false, cx),
                 }
             });
-        })
-        .detach();
-    }
-
-    /// 表格识别：把选区原图发给配置的视觉模型，识别完成后打开表格编辑窗口。
-    /// 工具栏已统一为「识别」，此方法保留给需要直接打开表格编辑器的调用方。
-    #[allow(dead_code)]
-    fn run_table(&mut self, cx: &mut Context<Self>) {
-        if self.busy() {
-            return;
-        }
-        let (px, w, h, stride) = match self.selection_pixels(cx) {
-            Ok(pixels) => pixels,
-            Err(e) => {
-                self.show_panel("失败", e, false, cx);
-                return;
-            }
-        };
-        self.show_panel("表格识别", "识别中，可能需要十几秒…".into(), true, cx);
-        let gen = self.result_seq;
-        let task = cx
-            .background_spawn(async move { crate::table_api::recognize_table(&px, w, h, stride) });
-        cx.spawn(async move |this, cx| {
-            let outcome = task.await;
-            // 只在实体自己的 update 里改状态，不在其中再去更新同一个实体所在的
-            // 窗口：那会触发 gpui 的 double-lease panic（release 下直接 abort）。
-            let recognized = this
-                .update(cx, |this, cx| -> Option<crate::table::TableDoc> {
-                    if !should_accept_result(gen, this.result_seq) || !this.visible {
-                        return None;
-                    }
-                    match outcome {
-                        Ok(doc) => {
-                            // 识别成功后不再停留在这个通知上：面板立刻清掉，
-                            // 窗口的收起和截图会话结束交给下面的 finish() 统一做。
-                            this.panel = None;
-                            this.visible = false;
-                            cx.notify();
-                            Some(doc)
-                        }
-                        Err(e) => {
-                            this.show_panel("表格识别失败", e.to_string(), false, cx);
-                            None
-                        }
-                    }
-                })
-                .ok()
-                .flatten();
-            if let Some(doc) = recognized {
-                // 走与「完成 / 取消」相同的收尾：按 generation 延迟隐藏覆盖层、
-                // 等提交完成、清理长截图穿透、结束截图会话。这里不在实体 update
-                // 内，避免同实体重复借用。
-                cx.update(|cx| {
-                    crate::table_window::show_table_window(doc, cx);
-                    if let Some(handle) = OVERLAY_WINDOW.with(|slot| *slot.borrow()) {
-                        let _ = handle.update(cx, |view, window, cx| {
-                            view.finish(empty_result(), window, cx);
-                        });
-                    }
-                });
-            }
-        })
-        .detach();
-    }
-
-    /// LaTeX 公式识别：用云服务的视觉模型取得源码后，打开可编辑的公式窗口。
-    /// 工具栏已统一为「识别」，此方法保留给需要直接打开公式窗口的调用方。
-    #[allow(dead_code)]
-    fn run_latex(&mut self, cx: &mut Context<Self>) {
-        if self.busy() {
-            return;
-        }
-        let (px, w, h, stride) = match self.selection_pixels(cx) {
-            Ok(pixels) => pixels,
-            Err(e) => {
-                self.show_panel("失败", e, false, cx);
-                return;
-            }
-        };
-        self.show_panel("公式识别", "识别中，可能需要十几秒…".into(), true, cx);
-        let gen = self.result_seq;
-        let task = cx
-            .background_spawn(async move { crate::latex_api::recognize_latex(&px, w, h, stride) });
-        cx.spawn(async move |this, cx| {
-            let outcome = task.await;
-            let source = this
-                .update(cx, |this, cx| -> Option<String> {
-                    if !should_accept_result(gen, this.result_seq) || !this.visible {
-                        return None;
-                    }
-                    match outcome {
-                        Ok(source) => {
-                            this.panel = None;
-                            cx.notify();
-                            Some(source)
-                        }
-                        Err(e) => {
-                            this.show_panel("公式识别失败", e.to_string(), false, cx);
-                            None
-                        }
-                    }
-                })
-                .ok()
-                .flatten();
-            if let Some(source) = source {
-                cx.update(|cx| {
-                    crate::latex_window::show_latex_window(source, cx);
-                    if let Some(handle) = OVERLAY_WINDOW.with(|slot| *slot.borrow()) {
-                        let _ = handle.update(cx, |view, window, cx| {
-                            view.finish(empty_result(), window, cx);
-                        });
-                    }
-                });
-            }
         })
         .detach();
     }

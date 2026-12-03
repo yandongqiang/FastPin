@@ -32,11 +32,10 @@ const WORKER_IDLE_TICK: Duration = Duration::from_millis(50);
 /// 回执通道容量。refinement 每 32ms 一帧，UI 掉一帧也不能丢最终帧。
 const REPLY_CAPACITY: usize = 8;
 
-/// One UIA element rect and its nesting depth (0 = app window → leaf).
+/// One UIA element rect.
 #[derive(Clone, Copy)]
 pub struct ElementRect {
     pub rect: RECT,
-    pub depth: u32,
 }
 
 /// 一次异步查询的回执。`final_reply` 标记 refinement 阶段的最后一帧。
@@ -132,17 +131,14 @@ fn wake_tx() -> Option<SyncSender<()>> {
 
 /// Converts a snow-shot hit path (deepest → window) into FastPin's rect list.
 fn convert_path(path: Vec<snow_ui_selector::ElementRect>) -> Vec<ElementRect> {
-    let len = path.len();
     path.into_iter()
-        .enumerate()
-        .map(|(i, r)| ElementRect {
+        .map(|r| ElementRect {
             rect: RECT {
                 left: r.left(),
                 top: r.top(),
                 right: r.right(),
                 bottom: r.bottom(),
             },
-            depth: (len - i) as u32,
         })
         .collect()
 }

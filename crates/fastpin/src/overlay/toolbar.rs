@@ -520,7 +520,7 @@ pub fn separator_x(index: usize) -> f64 {
 /// Prefer below the selection; flip above if it would leave `monitor`; clamp inside.
 /// 旧版固定「跟随选区」定位，现由 `place_toolbar_with_policy` 取代；保留
 /// 供外部脚本/测试对照，暂不参与运行时布局。
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn place_toolbar(
     selection: Rect,
     toolbar_width: f64,
@@ -611,7 +611,7 @@ pub struct PanelPlacement {
 /// Kept as the default-policy baseline for the layout tests; production calls
 /// `place_panel_with_policy`.
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn place_panel(
     bar: Rect,
     selection: Rect,

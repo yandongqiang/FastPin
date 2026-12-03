@@ -158,11 +158,6 @@ pub fn check_latest_or_none() -> Result<Option<Release>> {
     }))
 }
 
-/// 保留旧签名供其它调用方/测试使用；没有发布时返回明确错误。
-pub fn check_latest() -> Result<Release> {
-    check_latest_or_none()?.ok_or_else(|| Error::new("仓库尚未发布任何版本"))
-}
-
 /// Only `https://github.com/...` release pages may be opened. Rejects
 /// userinfo tricks (`https://github.com@evil.com/`) as well as other schemes.
 fn trusted_release_url(url: &str) -> bool {
@@ -854,23 +849,6 @@ pub fn cleanup_downloads() {
     cleanup_download_files(&download_dir(), DOWNLOAD_MAX_AGE);
 }
 
-/// Download the installer for `version` and return the path to the final
-/// installer file (streamed into a `.part`, SHA-256 verified against the
-/// release's SHA256SUMS.txt, then renamed atomically). A failed verification
-/// deletes the partial file and returns an error: no unverified exe is ever
-/// handed back for execution. No shell execution, extraction or installation
-/// happens here; the caller decides what to do with the returned path.
-///
-/// Blocking. Call it off the UI thread. `on_progress` is called once before
-/// the first read (with `received == 0` and the parsed `Content-Length`) and
-/// once after every chunk.
-pub fn download_release_asset(
-    version: &str,
-    on_progress: impl FnMut(DownloadProgress),
-) -> Result<PathBuf> {
-    download_release_asset_with_hash(version, None, on_progress).map(|(path, _)| path)
-}
-
 /// Same as [`download_release_asset`], but uses the release's real tag for the
 /// asset URL and returns the verified hash for a pre-launch re-check.
 pub fn download_release_asset_with_hash(
@@ -1158,8 +1136,6 @@ mod tests {
         assert!(!valid_version("v"));
         assert!(!valid_version("0.3.0/../../evil"));
         assert!(!valid_version("0.3.0?x=1"));
-        // Rejected before any WinHTTP call, so this never touches the network.
-        assert!(download_release_asset("../evil", |_| {}).is_err());
     }
 
     #[test]

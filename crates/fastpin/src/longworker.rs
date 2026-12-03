@@ -21,7 +21,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::longcapture::{
-    Axis, ScrollReport, StallPhase, StallTracker, StitchError, StitchStats, MOTION_CHANGED,
+    Axis, ScrollReport, StallPhase, StallTracker, StitchError, MOTION_CHANGED,
 };
 use crate::orb_stitcher::OrbStitcher;
 
@@ -67,18 +67,13 @@ pub struct Job {
 /// Per-stage timings for one tick, in milliseconds. `capture` is measured on
 /// the UI thread and carried in the [`Job`]; the rest are measured here.
 ///
-/// Field names are kept for diagnostic/log compatibility with the old SAD
-/// pipeline. With the ORB engine `normalize`/`gray` are no longer separate
-/// stages (the adapter folds BGRA→RGBA into one pass), so they are reported as
-/// zero; `sad` now carries the whole `OrbStitcher::push` (feature detection,
-/// matching and canvas write) and `stitch` is likewise folded into it.
+/// `sad` keeps its name from the old SAD pipeline; with the ORB engine it
+/// carries the whole `OrbStitcher::push` (feature detection, matching and
+/// canvas write).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Spans {
     pub capture: f64,
-    pub normalize: f64,
-    pub gray: f64,
     pub sad: f64,
-    pub stitch: f64,
     pub log: f64,
     /// Time spent generating the live-preview thumbnail (progress frames only).
     pub preview: f64,
@@ -178,7 +173,6 @@ pub struct FrameResult {
     pub paused: bool,
     pub segments: usize,
     pub total_height: usize,
-    pub stats: StitchStats,
     pub spans: Spans,
     /// A fresh thumbnail on frames that changed the canvas (or the first
     /// frame). `None` means the UI keeps showing its previous preview.
@@ -432,6 +426,7 @@ impl LongWorker {
     /// Stops accepting work and makes the thread exit at the next command
     /// boundary. Used by `shutdown`, and by tests to prove a cancelled worker
     /// never produces an applicable result.
+    #[cfg(test)]
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
     }
@@ -637,7 +632,6 @@ fn process(state: &mut SessionState, job: &Job) -> Outcome {
                     paused: state.stall.paused(),
                     segments,
                     total_height: total,
-                    stats: state.stitcher.stats(),
                     spans,
                     preview: None,
                 });
@@ -660,7 +654,6 @@ fn process(state: &mut SessionState, job: &Job) -> Outcome {
             paused: state.stall.paused(),
             segments,
             total_height: total,
-            stats: state.stitcher.stats(),
             spans,
             preview,
         });
@@ -720,7 +713,6 @@ fn process(state: &mut SessionState, job: &Job) -> Outcome {
         paused: state.stall.paused(),
         segments,
         total_height: total,
-        stats: state.stitcher.stats(),
         spans,
         preview,
     })
@@ -785,9 +777,9 @@ fn stop_reason(e: &StitchError) -> StopReason {
     match e {
         StitchError::HeightCap { .. } => StopReason::HeightCap,
         StitchError::Budget(_) => StopReason::Budget,
-        StitchError::InvalidFrame { .. }
-        | StitchError::WidthMismatch { .. }
-        | StitchError::ShortFrame { .. } => StopReason::FrameSize,
+        StitchError::InvalidFrame { .. } | StitchError::WidthMismatch { .. } => {
+            StopReason::FrameSize
+        }
     }
 }
 
@@ -993,7 +985,6 @@ mod tests {
                 paused: false,
                 segments: 1,
                 total_height: H,
-                stats: StitchStats::default(),
                 spans: Spans::default(),
                 preview: None,
             }),

@@ -83,13 +83,9 @@ struct PinEntry {
 /// A closed pin kept by `close_history_limit`. The thumbnail is a small BGRA
 /// copy; reopening restores it at the original screen position.
 #[derive(Clone)]
-#[allow(dead_code)]
 pub(crate) struct ClosedPinRecord {
     pub id: u64,
-    pub group: u64,
     pub rect: IRect,
-    pub size: (u32, u32),
-    pub zoom: f32,
     pub thumb: Vec<u8>,
     pub thumb_size: (u32, u32),
 }
@@ -140,10 +136,7 @@ fn note_closed_pins(cx: &mut App, ids: &[u64]) {
             let mut pins = slot.borrow_mut();
             pins.push_back(ClosedPinRecord {
                 id,
-                group: e.group,
                 rect,
-                size: view.pixel_size,
-                zoom: view.zoom,
                 thumb,
                 thumb_size: (tw, th),
             });
@@ -154,16 +147,8 @@ fn note_closed_pins(cx: &mut App, ids: &[u64]) {
     }
 }
 
-/// Snapshot of the retained closed pins, oldest first. The history window
-/// renders these thumbnails; this module owns the retention policy.
-#[allow(dead_code)]
-pub(crate) fn closed_pin_records() -> Vec<ClosedPinRecord> {
-    CLOSED_PINS.with(|slot| slot.borrow().iter().cloned().collect())
-}
-
 /// Reopens a retained pin from its thumbnail at the original position. Only
 /// the thumbnail is retained, so this is a low-resolution restore.
-#[allow(dead_code)]
 pub(crate) fn restore_closed_pin(cx: &mut App, id: u64) -> crate::error::Result<()> {
     // 恢复即消费：否则同一条缩略图能被无限次恢复，关闭后又以新 id 入账。
     let rec = CLOSED_PINS.with(|slot| {

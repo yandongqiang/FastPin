@@ -115,11 +115,13 @@ impl Retention {
     /// Files currently held (dragging, inside their grace window, or waiting
     /// in retry after a failed delete). Retry entries still occupy a slot;
     /// abandoned tombstones do not, but the sweep keeps retrying them.
+    #[cfg(test)]
     pub fn retained_files(&self) -> usize {
         self.live.len() + self.retry.len()
     }
 
     /// Bytes currently reserved.
+    #[cfg(test)]
     pub fn retained_bytes(&self) -> u64 {
         self.bytes
     }
@@ -295,6 +297,7 @@ impl Retention {
 
     /// 单步便捷路径（仅供测试）：在同一个 `&mut self` 上完成三步。
     /// 生产路径不要用——它仍会在持锁期间做磁盘 I/O。
+    #[cfg(test)]
     pub fn expire(&mut self) {
         let now = Instant::now();
         let targets = self.expired_targets(now);

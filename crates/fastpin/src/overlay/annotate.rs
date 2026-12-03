@@ -43,8 +43,6 @@ pub struct TextDraft {
     /// 提交时写回的已有元素（刚拖出的气泡）；`None` 表示新建一段文字。
     /// 目标跟着草稿走：草稿被丢弃，目标也一起消失，不会写进别的元素。
     pub target: Option<u64>,
-    /// 草稿的文字颜色；`None` 用宿主传进 `TextLayer` 的描边色。
-    pub color: Option<u32>,
 }
 
 impl TextDraft {
@@ -54,12 +52,11 @@ impl TextDraft {
             buf: String::new(),
             marked: None,
             target: None,
-            color: None,
         }
     }
 
-    /// 以已有文字元素为目标的草稿：缓冲区从元素现有文字开始（再次编辑），
-    /// 颜色与提交后相同，避免填充气泡里输入时看不见字。
+    /// 以已有文字元素为目标的草稿：缓冲区从元素现有文字开始（再次编辑）。
+    /// 颜色跟元素走（文字实时写进元素，见 `TextLayer::draft`）。
     pub fn for_element(el: &Element) -> Self {
         let buf = match &el.shape {
             Shape::Text { text, .. } => text.clone(),
@@ -72,7 +69,6 @@ impl TextDraft {
             },
             buf,
             target: Some(el.id),
-            color: Some(element_text_argb(el)),
             ..Self::new(Point { x: 0.0, y: 0.0 })
         };
         draft.follow(el);
@@ -2593,9 +2589,8 @@ mod tests {
     fn filled_bubble_draft_uses_the_contrast_colour() {
         let mut s = Session::new();
         s.fill_enabled = true;
-        let (id, draft) = drag_bubble(&mut s);
+        let (id, _draft) = drag_bubble(&mut s);
         let el = s.elements.iter().find(|e| e.id == id).unwrap();
-        assert_eq!(draft.unwrap().color, Some(element_text_argb(el)));
         assert_ne!(element_text_argb(el), el.fill.unwrap());
     }
 

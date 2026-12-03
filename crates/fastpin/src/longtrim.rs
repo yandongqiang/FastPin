@@ -34,6 +34,7 @@ impl TrimRange {
 
     /// Whether the range covers at least one row. Ported from `isValid()`,
     /// which is `bottom > top`.
+    #[cfg(test)]
     pub fn is_valid(self) -> bool {
         self.bottom > self.top
     }

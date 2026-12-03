@@ -1752,9 +1752,7 @@ impl PinView {
         {
             let mut e = edit.borrow_mut();
             if e.session.tool != Tool::Select && e.session.tool != Tool::Text {
-                if !e.session.is_dragging() {
-                    let _ = e.session.pointer_pressed(down);
-                }
+                e.session.resume_press(down);
                 e.session.pointer_moved(pt);
             } else if e.session.is_dragging() && e.session.selected_id.is_some() {
                 e.session.pointer_moved(pt);
@@ -2616,6 +2614,10 @@ impl Render for PinView {
             preparing = e.preparing;
             let marks: Vec<Element> = e.session.visible().cloned().collect();
             let masks = annotate::mark_masks(&e.mask_cache, &marks);
+            // Spotlight dims the whole group (edit space), exactly as the
+            // export composites it over the group canvas in `flatten`.
+            let group_rect = Rect::new(0.0, 0.0, e.extent.0 as f64, e.extent.1 as f64);
+            let dim = annotate::spotlight_dim_runs(&e.spotlight_cache, group_rect, &marks);
             let mosaic = annotate::mosaic_tiles(&e.mosaic_cache, &marks, e.extent, |x, y, w, h| {
                 e.readback(x, y, w, h)
             });
@@ -2661,7 +2663,7 @@ impl Render for PinView {
                 .session
                 .selected_id
                 .filter(|_| matches!(e.session.tool, Tool::Select | Tool::SpeechBubble));
-            edit_paint = Some((marks, masks, mosaic, offset, input, selected));
+            edit_paint = Some((marks, masks, mosaic, dim, offset, input, selected));
         }
         // Border hot zones show the resize cursor; a drag in progress keeps it.
         if editing.is_none() {
@@ -2693,9 +2695,14 @@ impl Render for PinView {
                         on_up(e, window, cx);
                     }
                 });
-                if let Some((marks, masks, mosaic, offset, input, selected)) = edit_paint {
+                if let Some((marks, masks, mosaic, dim, offset, input, selected)) = edit_paint {
                     if let Some((focus, entity)) = input {
                         window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
+                    }
+                    // Before the marks, so a cutout shows the image and marks
+                    // inside it stay bright (same order as the capture overlay).
+                    if let Some(runs) = &dim {
+                        annotate::paint_spotlight(window, runs, offset, scale);
                     }
                     annotate::paint_marks(window, &marks, &masks, &mosaic, offset, scale, selected);
                 }

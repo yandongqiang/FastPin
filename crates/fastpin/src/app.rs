@@ -97,13 +97,25 @@ fn unbind_gpui_app() {
     });
 }
 
+/// 在 GPUI App 上下文里跑 `f`。App 没绑定、或正被外层借用时返回 `None`。
+///
+/// 外层借用的典型场景：GPUI 回调里弹了 Win32 模态框（「关闭贴图前确认」等
+/// MessageBoxW、右键菜单），模态框自带的消息循环继续把热键 / 托盘 / 设置
+/// 消息分发到 `hidden_proc`，从那里再进 App 就是同一线程上的二次借用。
+/// `AsyncApp::update` 此时会 panic，release 下 `panic = "abort"` 直接退出；
+/// 这里改用 `try_update` 退让并记日志。未真机复现，属于防御性修复。
 fn with_gpui_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
-    GPUI_APP.with(|slot| {
-        let app = slot.borrow().clone()?;
-        // gpui-pre 0.3.9: AsyncApp::update returns R directly (panics when the
-        // app is gone) instead of the old Result<R>.
-        Some(app.update(f))
-    })
+    let app = GPUI_APP.with(|slot| slot.borrow().clone())?;
+    let out = app.try_update(f);
+    if out.is_none() {
+        crate::perf::log_app("GPUI App busy (re-entered from a modal loop?); request dropped");
+    }
+    out
+}
+
+/// GPUI App 正被外层借用（多半是模态框的嵌套消息循环里）：此时进不去 App。
+fn gpui_app_busy() -> bool {
+    GPUI_APP.with(|slot| slot.borrow().as_ref().is_some_and(|app| app.is_borrowed()))
 }
 
 fn install_gpu_lifecycle(cx: &App) {
@@ -1013,6 +1025,15 @@ unsafe extern "system" fn hidden_proc(
 ) -> LRESULT {
     if msg == WM_FASTPIN_HOTKEY {
         if let Some(action) = action_from_wparam(wparam.0) {
+            // 模态框弹着时按了截图热键：App 被外层借用，截不了图。直接丢弃
+            // 这次热键（不重投：重投会在模态循环里空转），也不弹错误框
+            // ——在别的模态框上再叠一个只会更乱。用户关掉对话框后再按即可。
+            if gpui_app_busy() {
+                crate::perf::log_app(&format!(
+                    "action {action:?} ignored: GPUI App busy (modal dialog open)"
+                ));
+                return LRESULT(0);
+            }
             if let Err(e) = dispatch_action(action) {
                 crate::perf::log_app(&format!("action {action:?} failed: {e}"));
                 // 全屏截图这类同步导出失败此前也只进日志，用户按了热键什么都没发生。

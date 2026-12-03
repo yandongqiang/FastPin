@@ -3863,6 +3863,20 @@ mod test {
         TestAppContext, Window,
     };
 
+    // FastPin patch: re-entering the app from a nested modal loop backs off.
+    #[gpui::test]
+    fn async_try_update_backs_off_while_app_is_borrowed(cx: &mut TestAppContext) {
+        let async_app = cx.to_async();
+        assert!(!async_app.is_borrowed());
+        assert_eq!(async_app.try_update(|_| 7), Some(7));
+        let app = cx.app.clone();
+        let outer = app.borrow_mut();
+        assert!(async_app.is_borrowed());
+        assert_eq!(async_app.try_update(|_| 7), None);
+        drop(outer);
+        assert_eq!(async_app.try_update(|_| 7), Some(7));
+    }
+
     #[gpui::test]
     fn app_borrow_diagnostics(cx: &mut TestAppContext) {
         use std::panic::{AssertUnwindSafe, catch_unwind};

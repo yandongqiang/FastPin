@@ -239,10 +239,11 @@ impl TableWindowView {
         if self.doc.is_empty() {
             return;
         }
-        let (top, left) = self
-            .selection
-            .map(|r| (r.top as i32, r.left as i32))
-            .unwrap_or((0, 0));
+        // 还没有选区时，第一下方向键先选中左上角，而不是直接跳到第二格。
+        let Some((top, left)) = self.selection.map(|r| (r.top as i32, r.left as i32)) else {
+            self.select_cell(0, 0, cx);
+            return;
+        };
         let row = (top + dr).clamp(0, self.doc.rows() as i32 - 1) as usize;
         let col = (left + dc).clamp(0, self.doc.cols() as i32 - 1) as usize;
         self.select_cell(row, col, cx);

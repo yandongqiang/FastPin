@@ -122,6 +122,9 @@ pub struct RecognitionWindowView {
     /// 表格识别结果直接内嵌在这里，而不是打开独立窗口。
     table_view: Entity<TableWindowView>,
     table_ready: bool,
+    /// 表格显示出来后把键盘焦点交给表格编辑器，否则方向键等快捷键要先
+    /// 点一下表格才生效。在 render 里消费（那里才有 Window）。
+    focus_table: bool,
     mode: ResultMode,
     /// 下标与 ResultMode 顺序一致：None 表示该格式没有译文。
     translations: [Option<TranslationBackup>; 3],
@@ -182,6 +185,7 @@ impl RecognitionWindowView {
             markdown_text: None,
             table_view,
             table_ready: false,
+            focus_table: false,
             mode: ResultMode::Text,
             translations: [None, None, None],
             crop,
@@ -266,6 +270,7 @@ impl RecognitionWindowView {
             }
             ResultMode::Table => {
                 if self.table_ready {
+                    self.focus_table = true;
                     self.status = "表格：在表格下方使用编辑与导出工具。".into();
                 } else {
                     self.recognize_table(cx);
@@ -395,6 +400,7 @@ impl RecognitionWindowView {
                         this.table_view
                             .update(cx, |view, cx| view.replace_doc(doc, cx));
                         this.table_ready = true;
+                        this.focus_table = this.mode == ResultMode::Table;
                         this.set_state(Action::Table, ActionState::Done);
                         this.status = "表格已就绪：在表格下方使用编辑与导出工具。".into();
                     }
@@ -644,6 +650,11 @@ impl RecognitionWindowView {
 
 impl Render for RecognitionWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_table && self.mode == ResultMode::Table {
+            self.focus_table = false;
+            let handle = gpui::Focusable::focus_handle(self.table_view.read(cx), cx);
+            window.defer(cx, move |window, cx| window.focus(&handle, cx));
+        }
         // 与覆盖层面板一致：在 render 期间同步只读 Textarea，避免异步回调里
         // 借用同一个窗口造成 double-lease。只在内容变化时 set_value，以保留
         // 用户正在进行的部分选中。

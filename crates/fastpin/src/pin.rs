@@ -46,8 +46,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::geom::{Point, Rect};
-use crate::overlay::annotate::{self, TextDraft, TextLayer};
-use crate::overlay::editor::{Element, Shape, Tool};
+use crate::overlay::annotate;
+use crate::overlay::annotation;
 use crate::overlay::theme;
 use crate::pin_edit;
 use crate::pin_snap::{
@@ -1498,12 +1498,8 @@ impl PinView {
         if self.editing() {
             let group = self.group();
             // Esc 提交正在输入的文字（Snow Shot / 截图覆盖层同款），不丢字。
-            let dropped = pin_edit::edit_for_group(group).is_some_and(|edit| {
-                let e = &mut *edit.borrow_mut();
-                let had = e.text.is_some();
-                annotate::commit_text_draft(&mut e.session, &mut e.text);
-                had
-            });
+            let dropped = pin_edit::edit_for_group(group)
+                .is_some_and(|edit| edit.borrow_mut().ann.commit_text());
             if !dropped {
                 pin_edit::finish(cx, group, false, Vec::new());
             }
@@ -1552,12 +1548,8 @@ impl PinView {
     fn confirm(&mut self, _: &ConfirmStitch, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing() {
             let group = self.group();
-            let committed = pin_edit::edit_for_group(group).is_some_and(|edit| {
-                let e = &mut *edit.borrow_mut();
-                let had = e.text.is_some();
-                annotate::commit_text_draft(&mut e.session, &mut e.text);
-                had
-            });
+            let committed = pin_edit::edit_for_group(group)
+                .is_some_and(|edit| edit.borrow_mut().ann.commit_text());
             if committed {
                 refresh_group(cx, group);
                 cx.notify();
@@ -1666,16 +1658,12 @@ impl PinView {
             return;
         };
         {
+            // First undo only drops an open draft (see `AnnotationState::undo`).
             let mut e = edit.borrow_mut();
-            // The draft is not in history, so undoing past it would silently
-            // drop the previous annotation while the text field stayed open.
             if undo {
-                let e = &mut *e;
-                if !annotate::discard_text_draft(&mut e.session, &mut e.text) {
-                    e.session.undo();
-                }
-            } else if e.text.is_none() {
-                e.session.redo();
+                e.ann.undo();
+            } else {
+                e.ann.redo();
             }
         }
         refresh_group(cx, group);
@@ -1709,17 +1697,15 @@ impl PinView {
         };
         {
             let e = &mut *edit.borrow_mut();
-            e.color_open = false;
-            e.outline_color_open = false;
-            e.session.shape_open = false;
-            annotate::commit_text_draft(&mut e.session, &mut e.text);
-            let press = e.session.pointer_pressed(pt);
-            match TextDraft::for_press(&mut e.session, press, pt) {
-                Some(draft) => {
-                    e.text = Some(draft);
-                    self.edit_down = None;
-                }
-                None => self.edit_down = Some(pt),
+            e.ann.close_popups();
+            e.ann.commit_text();
+            // Unlike the overlay (select tool: plain pointer_pressed; drawing
+            // tools only inside the crop), the pin runs the full press for
+            // every tool anywhere on the canvas.
+            if e.ann.press(pt) {
+                self.edit_down = None;
+            } else {
+                self.edit_down = Some(pt);
             }
         }
         refresh_group(cx, group);
@@ -1734,15 +1720,7 @@ impl PinView {
         let Some(edit) = pin_edit::edit_for_group(group) else {
             return;
         };
-        {
-            let mut e = edit.borrow_mut();
-            if e.session.tool != Tool::Select && e.session.tool != Tool::Text {
-                e.session.resume_press(down);
-                e.session.pointer_moved(pt);
-            } else if e.session.is_dragging() && e.session.selected_id.is_some() {
-                e.session.pointer_moved(pt);
-            }
-        }
+        let _ = edit.borrow_mut().ann.drag(down, pt);
         refresh_group(cx, group);
         cx.notify();
     }
@@ -1754,13 +1732,10 @@ impl PinView {
         let group = self.group();
         if let Some(edit) = pin_edit::edit_for_group(group) {
             // 以前这里丢掉了返回值：贴图里拖出气泡后不会进入文字输入。
-            let e = &mut *edit.borrow_mut();
-            let press = e.session.pointer_released();
-            if let Some(draft) =
-                TextDraft::for_press(&mut e.session, press, Point { x: 0.0, y: 0.0 })
-            {
-                e.text = Some(draft);
-            }
+            // NOTE: the pin passes (0,0) where the overlay passes the pointer.
+            // Harmless today (a release only opens EditText / Capture drafts,
+            // which ignore the point), kept as is for this refactor.
+            let _ = edit.borrow_mut().ann.release(Point { x: 0.0, y: 0.0 });
         }
         refresh_group(cx, group);
         cx.notify();
@@ -1776,14 +1751,7 @@ impl PinView {
         let Some(edit) = pin_edit::edit_for_group(group) else {
             return;
         };
-        let went = {
-            let e = &mut *edit.borrow_mut();
-            let went = e.text.as_mut().is_some_and(|t| t.backspace());
-            if went {
-                annotate::sync_text_draft(&mut e.session, &mut e.text);
-            }
-            went
-        };
+        let went = edit.borrow_mut().ann.backspace();
         if went {
             refresh_group(cx, group);
             cx.notify();
@@ -2078,7 +2046,7 @@ impl PinView {
         if let Some(edit) = pin_edit::edit_for_group(group) {
             let dropped = {
                 let e = &mut *edit.borrow_mut();
-                annotate::discard_text_draft(&mut e.session, &mut e.text)
+                annotate::discard_text_draft(&mut e.ann.session, &mut e.ann.text)
             };
             if dropped {
                 refresh_group(cx, group);
@@ -2478,7 +2446,7 @@ impl EntityInputHandler for PinView {
     ) -> Option<String> {
         let edit = pin_edit::edit_for_group(self.group())?;
         let e = edit.borrow();
-        Some(e.text.as_ref()?.text_for_range(range_utf16, actual_range))
+        e.ann.ime_text_for_range(range_utf16, actual_range)
     }
 
     fn selected_text_range(
@@ -2489,20 +2457,18 @@ impl EntityInputHandler for PinView {
     ) -> Option<UTF16Selection> {
         let edit = pin_edit::edit_for_group(self.group())?;
         let e = edit.borrow();
-        Some(e.text.as_ref()?.selected_range())
+        e.ann.ime_selected_range()
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
         let edit = pin_edit::edit_for_group(self.group())?;
         let e = edit.borrow();
-        e.text.as_ref()?.marked_range()
+        e.ann.ime_marked_range()
     }
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
         if let Some(edit) = pin_edit::edit_for_group(self.group()) {
-            if let Some(t) = edit.borrow_mut().text.as_mut() {
-                t.unmark();
-            }
+            edit.borrow_mut().ann.ime_unmark();
         }
     }
 
@@ -2517,13 +2483,9 @@ impl EntityInputHandler for PinView {
         let Some(edit) = pin_edit::edit_for_group(group) else {
             return;
         };
-        {
-            let e = &mut *edit.borrow_mut();
-            if let Some(t) = e.text.as_mut() {
-                t.replace(range_utf16, new_text);
-                annotate::sync_text_draft(&mut e.session, &mut e.text);
-            }
-        }
+        // The pin repaints the group whenever an edit is open, draft or not
+        // (unlike the overlay, which repaints only on a change).
+        let _ = edit.borrow_mut().ann.ime_replace(range_utf16, new_text);
         refresh_group(cx, group);
         cx.notify();
     }
@@ -2540,13 +2502,10 @@ impl EntityInputHandler for PinView {
         let Some(edit) = pin_edit::edit_for_group(group) else {
             return;
         };
-        {
-            let e = &mut *edit.borrow_mut();
-            if let Some(t) = e.text.as_mut() {
-                t.replace_and_mark(range_utf16, new_text);
-                annotate::sync_text_draft(&mut e.session, &mut e.text);
-            }
-        }
+        let _ = edit
+            .borrow_mut()
+            .ann
+            .ime_replace_and_mark(range_utf16, new_text);
         refresh_group(cx, group);
         cx.notify();
     }
@@ -2562,7 +2521,7 @@ impl EntityInputHandler for PinView {
         let edit = pin_edit::edit_for_group(self.group())?;
         let e = edit.borrow();
         let scale = window.scale_factor().max(0.01);
-        Some(e.text.as_ref()?.ime_bounds(element_bounds, offset, scale))
+        e.ann.ime_bounds(element_bounds, offset, scale)
     }
 
     fn character_index_for_point(
@@ -2597,58 +2556,36 @@ impl Render for PinView {
         if let (Some(edit), Some(offset)) = (editing.as_ref(), self.edit_offset(window)) {
             let e = edit.borrow();
             preparing = e.preparing;
-            let marks: Vec<Element> = e.session.visible().cloned().collect();
-            let masks = annotate::mark_masks(&e.mask_cache, &marks);
+            // The shared preview pipeline (`AnnotationState::preview`).
             // Spotlight dims the whole group (edit space), exactly as the
-            // export composites it over the group canvas in `flatten`.
+            // export composites it over the group canvas in `flatten`; mosaic
+            // reads back the group backdrop.
             let group_rect = Rect::new(0.0, 0.0, e.extent.0 as f64, e.extent.1 as f64);
-            let dim = annotate::spotlight_dim_runs(&e.spotlight_cache, group_rect, &marks);
-            let mosaic = annotate::mosaic_tiles(&e.mosaic_cache, &marks, e.extent, |x, y, w, h| {
-                e.readback(x, y, w, h)
-            });
-            // Badges render as divs (element_mask returns None for them), and
-            // a held draft badge must preview under the cursor as it is placed.
-            let mut badge_elems: Vec<Element> = e.session.elements.clone();
-            if let Some(draft) = &e.session.draft {
-                if matches!(draft.shape, Shape::Badge { .. }) {
-                    badge_elems.push(draft.clone());
-                }
-            }
+            let preview = e
+                .ann
+                .preview(Some(group_rect), Some(e.extent), |x, y, w, h| {
+                    e.readback(x, y, w, h)
+                });
             let frame = Rect::new(0.0, 0.0, w as f64, h as f64);
-            text_layer = Some(
-                div()
-                    .absolute()
-                    .left(px(0.))
-                    .top(px(0.))
-                    .size_full()
-                    .children([
-                        annotate::badge_layer(frame, offset, scale, &badge_elems)
-                            .into_any_element(),
-                        annotate::text_layer(TextLayer {
-                            frame,
-                            offset,
-                            scale,
-                            elements: &e.session.elements,
-                            draft: e.text.as_ref(),
-                        })
-                        .into_any_element(),
-                    ])
-                    .into_any_element(),
-            );
+            // Same input as the capture overlay: both layers read `visible()`
+            // (committed elements + the held draft) and filter by shape, so a
+            // held badge follows the cursor and a text-shaped draft (framed
+            // text / bubble being dragged out) reaches the text layer too.
+            text_layer = Some(annotation::preview_layers(
+                frame,
+                offset,
+                scale,
+                &preview.marks,
+                &preview.marks,
+                e.ann.text.as_ref(),
+            ));
             let input = e
+                .ann
                 .text
                 .is_some()
                 .then(|| (self.focus_handle.clone(), cx.entity()));
-            cursor = match (e.text.is_some(), e.session.tool) {
-                (true, _) | (_, Tool::Text) => CursorStyle::IBeam,
-                (_, Tool::Select) => CursorStyle::Arrow,
-                _ => CursorStyle::Crosshair,
-            };
-            let selected = e
-                .session
-                .selected_id
-                .filter(|_| matches!(e.session.tool, Tool::Select | Tool::SpeechBubble));
-            edit_paint = Some((marks, masks, mosaic, dim, offset, input, selected));
+            cursor = e.ann.cursor();
+            edit_paint = Some((preview, offset, input));
         }
         // Border hot zones show the resize cursor; a drag in progress keeps it.
         if editing.is_none() {
@@ -2680,16 +2617,11 @@ impl Render for PinView {
                         on_up(e, window, cx);
                     }
                 });
-                if let Some((marks, masks, mosaic, dim, offset, input, selected)) = edit_paint {
+                if let Some((preview, offset, input)) = edit_paint {
                     if let Some((focus, entity)) = input {
                         window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
                     }
-                    // Before the marks, so a cutout shows the image and marks
-                    // inside it stay bright (same order as the capture overlay).
-                    if let Some(runs) = &dim {
-                        annotate::paint_spotlight(window, runs, offset, scale);
-                    }
-                    annotate::paint_marks(window, &marks, &masks, &mosaic, offset, scale, selected);
+                    annotation::paint_preview(window, &preview, offset, scale);
                 }
             },
         )

@@ -23,11 +23,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::geom::Rect;
-use crate::overlay::annotate::{
-    self, MaskCache, MosaicCache, SpotlightDimCache, SwatchesModel, TextDraft, ToolbarModel,
-};
+use crate::overlay::annotate;
+use crate::overlay::annotation::{self, AnnotationState};
 use crate::overlay::composite::apply_annotations;
-use crate::overlay::editor::{Element, Session, TextFrame, Tool};
+use crate::overlay::editor::{Element, TextFrame, Tool};
 use crate::overlay::{theme, toolbar};
 use crate::pin::{self, TileSnapshot};
 use crate::pin_snap::{compose, crop, layout, tile_dest, IRect, TileImage};
@@ -75,12 +74,9 @@ const PIN_EXCLUDED: &[&str] = &[
 
 /// One open annotation session over a group.
 pub struct GroupEdit {
-    pub session: Session,
-    pub text: Option<TextDraft>,
-    pub color_open: bool,
-    /// Glyph outline-colour popup, independent of `color_open` but mutually
-    /// exclusive with it.
-    pub outline_color_open: bool,
+    /// Session, text draft, colour popups and paint caches; the same state the
+    /// capture overlay holds (see `overlay::annotation::AnnotationState`).
+    pub ann: AnnotationState,
     /// Edit space: screen physical pixels relative to this origin, the
     /// group's bounding box top-left when the edit began. Tiles cannot move
     /// or zoom while editing, so it stays valid.
@@ -93,10 +89,6 @@ pub struct GroupEdit {
     pub preparing: bool,
     /// Identifies this session so a compose finishing after a cancel is ignored.
     epoch: u64,
-    pub mask_cache: MaskCache,
-    pub mosaic_cache: MosaicCache,
-    /// Whole-group spotlight dim layer, edit space (`0,0,extent`).
-    pub spotlight_cache: SpotlightDimCache,
     toolbar: Option<WindowHandle<PinToolbar>>,
 }
 
@@ -104,8 +96,8 @@ impl GroupEdit {
     fn commit_drafts(&mut self) {
         // 这里是在提交「当前所有草稿」：即使刚松开的是气泡，也只落下空主体，
         // 不在提交路径里再开新的输入框。
-        let _ = self.session.pointer_released();
-        annotate::commit_text_draft(&mut self.session, &mut self.text);
+        let _ = self.ann.session.pointer_released();
+        annotate::commit_text_draft(&mut self.ann.session, &mut self.ann.text);
     }
 
     pub fn toolbar_handle(&self) -> Option<WindowHandle<PinToolbar>> {
@@ -165,10 +157,7 @@ pub(crate) fn start(cx: &mut App, group: u64, tiles: &[TileSnapshot]) {
         .collect();
     let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
     let edit = Rc::new(RefCell::new(GroupEdit {
-        session: Session::new(),
-        text: None,
-        color_open: false,
-        outline_color_open: false,
+        ann: AnnotationState::new(),
         origin: (bbox.left, bbox.top),
         // Filled in by the worker; effects that read the backdrop skip while
         // preparing, and the toolbar is already usable.
@@ -176,9 +165,6 @@ pub(crate) fn start(cx: &mut App, group: u64, tiles: &[TileSnapshot]) {
         backdrop: Vec::new(),
         preparing: true,
         epoch,
-        mask_cache: RefCell::new(None),
-        mosaic_cache: RefCell::new(None),
-        spotlight_cache: RefCell::new(None),
         toolbar: None,
     }));
     EDITS.with(|slot| slot.borrow_mut().insert(group, edit.clone()));
@@ -258,8 +244,8 @@ pub(crate) fn finish(
             // A stroke whose release never arrived is still a draft; land it
             // rather than lose it.
             e.commit_drafts();
-            if !e.session.elements.is_empty() {
-                for (id, px, w, h, zoom) in flatten(&e.session.elements, &tiles) {
+            if !e.ann.session.elements.is_empty() {
+                for (id, px, w, h, zoom) in flatten(&e.ann.session.elements, &tiles) {
                     let applied = pin::entry_handle(id).and_then(|handle| {
                         handle
                             .update(cx, |view, _, cx| {
@@ -309,7 +295,7 @@ pub(crate) fn finish_async(cx: &mut App, group: u64, commit: bool, tiles: Vec<Ti
             let _ = toolbar.update(cx, |_, window, _| window.remove_window());
         }
         e.commit_drafts();
-        e.session.elements.clone()
+        e.ann.session.elements.clone()
     };
     if elements.is_empty() {
         pin::refresh_group(cx, group);
@@ -391,18 +377,7 @@ pub struct PinToolbar {
 
 fn visible_items(_tool: Tool) -> Vec<&'static str> {
     let hidden = crate::config::get().screenshot.hidden_toolbar_items;
-    visible_items_from(ITEMS, &hidden)
-}
-
-fn visible_items_from(items: &[&'static str], hidden: &[String]) -> Vec<&'static str> {
-    items
-        .iter()
-        .copied()
-        // Line style moved to the second (properties) row, same as the capture
-        // overlay: it is a property of the shape, not a tool.
-        .filter(|id| !toolbar::is_line_style(id))
-        .filter(|id| toolbar::is_visible(id, hidden))
-        .collect()
+    annotation::visible_toolbar_items(ITEMS, &hidden)
 }
 
 /// Logical layout of the toolbar window: the swatch row above, a gap, the
@@ -526,7 +501,7 @@ fn open_toolbar(cx: &mut App, group: u64, bbox: IRect) -> Option<WindowHandle<Pi
         let pin_cfg = &crate::config::get().pin;
         let has_props = edit_for_group(group).is_some_and(|edit| {
             let e = edit.borrow();
-            !annotate::prop_cells(e.session.tool, e.session.text_frame).is_empty()
+            !annotate::prop_cells(e.ann.session.tool, e.ann.session.text_frame).is_empty()
         });
         let pos = place_pin_edit_window(
             sel,
@@ -595,20 +570,7 @@ impl PinToolbar {
             window.remove_window();
             return;
         };
-        let handled = {
-            let e = &mut *edit.borrow_mut();
-            let common =
-                annotate::handle_common_toolbar(&mut e.session, &mut e.text, &mut e.color_open, id);
-            // Outline colour has its own swatches popup; every other id
-            // dismisses it. Runs after the shared dispatcher so the two
-            // popups never stay open together.
-            let outline = annotate::handle_outline_color_toolbar(
-                &mut e.session,
-                &mut e.outline_color_open,
-                id,
-            );
-            common || outline
-        };
+        let handled = edit.borrow_mut().ann.handle_toolbar(id);
         if handled {
             pin::refresh_group(cx, self.group);
             cx.notify();
@@ -637,7 +599,7 @@ impl Render for PinToolbar {
         let Some(edit) = edit_for_group(self.group) else {
             return div().size_full();
         };
-        let tool = edit.borrow().session.tool;
+        let tool = edit.borrow().ann.session.tool;
         let items = visible_items(tool);
         // Centre the (possibly shorter) bar inside the fixed frame, so adding
         // or hiding line-style buttons never shifts the whole toolbar.
@@ -646,18 +608,10 @@ impl Render for PinToolbar {
         let bar_x = (w - bar_w) / 2.0;
         let (model, swatches, shape_popup, props, outline_swatches) = {
             let e = edit.borrow();
-            let model = ToolbarModel {
-                origin: (bar_x as f32, bar_y as f32),
-                items: items.clone(),
-                tool_id: e.session.tool.id(),
-                can_undo: e.session.history.can_undo(),
-                can_redo: e.session.history.can_redo(),
-                color_open: e.color_open,
-                stroke: e.session.stroke_argb(),
-                line_style: e.session.line_style,
-                shape_open: e.session.shape_open,
-            };
-            let swatches = e.color_open.then(|| {
+            let model = e
+                .ann
+                .toolbar_model((bar_x as f32, bar_y as f32), items.clone());
+            let swatches = e.ann.color_open.then(|| {
                 let (sw, _) = toolbar::swatches_size(theme::SWATCHES.len());
                 let idx = items
                     .iter()
@@ -665,13 +619,9 @@ impl Render for PinToolbar {
                     .unwrap_or(0);
                 let bar = Rect::new(bar_x, bar_y, bar_w, toolbar::H);
                 let x = (toolbar::item_center_x(bar, idx) - sw / 2.0).clamp(0.0, (w - sw).max(0.0));
-                SwatchesModel {
-                    origin: (x as f32, 0.0),
-                    current: e.session.stroke,
-                    alpha: e.session.alpha,
-                }
+                e.ann.color_swatches_model((x as f32, 0.0))
             });
-            let shape_popup = e.session.shape_open.then(|| {
+            let shape_popup = e.ann.session.shape_open.then(|| {
                 let (pw, _) = toolbar::shape_popup_size();
                 let idx = items
                     .iter()
@@ -679,171 +629,69 @@ impl Render for PinToolbar {
                     .unwrap_or(0);
                 let bar = Rect::new(bar_x, bar_y, bar_w, toolbar::H);
                 let x = (toolbar::item_center_x(bar, idx) - pw / 2.0).clamp(0.0, (w - pw).max(0.0));
-                annotate::ShapePopupModel {
-                    origin: (x as f32, 0.0),
-                    current: if e.session.tool == Tool::Ellipse {
-                        Tool::Ellipse
-                    } else {
-                        Tool::Rect
-                    },
-                }
+                e.ann.shape_popup_model((x as f32, 0.0))
             });
-            // Which frame the row currently edits: the bubble tool carries its
-            // own body choice, the text tool carries the framed-text choice.
-            let active_frame = if e.session.tool == Tool::SpeechBubble {
-                e.session.bubble_body
-            } else {
-                e.session.text_frame
-            };
             // The properties row under the bar, centred inside the fixed
             // window frame. Content follows the active tool, exactly like the
             // capture overlay.
-            let props = {
-                let cells = annotate::prop_cells(e.session.tool, active_frame);
-                if cells.is_empty() {
-                    None
-                } else {
-                    let (pw, _) = toolbar::props_size(&cells);
-                    let x = ((w - pw) / 2.0).clamp(0.0, (w - pw).max(0.0));
-                    Some(annotate::PropsModel {
-                        origin: (x as f32, (bar_y + toolbar::H + toolbar::ANCHOR_GAP) as f32),
-                        tool: e.session.tool,
-                        stroke_enabled: e.session.stroke_enabled,
-                        fill_enabled: e.session.fill_enabled,
-                        stroke_width: e.session.stroke_width,
-                        line_style: e.session.line_style,
-                        arrow_ends: e.session.arrow_ends,
-                        arrow_head: e.session.arrow_head,
-                        badge_style: e.session.badge_style,
-                        badge_size: e.session.badge_size,
-                        corner_radius: e.session.corner_radius,
-                        text_outline_width: e.session.text_outline_width,
-                        text_outline_color: e.session.text_outline_color,
-                        outline_color_open: e.outline_color_open,
-                        spotlight_kind: e.session.spotlight_kind,
-                        text_frame: e.session.text_frame,
-                        bubble_body: e.session.bubble_body,
-                    })
-                }
-            };
+            let props =
+                {
+                    let cells = e.ann.prop_cells();
+                    if cells.is_empty() {
+                        None
+                    } else {
+                        let (pw, _) = toolbar::props_size(&cells);
+                        let x = ((w - pw) / 2.0).clamp(0.0, (w - pw).max(0.0));
+                        Some(e.ann.props_model((
+                            x as f32,
+                            (bar_y + toolbar::H + toolbar::ANCHOR_GAP) as f32,
+                        )))
+                    }
+                };
             // The outline-colour popup shares the top slot with the main
             // palette; the two are mutually exclusive, so only one is shown.
-            let outline_swatches = e.outline_color_open.then(|| {
+            let outline_swatches = e.ann.outline_color_open.then(|| {
                 let (sw, _) = toolbar::swatches_size(theme::SWATCHES.len());
-                let cells = annotate::prop_cells(e.session.tool, active_frame);
+                let cells = e.ann.prop_cells();
                 let cell = toolbar::PropCell::Btn(toolbar::PROP_TEXT_OUTLINE_COLOR);
                 let idx = cells.iter().position(|c| *c == cell).unwrap_or(0);
                 let (pw, _) = toolbar::props_size(&cells);
                 let row_x = ((w - pw) / 2.0).clamp(0.0, (w - pw).max(0.0));
                 let center = row_x + toolbar::prop_cell_x(&cells, idx) + cell.width() / 2.0;
                 let x = (center - sw / 2.0).clamp(0.0, (w - sw).max(0.0));
-                SwatchesModel {
-                    origin: (x as f32, 0.0),
-                    current: e.session.text_outline_color,
-                    alpha: (e.session.text_outline_color >> 24) as u8,
-                }
+                e.ann.outline_swatches_model((x as f32, 0.0))
             });
             (model, swatches, shape_popup, props, outline_swatches)
         };
-        let group = self.group;
         div()
             .size_full()
-            .child(annotate::toolbar_element(
-                model,
-                Rc::new(|id, this: &mut Self, window, cx| this.on_item(id, window, cx)),
-                cx,
-            ))
-            .children(swatches.map(|m| {
-                annotate::swatches_element(
-                    m,
-                    Rc::new(move |argb, _: &mut Self, _, cx| {
-                        if let Some(edit) = edit_for_group(group) {
-                            let mut e = edit.borrow_mut();
-                            e.session.set_stroke_color(argb);
-                            e.color_open = false;
-                        }
-                        cx.notify();
-                    }),
-                    Rc::new(move |f, _: &mut Self, _, cx| {
-                        if let Some(edit) = edit_for_group(group) {
-                            edit.borrow_mut()
-                                .session
-                                .set_alpha(toolbar::alpha_for_fraction(f) as f64);
-                        }
-                        cx.notify();
-                    }),
-                    cx,
-                )
-            }))
-            .children(outline_swatches.map(|m| {
-                annotate::swatches_element(
-                    m,
-                    Rc::new(move |argb, _: &mut Self, _, cx| {
-                        if let Some(edit) = edit_for_group(group) {
-                            let mut e = edit.borrow_mut();
-                            e.session.set_text_outline_color(argb);
-                            e.outline_color_open = false;
-                        }
-                        cx.notify();
-                    }),
-                    Rc::new(move |f, _: &mut Self, _, cx| {
-                        if let Some(edit) = edit_for_group(group) {
-                            let mut e = edit.borrow_mut();
-                            let a = (toolbar::alpha_for_fraction(f) as u32) << 24;
-                            let argb = a | (e.session.text_outline_color & 0x00FF_FFFF);
-                            e.session.set_text_outline_color(argb);
-                        }
-                        cx.notify();
-                    }),
-                    cx,
-                )
-            }))
-            .children(shape_popup.map(|m| {
-                annotate::shape_popup_element(
-                    m,
-                    Rc::new(|id, this: &mut Self, window, cx| this.on_item(id, window, cx)),
-                    cx,
-                )
-            }))
-            .children(props.map(|m| {
-                annotate::props_element(
-                    m,
-                    Rc::new(|id, this: &mut Self, window, cx| this.on_item(id, window, cx)),
-                    Rc::new(move |f, _: &mut Self, _, cx| {
-                        if let Some(edit) = edit_for_group(group) {
-                            edit.borrow_mut()
-                                .session
-                                .set_stroke_width(toolbar::width_for_fraction(f));
-                        }
-                        cx.notify();
-                    }),
-                    Rc::new(move |f, _: &mut Self, _, cx| {
-                        if let Some(edit) = edit_for_group(group) {
-                            edit.borrow_mut()
-                                .session
-                                .set_badge_size(toolbar::badge_radius_for_fraction(f));
-                        }
-                        cx.notify();
-                    }),
-                    Rc::new(move |f, _: &mut Self, _, cx| {
-                        if let Some(edit) = edit_for_group(group) {
-                            edit.borrow_mut()
-                                .session
-                                .set_corner_radius(toolbar::corner_radius_for_fraction(f));
-                        }
-                        cx.notify();
-                    }),
-                    Rc::new(move |f, _: &mut Self, _, cx| {
-                        if let Some(edit) = edit_for_group(group) {
-                            edit.borrow_mut()
-                                .session
-                                .set_text_outline_width(toolbar::outline_width_for_fraction(f));
-                        }
-                        cx.notify();
-                    }),
-                    cx,
-                )
-            }))
+            .child(annotation::toolbar_element(model, cx))
+            .children(swatches.map(|m| annotation::color_swatches_element(m, cx)))
+            .children(outline_swatches.map(|m| annotation::outline_swatches_element(m, cx)))
+            .children(shape_popup.map(|m| annotation::shape_popup_element(m, cx)))
+            .children(props.map(|m| annotation::props_element(m, cx)))
+    }
+}
+
+/// The pin toolbar reaches the annotation state through the group's
+/// `GroupEdit`, which can end under it (the callbacks then skip the write).
+impl annotation::AnnotationHost for PinToolbar {
+    fn with_ann<R>(&mut self, f: impl FnOnce(&mut AnnotationState) -> R) -> Option<R> {
+        let edit = edit_for_group(self.group)?;
+        let mut edit = edit.borrow_mut();
+        Some(f(&mut edit.ann))
+    }
+
+    fn on_toolbar_item(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_item(id, window, cx);
+    }
+
+    /// Colour / opacity / slider writes can restyle the selected element, which
+    /// is drawn by the pin windows, not this toolbar: repaint the whole group
+    /// like `on_item` does, so the change shows at once (as on the overlay).
+    fn after_style_write(&mut self, cx: &mut Context<Self>) {
+        pin::refresh_group(cx, self.group);
+        cx.notify();
     }
 }
 
@@ -851,6 +699,8 @@ impl Render for PinToolbar {
 mod tests {
     use super::*;
     use crate::geom::Rect as GRect;
+    use crate::overlay::annotate::TextDraft;
+    use crate::overlay::editor::Session;
     use crate::overlay::editor::Shape;
     use crate::pin::tile_pixels_for_test;
 
@@ -933,7 +783,10 @@ mod tests {
             toolbar::ERASER,
             toolbar::LINE,
         ] {
-            assert!(visible_items_from(ITEMS, &[]).contains(&id), "{id} missing");
+            assert!(
+                annotation::visible_toolbar_items(ITEMS, &[]).contains(&id),
+                "{id} missing"
+            );
         }
         for id in PIN_EXCLUDED {
             assert!(
@@ -1078,37 +931,34 @@ mod tests {
     #[test]
     fn export_commit_includes_unreleased_stroke_and_text_draft() {
         let mut edit = GroupEdit {
-            session: Session::new(),
-            text: None,
-            color_open: false,
-            outline_color_open: false,
+            ann: AnnotationState::new(),
             origin: (0, 0),
             extent: (100, 100),
             backdrop: Vec::new(),
             preparing: false,
             epoch: 0,
-            mask_cache: RefCell::new(None),
-            mosaic_cache: RefCell::new(None),
-            spotlight_cache: RefCell::new(None),
             toolbar: None,
         };
-        edit.session.tool = crate::overlay::editor::Tool::Rect;
-        edit.session
+        edit.ann.session.tool = crate::overlay::editor::Tool::Rect;
+        edit.ann
+            .session
             .pointer_pressed(crate::geom::Point { x: 4.0, y: 4.0 });
-        edit.session
+        edit.ann
+            .session
             .pointer_moved(crate::geom::Point { x: 40.0, y: 40.0 });
         let mut text = TextDraft::new(crate::geom::Point { x: 5.0, y: 50.0 });
         text.buf = "export".into();
-        edit.text = Some(text);
+        edit.ann.text = Some(text);
         edit.commit_drafts();
-        assert!(edit.text.is_none());
-        assert_eq!(edit.session.elements.len(), 2);
+        assert!(edit.ann.text.is_none());
+        assert_eq!(edit.ann.session.elements.len(), 2);
         assert!(edit
+            .ann
             .session
             .elements
             .iter()
             .any(|el| matches!(&el.shape, Shape::Text { text, .. } if text == "export")));
-        let out = flatten(&edit.session.elements, &[tile(1, 0, 100, 100, 1.0)]);
+        let out = flatten(&edit.ann.session.elements, &[tile(1, 0, 100, 100, 1.0)]);
         assert_eq!(out.len(), 1);
         assert!(marked(&out[0].1) > 0);
     }

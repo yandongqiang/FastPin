@@ -22,11 +22,7 @@ impl EntityInputHandler for OverlayView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        Some(
-            self.text_edit
-                .as_ref()?
-                .text_for_range(range_utf16, actual_range),
-        )
+        self.ann.ime_text_for_range(range_utf16, actual_range)
     }
 
     fn selected_text_range(
@@ -35,17 +31,15 @@ impl EntityInputHandler for OverlayView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        Some(self.text_edit.as_ref()?.selected_range())
+        self.ann.ime_selected_range()
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.text_edit.as_ref()?.marked_range()
+        self.ann.ime_marked_range()
     }
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        if let Some(edit) = self.text_edit.as_mut() {
-            edit.unmark();
-        }
+        self.ann.ime_unmark();
     }
 
     fn replace_text_in_range(
@@ -55,9 +49,8 @@ impl EntityInputHandler for OverlayView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(edit) = self.text_edit.as_mut() {
-            edit.replace(range_utf16, new_text);
-            annotate::sync_text_draft(&mut self.editor, &mut self.text_edit);
+        // The overlay repaints only when a draft actually changed.
+        if self.ann.ime_replace(range_utf16, new_text) {
             cx.notify();
         }
     }
@@ -70,9 +63,7 @@ impl EntityInputHandler for OverlayView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(edit) = self.text_edit.as_mut() {
-            edit.replace_and_mark(range_utf16, new_text);
-            annotate::sync_text_draft(&mut self.editor, &mut self.text_edit);
+        if self.ann.ime_replace_and_mark(range_utf16, new_text) {
             cx.notify();
         }
     }
@@ -84,9 +75,9 @@ impl EntityInputHandler for OverlayView {
         window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let edit = self.text_edit.as_ref()?;
         let scale = window.scale_factor().max(0.01);
-        Some(edit.ime_bounds(element_bounds, Point { x: 0.0, y: 0.0 }, scale))
+        self.ann
+            .ime_bounds(element_bounds, Point { x: 0.0, y: 0.0 }, scale)
     }
 
     fn character_index_for_point(
@@ -96,6 +87,31 @@ impl EntityInputHandler for OverlayView {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         None
+    }
+}
+
+/// Pointer press state: whether a button is held, where it went down, what it
+/// hit, the selection at press time and the right-click release gate.
+pub(super) struct PressState {
+    pub(super) down: bool,
+    pub(super) down_pt: Point,
+    pub(super) from_drag: bool,
+    pub(super) hit: SelectionHitKind,
+    sel_at_press: Rect,
+    /// 右键按下丢弃文字草稿后吞掉随后的松开，避免顺带取消整个截图。
+    right_click: annotate::RightClickGate,
+}
+
+impl PressState {
+    pub(super) fn new() -> Self {
+        Self {
+            down: false,
+            down_pt: Point { x: 0.0, y: 0.0 },
+            from_drag: false,
+            hit: SelectionHitKind::None,
+            sel_at_press: Rect::new(0.0, 0.0, 0.0, 0.0),
+            right_click: annotate::RightClickGate::default(),
+        }
     }
 }
 
@@ -118,19 +134,17 @@ impl OverlayView {
         }
         // The toolbar and the popup occlude and stop propagation, so reaching
         // here means the click landed outside both.
-        self.color_open = false;
-        self.outline_color_open = false;
-        self.editor.shape_open = false;
+        self.ann.close_popups();
         // Any click dismisses the last "copied colour / format" notice.
-        self.last_color_notice = None;
+        self.magnifier.last_color_notice = None;
         if event.button == MouseButton::Right {
             // Cancel happens on release (same as the C# WM_RBUTTONUP path),
             // so a right press mid-capture does nothing yet.
             if self.phase == Phase::LongCapturing {
                 return;
             }
-            let discarded = annotate::discard_text_draft(&mut self.editor, &mut self.text_edit);
-            self.right_click.pressed(discarded);
+            let discarded = self.ann.discard_text();
+            self.press.right_click.pressed(discarded);
             if discarded {
                 cx.notify();
                 return;
@@ -154,11 +168,7 @@ impl OverlayView {
             // the backdrop also activates this window, which would steal the
             // wheel back -- hand the foreground to the scroll target again.
             if let Some(state) = self.long.as_mut() {
-                let center = POINT {
-                    x: state.abs_x + (state.w / 2) as i32,
-                    y: state.abs_y + (state.h / 2) as i32,
-                };
-                state.target = focus_window_under(crate::platform::hwnd_of(window), center);
+                state.refocus_target(crate::platform::hwnd_of(window));
             }
             return;
         }
@@ -176,7 +186,7 @@ impl OverlayView {
         self.invalidate_pending_result();
         crate::perf::log_diag(&format!(
             "root mouse_down: canvas phase={:?} tool={:?} mouse=({:.0},{:.0})",
-            self.phase, self.editor.tool, self.mouse.x, self.mouse.y
+            self.phase, self.ann.session.tool, self.mouse.x, self.mouse.y
         ));
         self.commit_text_draft();
         // A left double-click on a finished crop runs the configured shortcut.
@@ -191,9 +201,9 @@ impl OverlayView {
         {
             return;
         }
-        self.down = true;
-        self.down_pt = self.mouse;
-        self.hit = SelectionHitKind::None;
+        self.press.down = true;
+        self.press.down_pt = self.mouse;
+        self.press.hit = SelectionHitKind::None;
         if self.phase == Phase::Active && self.has_sel {
             self.on_active_press();
         }
@@ -203,17 +213,17 @@ impl OverlayView {
     /// Fold a pending text draft into the document. Any click that leaves the text
     /// field -- canvas or toolbar -- has to run this or the typed text is lost.
     pub(super) fn commit_text_draft(&mut self) {
-        annotate::commit_text_draft(&mut self.editor, &mut self.text_edit);
+        self.ann.commit_text();
     }
 
     fn on_active_press(&mut self) {
-        match self.editor.tool {
+        match self.ann.session.tool {
             Tool::Select => {
-                self.hit = hit_test(self.selection, self.mouse, 8.0);
+                self.press.hit = hit_test(self.selection, self.mouse, 8.0);
                 // A press fully outside the crop means "start over" when 点击外部
                 // is configured to recreate. Drawing tools keep their own press
                 // handling below and are deliberately left alone.
-                if self.hit == SelectionHitKind::None
+                if self.press.hit == SelectionHitKind::None
                     && matches!(
                         crate::config::get().screenshot.click_outside,
                         crate::config::ClickOutside::Recreate
@@ -222,13 +232,13 @@ impl OverlayView {
                     self.restart_selection();
                     return;
                 }
-                self.sel_at_press = self.selection;
-                let on_handle =
-                    self.hit != SelectionHitKind::None && self.hit != SelectionHitKind::Inside;
+                self.press.sel_at_press = self.selection;
+                let on_handle = self.press.hit != SelectionHitKind::None
+                    && self.press.hit != SelectionHitKind::Inside;
                 if !on_handle {
-                    self.editor.pointer_pressed(self.mouse);
-                    if self.editor.selected_id.is_some() {
-                        self.hit = SelectionHitKind::None;
+                    self.ann.session.pointer_pressed(self.mouse);
+                    if self.ann.session.selected_id.is_some() {
+                        self.press.hit = SelectionHitKind::None;
                     }
                 }
             }
@@ -236,13 +246,12 @@ impl OverlayView {
             // stroke begin off-frame and appear out of nowhere, and a text caret
             // placed outside would be invisible while the user typed into it.
             _ if !self.selection.contains(self.mouse) => {
-                self.down = false;
+                self.press.down = false;
             }
             _ => {
-                let press = self.editor.pointer_pressed(self.mouse);
-                if let Some(draft) = TextDraft::for_press(&mut self.editor, press, self.mouse) {
-                    self.down = false;
-                    self.text_edit = Some(draft);
+                if self.ann.press(self.mouse) {
+                    // A text input opened: the press ends here, no drag follows.
+                    self.press.down = false;
                 }
             }
         }
@@ -254,11 +263,11 @@ impl OverlayView {
     fn restart_selection(&mut self) {
         self.selection = Rect::new(0.0, 0.0, 0.0, 0.0);
         self.has_sel = false;
-        self.from_drag = false;
-        self.hit = SelectionHitKind::None;
+        self.press.from_drag = false;
+        self.press.hit = SelectionHitKind::None;
         self.hover = None;
-        self.candidates_at = None;
-        self.uia_pending = None;
+        self.picker.candidates_at = None;
+        self.picker.uia_pending = None;
         self.phase = Phase::Selecting;
     }
 
@@ -326,44 +335,11 @@ impl OverlayView {
         // A trim drag outranks the canvas tools: it owns the pointer from press
         // to release, even after it leaves the thumbnail. Recomputing from the
         // press-time range keeps the pointer delta authoritative.
-        if let Some(drag) = self.long.as_ref().and_then(|s| s.trim_drag.as_ref()) {
-            // start_ptr was captured from event.position in logical pixels and
-            // thumb_extent is measured in logical pixels too; converting the
-            // pointer again would put the drag delta in the wrong unit.
-            let pointer = f32::from(if drag.axis == Axis::Horizontal {
-                event.position.x
-            } else {
-                event.position.y
-            });
-            let delta = pointer - drag.start_ptr;
-            let edge = drag.edge;
-            let start_range = drag.start_range;
-            let thumb_extent = drag.thumb_extent;
-            if let Some(state) = self.long.as_mut() {
-                let canvas = state.total_height.max(1) as u32;
-                let next = match edge {
-                    crate::longtrim::TrimHit::Handle(which) => crate::longtrim::dragged_edge(
-                        start_range,
-                        which,
-                        match which {
-                            crate::longtrim::TrimEdge::Top => start_range.top,
-                            crate::longtrim::TrimEdge::Bottom => start_range.bottom,
-                        },
-                        delta,
-                        thumb_extent,
-                        canvas,
-                    ),
-                    crate::longtrim::TrimHit::Band => {
-                        crate::longtrim::dragged_band(start_range, delta, thumb_extent, canvas)
-                    }
-                    crate::longtrim::TrimHit::None => None,
-                };
-                if let Some(next) = next {
-                    state.trim = next;
-                }
+        if let Some(state) = self.long.as_mut() {
+            if state.drag_trim(event.position) {
+                cx.notify();
+                return;
             }
-            cx.notify();
-            return;
         }
         self.mouse = Self::pointer_to_capture(event.position, window.scale_factor());
         self.on_move(window);
@@ -383,7 +359,7 @@ impl OverlayView {
         // it, so the click that ends a drag is not also read as a canvas click.
         if event.button == MouseButton::Left {
             if let Some(state) = self.long.as_mut() {
-                if state.trim_drag.take().is_some() {
+                if state.end_trim_drag() {
                     cx.notify();
                     return;
                 }
@@ -391,11 +367,11 @@ impl OverlayView {
         }
         if event.button == MouseButton::Right {
             // 按下已经丢弃了文字草稿：这次松开到此为止，不再取消截图。
-            if self.right_click.released() {
+            if self.press.right_click.released() {
                 cx.notify();
                 return;
             }
-            if annotate::discard_text_draft(&mut self.editor, &mut self.text_edit) {
+            if self.ann.discard_text() {
                 cx.notify();
                 return;
             }
@@ -427,23 +403,21 @@ impl OverlayView {
     }
 
     fn on_move(&mut self, window: &mut Window) {
-        if self.down && self.phase == Phase::Selecting {
-            let dx = (self.mouse.x - self.down_pt.x).abs();
-            let dy = (self.mouse.y - self.down_pt.y).abs();
+        if self.press.down && self.phase == Phase::Selecting {
+            let dx = (self.mouse.x - self.press.down_pt.x).abs();
+            let dy = (self.mouse.y - self.press.down_pt.y).abs();
             if dx > MIN_RECT || dy > MIN_RECT {
-                self.selection =
-                    Rect::normalized(self.down_pt.x, self.down_pt.y, self.mouse.x, self.mouse.y);
-                self.from_drag = true;
+                self.selection = Rect::normalized(
+                    self.press.down_pt.x,
+                    self.press.down_pt.y,
+                    self.mouse.x,
+                    self.mouse.y,
+                );
+                self.press.from_drag = true;
                 self.has_sel = true;
             }
-        } else if self.down && self.phase == Phase::Active {
-            if self.editor.tool != Tool::Select && self.editor.tool != Tool::Text {
-                self.editor.resume_press(self.down_pt);
-                self.editor.pointer_moved(self.mouse);
-                return;
-            }
-            if self.editor.is_dragging() && self.editor.selected_id.is_some() {
-                self.editor.pointer_moved(self.mouse);
+        } else if self.press.down && self.phase == Phase::Active {
+            if self.ann.drag(self.press.down_pt, self.mouse) {
                 return;
             }
             let bounds = Rect::new(
@@ -452,29 +426,34 @@ impl OverlayView {
                 self.freeze_size.0 as f64,
                 self.freeze_size.1 as f64,
             );
-            if self.hit == SelectionHitKind::Inside {
+            if self.press.hit == SelectionHitKind::Inside {
                 self.selection = move_rect(
-                    self.sel_at_press,
-                    self.mouse.x - self.down_pt.x,
-                    self.mouse.y - self.down_pt.y,
+                    self.press.sel_at_press,
+                    self.mouse.x - self.press.down_pt.x,
+                    self.mouse.y - self.press.down_pt.y,
                     bounds,
                 );
-            } else if self.hit != SelectionHitKind::None {
-                self.selection =
-                    resize_rect(self.sel_at_press, self.hit, self.mouse, bounds, MIN_RECT);
+            } else if self.press.hit != SelectionHitKind::None {
+                self.selection = resize_rect(
+                    self.press.sel_at_press,
+                    self.press.hit,
+                    self.mouse,
+                    bounds,
+                    MIN_RECT,
+                );
             }
         } else if self.phase == Phase::Selecting {
             // Recompute candidates when the mouse moves to a new pixel.
-            if self.candidates_at != Some(self.mouse) {
+            if self.picker.candidates_at != Some(self.mouse) {
                 let hwnd = crate::platform::hwnd_of(window);
                 let pt = POINT {
                     x: (self.mouse.x + self.origin_x as f64) as i32,
                     y: (self.mouse.y + self.origin_y as f64) as i32,
                 };
                 let cached = uia_cache_usable(
-                    self.uia_last_target,
+                    self.picker.uia_last_target,
                     window_under_point(hwnd, pt),
-                    self.uia_last_point,
+                    self.picker.uia_last_point,
                     pt,
                 );
                 // 只有缓存不可用时才丢弃在途查询并重新发起。缓存可用时保留
@@ -482,20 +461,20 @@ impl OverlayView {
                 // 否则每换一像素就 uia_epoch+=1，旧回执必被 epoch 不匹配
                 // 丢弃，UIA 结果只在鼠标完全停下时才落地。
                 if !cached {
-                    self.uia_pending = None;
+                    self.picker.uia_pending = None;
                     self.request_uia(hwnd, pt);
                 }
                 // 复用前按当前点重新验证：旧点处的元素矩形不能原样进入候选表，
                 // 否则触顶 100 时会挤掉当前位置的有效边界。
                 let filtered;
                 let uia: &[RECT] = if cached {
-                    filtered = filter_uia_for_point(&self.uia_last, pt, UIA_CACHE_PAD);
+                    filtered = filter_uia_for_point(&self.picker.uia_last, pt, UIA_CACHE_PAD);
                     &filtered
                 } else {
                     &[]
                 };
                 let candidates = detect_candidates(
-                    self.smart_selection,
+                    self.picker.smart_selection,
                     hwnd,
                     pt,
                     self.origin_x,
@@ -504,15 +483,15 @@ impl OverlayView {
                     self.freeze_size.1,
                     uia,
                 );
-                self.candidates = candidates;
-                self.candidates_at = Some(self.mouse);
+                self.picker.candidates = candidates;
+                self.picker.candidates_at = Some(self.mouse);
             }
             // Candidates are ordered deepest-first, but still ask for the one
             // containing the cursor so a stale or empty list cannot snap to an
             // unrelated pane.
             self.hover = crate::smart_selection::preview_rect(
-                self.smart_selection,
-                &self.candidates,
+                self.picker.smart_selection,
+                &self.picker.candidates,
                 self.mouse,
             );
         }
@@ -521,29 +500,26 @@ impl OverlayView {
     /// Returns true when the fresh selection should be confirmed right away:
     /// the copy-only flow never enters the toolbar phase.
     fn on_up(&mut self) -> bool {
-        if !self.down {
+        if !self.press.down {
             return false;
         }
-        self.down = false;
+        self.press.down = false;
         if self.phase == Phase::Active {
-            let press = self.editor.pointer_released();
             // 对话气泡：拖出主体松开后进入文字输入，输入框以该气泡为目标。
-            if let Some(draft) = TextDraft::for_press(&mut self.editor, press, self.mouse) {
-                self.text_edit = Some(draft);
-            }
+            self.ann.release(self.mouse);
             return false;
         }
         if self.phase == Phase::Selecting {
-            let dx = (self.mouse.x - self.down_pt.x).abs();
-            let dy = (self.mouse.y - self.down_pt.y).abs();
+            let dx = (self.mouse.x - self.press.down_pt.x).abs();
+            let dy = (self.mouse.y - self.press.down_pt.y).abs();
             let selected = if dx <= MIN_RECT && dy <= MIN_RECT {
                 if let Some(rect) = crate::smart_selection::preview_rect(
-                    self.smart_selection,
-                    &self.candidates,
+                    self.picker.smart_selection,
+                    &self.picker.candidates,
                     self.mouse,
                 ) {
                     self.selection = rect;
-                    self.from_drag = false;
+                    self.press.from_drag = false;
                     self.has_sel = true;
                     true
                 } else {
@@ -553,7 +529,7 @@ impl OverlayView {
                 self.has_sel && self.selection.width > MIN_RECT && self.selection.height > MIN_RECT
             };
             if selected {
-                if self.copy_only {
+                if self.opts.copy_only {
                     return true;
                 }
                 self.phase = Phase::Active;
@@ -566,7 +542,7 @@ impl OverlayView {
         if matches!(self.phase, Phase::Active | Phase::LongCapturing) && self.has_sel {
             return Some(self.selection);
         }
-        if self.down && self.has_sel && self.selection.width > MIN_RECT {
+        if self.press.down && self.has_sel && self.selection.width > MIN_RECT {
             return Some(self.selection);
         }
         self.hover
@@ -581,7 +557,11 @@ impl OverlayView {
         if rect.width < 2.0 || rect.height < 2.0 {
             return None;
         }
-        let from_drag = if self.has_sel { self.from_drag } else { false };
+        let from_drag = if self.has_sel {
+            self.press.from_drag
+        } else {
+            false
+        };
         let (x, y, w, h) = physical_source_rect(
             rect,
             from_drag,
@@ -593,7 +573,7 @@ impl OverlayView {
         if w < 2 || h < 2 {
             return None;
         }
-        let (write_file, copy) = export_flags_for(self.copy_only);
+        let (write_file, copy) = export_flags_for(self.opts.copy_only);
         Some(OverlayResult {
             confirmed: true,
             write_file,
@@ -602,7 +582,7 @@ impl OverlayView {
             y: y as u32,
             w: w as u32,
             h: h as u32,
-            marks: self.editor.elements.clone(),
+            marks: self.ann.session.elements.clone(),
         })
     }
 
@@ -612,7 +592,7 @@ impl OverlayView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.text_edit.is_some() {
+        if self.ann.text.is_some() {
             self.commit_text_draft();
             cx.notify();
             return;
@@ -633,7 +613,7 @@ impl OverlayView {
     ) {
         // 和 Snow Shot 一致：Esc 提交正在输入的文字并结束输入，而不是丢掉。
         // 只结束输入，不顺带关闭覆盖层；再按一次 Esc 才取消截图。
-        if self.text_edit.is_some() {
+        if self.ann.text.is_some() {
             self.commit_text_draft();
             cx.notify();
             return;
@@ -648,18 +628,13 @@ impl OverlayView {
     }
 
     pub(super) fn undo_action(&mut self, _: &UndoEdit, _: &mut Window, cx: &mut Context<Self>) {
-        // The draft is not in history, so undoing past it would silently drop the
-        // previous annotation while the text field stayed on screen.
-        if !annotate::discard_text_draft(&mut self.editor, &mut self.text_edit) {
-            self.editor.undo();
-        }
+        // First undo only drops an open draft (see `AnnotationState::undo`).
+        self.ann.undo();
         cx.notify();
     }
 
     pub(super) fn redo_action(&mut self, _: &RedoEdit, _: &mut Window, cx: &mut Context<Self>) {
-        if self.text_edit.is_none() {
-            self.editor.redo();
-        }
+        self.ann.redo();
         cx.notify();
     }
 
@@ -673,9 +648,8 @@ impl OverlayView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(edit) = self.text_edit.as_mut() {
-            if event.keystroke.key == "backspace" && edit.backspace() {
-                annotate::sync_text_draft(&mut self.editor, &mut self.text_edit);
+        if self.ann.text.is_some() {
+            if event.keystroke.key == "backspace" && self.ann.backspace() {
                 cx.notify();
             }
             return;

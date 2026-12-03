@@ -13,6 +13,7 @@ impl OverlayView {
         let s = scale.max(0.01) as f64;
         let h = toolbar::H * s;
         let remembered = self
+            .opts
             .toolbar_remember_pos
             .map(|(x, y)| (x as f64 * s, y as f64 * s));
         let pos = toolbar::place_toolbar_with_policy(
@@ -21,7 +22,7 @@ impl OverlayView {
             h,
             mon,
             toolbar::ANCHOR_GAP * s,
-            self.toolbar_position,
+            self.opts.toolbar_position,
             remembered,
         );
         (pos, h)

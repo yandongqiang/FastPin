@@ -178,6 +178,49 @@ fn show_overlay_inner(
     Ok(entity)
 }
 
+/// Per-capture settings snapshot. Read once when the overlay opens so the
+/// Settings window rewriting the config mid-capture cannot reshape the UI.
+pub(super) struct CaptureOptions {
+    /// Read when the overlay is shown, not per frame: the settings window can
+    /// rewrite it while this view is alive, and the bar must not change shape
+    /// underneath a capture the user is already working in.
+    pub(super) hidden_toolbar_items: Vec<String>,
+    /// 工具栏 / 面板的位置策略，同 `hidden_toolbar_items` 开场读一次，避免
+    /// Settings 在截屏途中改写配置让画面中途跳位。
+    pub(super) toolbar_position: crate::config::ToolbarPosition,
+    pub(super) panel_position: crate::config::PanelPosition,
+    /// 「记住位置」策略使用的已存左上角（截屏逻辑像素，未乘缩放）。
+    /// 为 `None` 时布局退回「跟随选区」。
+    pub(super) toolbar_remember_pos: Option<(f32, f32)>,
+    pub(super) panel_remember_pos: Option<(f32, f32)>,
+    /// Copy-only capture: mouse-up on a fresh selection confirms immediately,
+    /// skipping the toolbar — "框选后直接复制".
+    pub(super) copy_only: bool,
+    /// 截屏显示开关：打开覆盖层时从配置读一次，整场截屏内保持不变，
+    /// Settings 窗口在截屏途中改写配置也不会让画面中途变形。
+    pub(super) show_magnifier: bool,
+    pub(super) show_info_bar: bool,
+    pub(super) show_guides: bool,
+    pub(super) show_shortcut_hints: bool,
+}
+
+impl CaptureOptions {
+    pub(super) fn from_config(screenshot: &crate::config::Screenshot, copy_only: bool) -> Self {
+        Self {
+            hidden_toolbar_items: crate::config::get().screenshot.hidden_toolbar_items,
+            toolbar_position: screenshot.toolbar_position,
+            panel_position: screenshot.panel_position,
+            toolbar_remember_pos: screenshot.toolbar_remember_pos,
+            panel_remember_pos: screenshot.panel_remember_pos,
+            copy_only,
+            show_magnifier: screenshot.show_magnifier,
+            show_info_bar: screenshot.show_info_bar,
+            show_guides: screenshot.show_guides,
+            show_shortcut_hints: screenshot.show_shortcut_hints,
+        }
+    }
+}
+
 impl OverlayView {
     fn placeholder(cx: &mut Context<Self>) -> Self {
         let screenshot = crate::config::get().screenshot;
@@ -189,67 +232,21 @@ impl OverlayView {
             focus_handle: cx.focus_handle(),
             cap: None,
             perf: Rc::new(RefCell::new(None)),
-            freeze_swap: None,
-            freeze_generation: None,
-            recovering_gpu: false,
+            display: DisplayState::new(None, None),
             origin_x: 0,
             origin_y: 0,
             phase: Phase::Selecting,
-            down: false,
-            down_pt: Point { x: 0.0, y: 0.0 },
-            from_drag: false,
+            press: PressState::new(),
             has_sel: false,
-            windows: Vec::new(),
-            candidates: Vec::new(),
-            smart_selection: crate::config::SmartSelectionMode::default(),
-            candidates_at: None,
-            uia_pending: None,
-            uia_last: Vec::new(),
-            uia_last_target: None,
-            uia_last_point: POINT::default(),
-            uia_epoch: 0,
-            uia_session: 0,
-            uia_timeouts: 0,
-            uia_blocked_hwnd: None,
-            monitor_rects: Vec::new(),
-            display_vd_origin: None,
-            resync_pending: false,
-            resync_self_change: false,
-            display_subscription: None,
-            hit: SelectionHitKind::None,
-            sel_at_press: Rect::new(0.0, 0.0, 0.0, 0.0),
+            picker: PickerState::new(crate::config::SmartSelectionMode::default()),
             start: Instant::now(),
             visible: false,
-            mag: None,
-            mag_origin: None,
-            editor: Session::new(),
-            text_edit: None,
-            right_click: annotate::RightClickGate::default(),
-            mosaic_cache: RefCell::new(None),
-            mask_cache: RefCell::new(None),
-            spotlight_cache: RefCell::new(None),
-            panel: None,
-            panel_text: None,
-            capture_warning: None,
-            hidden_toolbar_items: crate::config::get().screenshot.hidden_toolbar_items,
-            toolbar_position: screenshot.toolbar_position,
-            panel_position: screenshot.panel_position,
-            toolbar_remember_pos: screenshot.toolbar_remember_pos,
-            panel_remember_pos: screenshot.panel_remember_pos,
-            copy_only: false,
-            show_magnifier: screenshot.show_magnifier,
-            show_info_bar: screenshot.show_info_bar,
-            show_guides: screenshot.show_guides,
-            show_shortcut_hints: screenshot.show_shortcut_hints,
-            picked_color: None,
-            color_format: crate::colorpicker::ColorFormat::Hex,
-            last_color_notice: None,
-            color_open: false,
-            outline_color_open: false,
+            magnifier: MagnifierState::new(),
+            ann: AnnotationState::new(),
+            recog: RecognitionState::new(None, None),
+            opts: CaptureOptions::from_config(&screenshot, false),
             long: None,
             long_seq: 0,
-            result_seq: 0,
-            recognition_in_flight: false,
         }
     }
 
@@ -273,67 +270,24 @@ impl OverlayView {
             focus_handle: cx.focus_handle(),
             cap: Some(cap),
             perf: Rc::new(RefCell::new(Some(perf))),
-            freeze_swap: Some(swap),
-            freeze_generation,
-            recovering_gpu: false,
+            display: DisplayState::new(Some(swap), freeze_generation),
             origin_x: 0,
             origin_y: 0,
             phase: Phase::Selecting,
-            down: false,
-            down_pt: Point { x: 0.0, y: 0.0 },
-            from_drag: false,
+            press: PressState::new(),
             has_sel: false,
-            windows: Vec::new(),
-            candidates: Vec::new(),
-            smart_selection,
-            candidates_at: None,
-            uia_pending: None,
-            uia_last: Vec::new(),
-            uia_last_target: None,
-            uia_last_point: POINT::default(),
-            uia_epoch: 0,
-            uia_session: 0,
-            uia_timeouts: 0,
-            uia_blocked_hwnd: None,
-            monitor_rects: Vec::new(),
-            display_vd_origin: None,
-            resync_pending: false,
-            resync_self_change: false,
-            display_subscription: None,
-            hit: SelectionHitKind::None,
-            sel_at_press: Rect::new(0.0, 0.0, 0.0, 0.0),
+            picker: PickerState::new(smart_selection),
             start: Instant::now(),
             visible: true,
-            mag: None,
-            mag_origin: None,
-            editor: Session::new(),
-            text_edit: None,
-            right_click: annotate::RightClickGate::default(),
-            mosaic_cache: RefCell::new(None),
-            mask_cache: RefCell::new(None),
-            spotlight_cache: RefCell::new(None),
-            panel: None,
-            panel_text: Some(cx.new(|c| TextareaState::new(window, c))),
-            capture_warning,
-            hidden_toolbar_items: crate::config::get().screenshot.hidden_toolbar_items,
-            toolbar_position: screenshot.toolbar_position,
-            panel_position: screenshot.panel_position,
-            toolbar_remember_pos: screenshot.toolbar_remember_pos,
-            panel_remember_pos: screenshot.panel_remember_pos,
-            copy_only,
-            show_magnifier: screenshot.show_magnifier,
-            show_info_bar: screenshot.show_info_bar,
-            show_guides: screenshot.show_guides,
-            show_shortcut_hints: screenshot.show_shortcut_hints,
-            picked_color: None,
-            color_format: crate::colorpicker::ColorFormat::Hex,
-            last_color_notice: None,
-            color_open: false,
-            outline_color_open: false,
+            magnifier: MagnifierState::new(),
+            ann: AnnotationState::new(),
+            recog: RecognitionState::new(
+                Some(cx.new(|c| TextareaState::new(window, c))),
+                capture_warning,
+            ),
+            opts: CaptureOptions::from_config(&screenshot, copy_only),
             long: None,
             long_seq: 0,
-            result_seq: 0,
-            recognition_in_flight: false,
         };
         view.sync_from_cap(window);
         view.register_display_resync(cx, window);
@@ -359,47 +313,28 @@ impl OverlayView {
         let missing_regions = cap.missing_regions.clone();
         self.cap = Some(cap);
         self.perf = Rc::new(RefCell::new(Some(perf)));
-        self.freeze_swap = Some(swap);
-        self.freeze_generation = self.cap.as_ref().map(|c| c.generation);
-        self.recovering_gpu = false;
+        self.display.freeze_swap = Some(swap);
+        self.display.freeze_generation = self.cap.as_ref().map(|c| c.generation);
+        self.display.recovering_gpu = false;
         self.phase = Phase::Selecting;
-        self.down = false;
-        self.from_drag = false;
+        self.press.down = false;
+        self.press.from_drag = false;
         self.has_sel = false;
-        self.hit = SelectionHitKind::None;
+        self.press.hit = SelectionHitKind::None;
         self.start = Instant::now();
         self.visible = true;
-        self.mag = None;
-        self.mag_origin = None;
-        self.editor = Session::new();
-        self.text_edit = None;
-        self.mask_cache = RefCell::new(None);
-        self.panel = None;
-        self.hidden_toolbar_items = crate::config::get().screenshot.hidden_toolbar_items;
-        self.toolbar_position = screenshot.toolbar_position;
-        self.panel_position = screenshot.panel_position;
-        self.toolbar_remember_pos = screenshot.toolbar_remember_pos;
-        self.panel_remember_pos = screenshot.panel_remember_pos;
-        self.copy_only = copy_only;
-        self.show_magnifier = screenshot.show_magnifier;
-        self.show_info_bar = screenshot.show_info_bar;
-        self.show_guides = screenshot.show_guides;
-        self.show_shortcut_hints = screenshot.show_shortcut_hints;
-        self.picked_color = None;
-        self.last_color_notice = None;
-        self.smart_selection = smart_selection;
-        self.candidates.clear();
-        self.candidates_at = None;
-        // 上一张图的 UIA 回执和缓存都不能落到这一张图上。
-        self.uia_pending = None;
-        self.uia_last.clear();
-        self.uia_last_target = None;
-        // 新一轮截图：worker 据此刷新 snow-shot selector 的窗口快照。
-        self.uia_session = self.uia_session.wrapping_add(1);
-        self.uia_timeouts = 0;
-        self.uia_blocked_hwnd = None;
-        self.color_open = false;
-        self.outline_color_open = false;
+        self.magnifier.mag = None;
+        self.magnifier.mag_origin = None;
+        self.ann.session = Session::new();
+        self.ann.text = None;
+        self.ann.mask_cache = RefCell::new(None);
+        self.recog.panel = None;
+        self.opts = CaptureOptions::from_config(&screenshot, copy_only);
+        self.magnifier.picked_color = None;
+        self.magnifier.last_color_notice = None;
+        self.picker.reset_for_capture(smart_selection);
+        self.ann.color_open = false;
+        self.ann.outline_color_open = false;
         self.long = None;
         self.long_seq = self.long_seq.wrapping_add(1);
         // 新一轮截图：上一张图的 OCR / 翻译回执不能再落到这张图上。
@@ -408,7 +343,7 @@ impl OverlayView {
         self.sync_from_cap(window);
         // 多显示器时某一路 WGC/DXGI 都失败会留下空白区域。采集层已写日志，
         // 这里用独立于 panel 的常驻横幅提示：panel 在选区完成前不会渲染。
-        self.capture_warning = missing_regions_warning(&missing_regions);
+        self.recog.capture_warning = missing_regions_warning(&missing_regions);
         cx.notify();
     }
 
@@ -448,7 +383,7 @@ impl OverlayView {
     /// Capture-origin tag persisted with history records. The overlay is only
     /// opened for region or copy-only shots; long previews tag themselves.
     pub(super) fn capture_source(&self) -> &'static str {
-        if self.copy_only {
+        if self.opts.copy_only {
             "copyOnly"
         } else {
             "region"
@@ -544,7 +479,7 @@ impl OverlayView {
         // same space (monitor rects are already shifted by origin_x/origin_y).
         let cx = self.selection.x + self.selection.width / 2.0;
         let cy = self.selection.y + self.selection.height / 2.0;
-        for m in &self.monitor_rects {
+        for m in &self.display.monitor_rects {
             if cx >= m.x && cx < m.x + m.width && cy >= m.y && cy < m.y + m.height {
                 return *m;
             }
@@ -555,18 +490,6 @@ impl OverlayView {
             self.freeze_size.0 as f64,
             self.freeze_size.1 as f64,
         )
-    }
-
-    pub(super) fn mark_masks(&self, marks: &[Element]) -> Vec<Option<Rc<ElementRuns>>> {
-        annotate::mark_masks(&self.mask_cache, marks)
-    }
-
-    pub(super) fn spotlight_dim_runs(
-        &self,
-        bounds: Rect,
-        marks: &[Element],
-    ) -> Option<Rc<Vec<CoverageRun>>> {
-        annotate::spotlight_dim_runs(&self.spotlight_cache, bounds, marks)
     }
 
     /// What OCR reads is the annotated crop, same as the C# `FlattenSelection`:

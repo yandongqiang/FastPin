@@ -60,18 +60,51 @@ pub(super) fn missing_regions_warning(regions: &[crate::capture::MissingRegion])
     ))
 }
 
+/// Recognition state: the result panel, its selectable text, the capture
+/// warning banner and the sequence / in-flight guards for background results.
+pub(super) struct RecognitionState {
+    pub(super) panel: Option<Panel>,
+    /// OCR / 翻译结果的可选取文本状态；只读 Textarea 支持鼠标拖拽选一部分复制。
+    /// placeholder 没有 window，无法创建 TextareaState，因此是 Option。
+    panel_text: Option<Entity<TextareaState>>,
+    /// 多显示器采集中缺失区域的可见告警。独立于 panel：panel 依赖 toolbar
+    /// 几何，在选区完成前根本不会渲染，而采集失败发生在选区之前。
+    pub(super) capture_warning: Option<String>,
+    /// OCR / 翻译序号：选区重画或新截图都会推进它，后台任务回执带旧序号时
+    /// 直接丢弃，避免上一次截图的识别 / 翻译内容显示在新选区的面板里。
+    result_seq: u64,
+    /// 统一识别后台任务是否已发起。与 busy()（过程面板）分开：正常识别不
+    /// 展示过程窗口，只在失败时弹面板；这个标志只防重复点击。
+    recognition_in_flight: bool,
+}
+
+impl RecognitionState {
+    pub(super) fn new(
+        panel_text: Option<Entity<TextareaState>>,
+        capture_warning: Option<String>,
+    ) -> Self {
+        Self {
+            panel: None,
+            panel_text,
+            capture_warning,
+            result_seq: 0,
+            recognition_in_flight: false,
+        }
+    }
+}
+
 impl OverlayView {
     /// 选区即将被重画 / 移动：推进识别序号并撤掉旧面板。
     /// 后台 OCR / 翻译回执带着旧序号返回时会被丢弃；清掉面板（包括 busy 的
     /// 「识别中…」）则保证新选区能立刻重新发起识别，也避免旧结果被复制。
     pub(super) fn invalidate_pending_result(&mut self) {
-        self.result_seq = next_result_seq(self.result_seq);
-        self.panel = None;
-        self.recognition_in_flight = false;
+        self.recog.result_seq = next_result_seq(self.recog.result_seq);
+        self.recog.panel = None;
+        self.recog.recognition_in_flight = false;
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.panel.as_ref().is_some_and(|p| p.busy)
+        self.recog.panel.as_ref().is_some_and(|p| p.busy)
     }
 
     pub(super) fn show_panel(
@@ -93,7 +126,7 @@ impl OverlayView {
         url: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.panel = Some(Panel {
+        self.recog.panel = Some(Panel {
             title: title.to_string().into(),
             body: body.into(),
             busy,
@@ -108,24 +141,24 @@ impl OverlayView {
     /// 翻译都在结果窗口里按需触发，点击前不会发起任何云端请求。
     pub(super) fn run_ocr(&mut self, cx: &mut Context<Self>) {
         // Inference is ~130 ms; without this a double click queues two of them.
-        if self.busy() || self.recognition_in_flight {
+        if self.busy() || self.recog.recognition_in_flight {
             crate::perf::log_diag(&format!(
                 "ocr skip: busy={} in_flight={} panel_busy={} seq={}",
                 self.busy(),
-                self.recognition_in_flight,
-                self.panel.as_ref().is_some_and(|p| p.busy),
-                self.result_seq
+                self.recog.recognition_in_flight,
+                self.recog.panel.as_ref().is_some_and(|p| p.busy),
+                self.recog.result_seq
             ));
             return;
         }
         // 截屏可能因 GPU 上下文暂不可用、暂态读回失败而偶发。先丢弃残留面板，
         // 截屏失败时重试一次，避免「点了识别却没正确截屏，必须重新选择再点」。
-        self.panel = None;
+        self.recog.panel = None;
         // 正常识别不展示过程窗口；只有下面失败分支才会 show_panel。
-        self.recognition_in_flight = true;
+        self.recog.recognition_in_flight = true;
         cx.notify();
         // 选区重画会推进 result_seq；回执序号不一致时直接丢弃。
-        let gen = self.result_seq;
+        let gen = self.recog.result_seq;
         self.ocr_attempt(cx, gen, false);
     }
 
@@ -144,7 +177,7 @@ impl OverlayView {
             Ok(pixels) => pixels,
             Err(e) => {
                 crate::perf::log_diag(&format!("ocr capture failed: {e}"));
-                self.recognition_in_flight = false;
+                self.recog.recognition_in_flight = false;
                 self.show_panel("失败", e, false, cx);
                 return;
             }
@@ -158,10 +191,10 @@ impl OverlayView {
             // 结果窗口要新建窗口，不能在实体自己的 update 里借用同一个窗口，
             // 否则 gpui 会 double-lease。先只在 update 里改面板，再回到 App 层。
             let update = this.update(cx, |this, cx| -> Option<String> {
-                let accept = should_accept_result(gen, this.result_seq) && this.visible;
+                let accept = should_accept_result(gen, this.recog.result_seq) && this.visible;
                 crate::perf::log_diag(&format!(
                     "ocr done len={recognized_len} accept={accept} gen={gen} seq={} retried={retried} err={}",
-                    this.result_seq,
+                    this.recog.result_seq,
                     recognized
                         .as_ref()
                         .err()
@@ -170,13 +203,13 @@ impl OverlayView {
                 ));
                 if !accept {
                     // 无论结果是否被接受，都要释放防重复点击标志。
-                    this.recognition_in_flight = false;
+                    this.recog.recognition_in_flight = false;
                     return None;
                 }
                 match recognized {
                     Ok(text) if !text.trim().is_empty() => {
-                        this.recognition_in_flight = false;
-                        this.panel = None;
+                        this.recog.recognition_in_flight = false;
+                        this.recog.panel = None;
                         this.visible = false;
                         cx.notify();
                         Some(text)
@@ -186,13 +219,13 @@ impl OverlayView {
                         if !retried {
                             this.ocr_attempt(cx, gen, true);
                         } else {
-                            this.recognition_in_flight = false;
+                            this.recog.recognition_in_flight = false;
                             this.show_panel(OCR_TITLE, "未识别到文字".into(), false, cx);
                         }
                         None
                     }
                     Err(e) => {
-                        this.recognition_in_flight = false;
+                        this.recog.recognition_in_flight = false;
                         this.show_panel("识别失败", e.to_string(), false, cx);
                         None
                     }
@@ -200,7 +233,7 @@ impl OverlayView {
             });
             // 无论 update 成败，都不能把防重复点击标志留在 set 状态。
             if update.is_err() {
-                let _ = this.update(cx, |this, _| this.recognition_in_flight = false);
+                let _ = this.update(cx, |this, _| this.recog.recognition_in_flight = false);
             }
             let text = update.ok().flatten();
             if let Some(text) = text {
@@ -236,7 +269,7 @@ impl OverlayView {
         };
         self.show_panel(TRANSLATE_TITLE, "翻译中…".into(), true, cx);
         // 同 OCR：先记下序号，回执过期就不写面板。
-        let gen = self.result_seq;
+        let gen = self.recog.result_seq;
         let task = cx.background_spawn(async move {
             if crate::ocr::models_available() {
                 if let Ok(source) = crate::ocr::recognize(&px, w, h, stride) {
@@ -250,7 +283,7 @@ impl OverlayView {
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
-                if !should_accept_result(gen, this.result_seq) || !this.visible {
+                if !should_accept_result(gen, this.recog.result_seq) || !this.visible {
                     return;
                 }
                 match outcome {
@@ -275,12 +308,12 @@ impl OverlayView {
             }
         };
         self.show_panel("条码识别", "识别中…".into(), true, cx);
-        let gen = self.result_seq;
+        let gen = self.recog.result_seq;
         let task = cx.background_spawn(async move { crate::barcode::recognize(&px, w, h, stride) });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
-                if !should_accept_result(gen, this.result_seq) || !this.visible {
+                if !should_accept_result(gen, this.recog.result_seq) || !this.visible {
                     return;
                 }
                 match outcome {
@@ -340,13 +373,13 @@ impl OverlayView {
     }
 
     fn copy_panel(&mut self, cx: &mut Context<Self>) {
-        let Some(panel) = self.panel.as_ref() else {
+        let Some(panel) = self.recog.panel.as_ref() else {
             return;
         };
         if panel.busy {
             return;
         }
-        // 先克隆出正文再放手 self.panel 的借用，下面失败分支要改面板本身。
+        // 先克隆出正文再放手 self.recog.panel 的借用，下面失败分支要改面板本身。
         let body = panel.body.to_string();
         if let Err(e) = crate::codec::set_clipboard_text(&body) {
             crate::perf::log_app(&format!("clipboard text failed: {e}"));
@@ -358,7 +391,7 @@ impl OverlayView {
 
     /// 条码识别结果的「保存 TXT」：保存完整正文，不受面板里的局部选择影响。
     fn save_panel_txt(&mut self, cx: &mut Context<Self>) {
-        let Some(panel) = self.panel.as_ref() else {
+        let Some(panel) = self.recog.panel.as_ref() else {
             return;
         };
         if panel.busy || !panel.save_txt {
@@ -389,7 +422,7 @@ impl OverlayView {
     }
 
     fn open_panel_url(&mut self, cx: &mut Context<Self>) {
-        let Some(url) = self.panel.as_ref().and_then(|p| p.url.clone()) else {
+        let Some(url) = self.recog.panel.as_ref().and_then(|p| p.url.clone()) else {
             return;
         };
         match crate::update::open_external_url(&url) {
@@ -416,7 +449,7 @@ impl OverlayView {
     /// 采集告警横幅：不依赖 toolbar/selection 几何，截图一落下就能看见，且
     /// 不会被首次鼠标按下时的 `invalidate_pending_result()` 清掉。
     pub(super) fn capture_warning_element(&self) -> Option<impl IntoElement> {
-        let text = self.capture_warning.as_ref()?;
+        let text = self.recog.capture_warning.as_ref()?;
         Some(
             div()
                 .id("overlay-capture-warning")
@@ -464,11 +497,11 @@ impl OverlayView {
         geom: Option<Rect>,
         mon: Rect,
     ) -> Option<impl IntoElement> {
-        let panel = self.panel.as_ref()?;
+        let panel = self.recog.panel.as_ref()?;
         let bar = geom?;
         // 同步只读 Textarea 的文本。只在内容变化时 set_value，避免每帧重置
         // 用户正在进行的部分选中。
-        let text_state = self.panel_text.as_ref()?;
+        let text_state = self.recog.panel_text.as_ref()?;
         if text_state.read(cx).value() != *panel.body {
             text_state.update(cx, |state, c| {
                 state.set_value(panel.body.clone(), window, c);
@@ -492,8 +525,10 @@ impl OverlayView {
             mon,
             toolbar::ANCHOR_GAP,
             PANEL_MARGIN as f64,
-            self.panel_position,
-            self.panel_remember_pos.map(|(x, y)| (x as f64, y as f64)),
+            self.opts.panel_position,
+            self.opts
+                .panel_remember_pos
+                .map(|(x, y)| (x as f64, y as f64)),
         );
         let el = div()
             .id("overlay-panel")

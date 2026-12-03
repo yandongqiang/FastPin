@@ -9,14 +9,7 @@ use super::*;
 /// Line style (solid / dashed / cloud) is a property of closed shapes only, so
 /// those buttons live on the bar only while a shape tool is active.
 pub(crate) fn toolbar_items_for(_tool: Tool, hidden: &[String]) -> Vec<&'static str> {
-    PHASE1_ITEMS
-        .iter()
-        .copied()
-        // Line style is a property, not a tool: it lives on the second row now,
-        // for every tool that draws an outline.
-        .filter(|id| !toolbar::is_line_style(id))
-        .filter(|id| toolbar::is_visible(id, hidden))
-        .collect()
+    annotation::visible_toolbar_items(PHASE1_ITEMS, hidden)
 }
 
 impl OverlayView {
@@ -24,7 +17,7 @@ impl OverlayView {
     /// tool while painting a filtered subset drifts every slot, so a click on
     /// the last button lands on its neighbour.
     pub(super) fn visible_items(&self) -> Vec<&'static str> {
-        toolbar_items_for(self.editor.tool, &self.hidden_toolbar_items)
+        toolbar_items_for(self.ann.session.tool, &self.opts.hidden_toolbar_items)
     }
 
     pub(super) fn toolbar_geom(&self, scale: f32) -> Option<Rect> {
@@ -37,6 +30,7 @@ impl OverlayView {
         // Remembered corners are persisted in logical capture pixels; the bar
         // geometry (like the monitor rect) is in physical pixels.
         let remembered = self
+            .opts
             .toolbar_remember_pos
             .map(|(x, y)| (x as f64 * s, y as f64 * s));
         let pos = toolbar::place_toolbar_with_policy(
@@ -45,7 +39,7 @@ impl OverlayView {
             h * s,
             self.active_monitor_rect(),
             toolbar::ANCHOR_GAP * s,
-            self.toolbar_position,
+            self.opts.toolbar_position,
             remembered,
         );
         Some(Rect::new(pos.x, pos.y, w * s, h * s))
@@ -66,24 +60,8 @@ impl OverlayView {
         // -> on_item closure actually dispatched the id to the host.
         crate::perf::log_diag(&format!("button dispatched id={id}"));
         // Buttons stop propagation, so `on_mouse_down` never runs for these clicks.
-        let common = annotate::handle_common_toolbar(
-            &mut self.editor,
-            &mut self.text_edit,
-            &mut self.color_open,
-            id,
-        );
-        // The outline-colour button has its own swatches popup; every other
-        // id dismisses it. Call after the shared dispatcher so opening one
-        // popup always closes the other.
-        if annotate::handle_outline_color_toolbar(
-            &mut self.editor,
-            &mut self.outline_color_open,
-            id,
-        ) {
-            cx.notify();
-            return;
-        }
-        if common {
+        // Shared ids (tools, popups, undo / redo / clear, text draft).
+        if self.ann.handle_toolbar(id) {
             cx.notify();
             return;
         }
@@ -108,22 +86,11 @@ impl OverlayView {
         geom: Option<Rect>,
     ) -> Option<impl IntoElement> {
         let geom = geom?;
-        let model = ToolbarModel {
-            origin: (geom.x as f32 / scale, geom.y as f32 / scale),
-            items: items.to_vec(),
-            tool_id: self.editor.tool.id(),
-            can_undo: self.editor.history.can_undo(),
-            can_redo: self.editor.history.can_redo(),
-            color_open: self.color_open,
-            stroke: self.editor.stroke_argb(),
-            line_style: self.editor.line_style,
-            shape_open: self.editor.shape_open,
-        };
-        Some(annotate::toolbar_element(
-            model,
-            Rc::new(|id, this: &mut Self, window, cx| this.handle_toolbar(id, window, cx)),
-            cx,
-        ))
+        let model = self.ann.toolbar_model(
+            (geom.x as f32 / scale, geom.y as f32 / scale),
+            items.to_vec(),
+        );
+        Some(annotation::toolbar_element(model, cx))
     }
 
     /// The second row. It hangs off the first row on the side away from the
@@ -138,47 +105,8 @@ impl OverlayView {
         mon: Rect,
     ) -> Option<impl IntoElement> {
         let (_cells, row, _below) = self.props_placement(scale, geom, mon)?;
-        Some(annotate::props_element(
-            annotate::PropsModel {
-                origin: (row.x as f32, row.y as f32),
-                tool: self.editor.tool,
-                stroke_enabled: self.editor.stroke_enabled,
-                fill_enabled: self.editor.fill_enabled,
-                stroke_width: self.editor.stroke_width,
-                line_style: self.editor.line_style,
-                arrow_ends: self.editor.arrow_ends,
-                arrow_head: self.editor.arrow_head,
-                badge_style: self.editor.badge_style,
-                badge_size: self.editor.badge_size,
-                corner_radius: self.editor.corner_radius,
-                text_outline_width: self.editor.text_outline_width,
-                text_outline_color: self.editor.text_outline_color,
-                outline_color_open: self.outline_color_open,
-                spotlight_kind: self.editor.spotlight_kind,
-                text_frame: self.editor.text_frame,
-                bubble_body: self.editor.bubble_body,
-            },
-            Rc::new(|id, this: &mut Self, window, cx| this.handle_toolbar(id, window, cx)),
-            Rc::new(|f, this: &mut Self, _, cx| {
-                let width = toolbar::width_for_fraction(f);
-                this.editor.set_stroke_width(width);
-                cx.notify();
-            }),
-            Rc::new(|f, this: &mut Self, _, cx| {
-                let radius = toolbar::badge_radius_for_fraction(f);
-                this.editor.set_badge_size(radius);
-                cx.notify();
-            }),
-            Rc::new(|f, this: &mut Self, _, cx| {
-                let radius = toolbar::corner_radius_for_fraction(f);
-                this.editor.set_corner_radius(radius);
-                cx.notify();
-            }),
-            Rc::new(|f, this: &mut Self, _, cx| {
-                let width = toolbar::outline_width_for_fraction(f);
-                this.editor.set_text_outline_width(width);
-                cx.notify();
-            }),
+        Some(annotation::props_element(
+            self.ann.props_model((row.x as f32, row.y as f32)),
             cx,
         ))
     }
@@ -190,12 +118,7 @@ impl OverlayView {
         geom: Option<Rect>,
         mon: Rect,
     ) -> Option<(Vec<toolbar::PropCell>, Rect, bool)> {
-        let frame = if self.editor.tool == Tool::SpeechBubble {
-            self.editor.bubble_body
-        } else {
-            self.editor.text_frame
-        };
-        let cells = annotate::prop_cells(self.editor.tool, frame);
+        let cells = self.ann.prop_cells();
         if cells.is_empty() {
             return None;
         }
@@ -221,7 +144,7 @@ impl OverlayView {
         geom: Option<Rect>,
         mon: Rect,
     ) -> Option<impl IntoElement> {
-        if !self.color_open {
+        if !self.ann.color_open {
             return None;
         }
         let index = items.iter().position(|id| *id == toolbar::COLOR)?;
@@ -239,21 +162,8 @@ impl OverlayView {
             mon,
             toolbar::ANCHOR_GAP,
         );
-        Some(annotate::swatches_element(
-            SwatchesModel {
-                origin: (pos.x as f32, pos.y as f32),
-                current: self.editor.stroke,
-                alpha: self.editor.alpha,
-            },
-            Rc::new(|argb, this: &mut Self, _, cx| {
-                this.editor.set_stroke_color(argb);
-                this.color_open = false;
-                cx.notify();
-            }),
-            Rc::new(|f, this: &mut Self, _, cx| {
-                this.editor.set_alpha(toolbar::alpha_for_fraction(f) as f64);
-                cx.notify();
-            }),
+        Some(annotation::color_swatches_element(
+            self.ann.color_swatches_model((pos.x as f32, pos.y as f32)),
             cx,
         ))
     }
@@ -268,7 +178,7 @@ impl OverlayView {
         geom: Option<Rect>,
         mon: Rect,
     ) -> Option<impl IntoElement> {
-        if !self.outline_color_open {
+        if !self.ann.outline_color_open {
             return None;
         }
         let (cells, row, _below) = self.props_placement(scale, geom, mon)?;
@@ -279,23 +189,9 @@ impl OverlayView {
         let mon = Rect::new(mon.x / s, mon.y / s, mon.width / s, mon.height / s);
         let (w, h) = toolbar::swatches_size(theme::SWATCHES.len());
         let pos = toolbar::place_swatches(center, row, w, h, mon, toolbar::ANCHOR_GAP);
-        Some(annotate::swatches_element(
-            SwatchesModel {
-                origin: (pos.x as f32, pos.y as f32),
-                current: self.editor.text_outline_color,
-                alpha: (self.editor.text_outline_color >> 24) as u8,
-            },
-            Rc::new(|argb, this: &mut Self, _, cx| {
-                this.editor.set_text_outline_color(argb);
-                this.outline_color_open = false;
-                cx.notify();
-            }),
-            Rc::new(|f, this: &mut Self, _, cx| {
-                let a = toolbar::alpha_for_fraction(f) as u32;
-                let argb = (a << 24) | (this.editor.text_outline_color & 0x00FF_FFFF);
-                this.editor.set_text_outline_color(argb);
-                cx.notify();
-            }),
+        Some(annotation::outline_swatches_element(
+            self.ann
+                .outline_swatches_model((pos.x as f32, pos.y as f32)),
             cx,
         ))
     }
@@ -311,7 +207,7 @@ impl OverlayView {
         geom: Option<Rect>,
         mon: Rect,
     ) -> Option<impl IntoElement> {
-        if !self.editor.shape_open {
+        if !self.ann.session.shape_open {
             return None;
         }
         let index = items.iter().position(|id| *id == toolbar::SHAPE)?;
@@ -329,18 +225,26 @@ impl OverlayView {
             mon,
             toolbar::ANCHOR_GAP,
         );
-        Some(annotate::shape_popup_element(
-            annotate::ShapePopupModel {
-                origin: (pos.x as f32, pos.y as f32),
-                current: if self.editor.tool == Tool::Ellipse {
-                    Tool::Ellipse
-                } else {
-                    Tool::Rect
-                },
-            },
-            Rc::new(|id, this: &mut Self, window, cx| this.handle_toolbar(id, window, cx)),
+        Some(annotation::shape_popup_element(
+            self.ann.shape_popup_model((pos.x as f32, pos.y as f32)),
             cx,
         ))
+    }
+}
+
+/// The capture overlay owns its annotation state and is its own canvas, so
+/// every write just repaints this window.
+impl annotation::AnnotationHost for OverlayView {
+    fn with_ann<R>(&mut self, f: impl FnOnce(&mut AnnotationState) -> R) -> Option<R> {
+        Some(f(&mut self.ann))
+    }
+
+    fn on_toolbar_item(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.handle_toolbar(id, window, cx);
+    }
+
+    fn after_style_write(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
     }
 }
 

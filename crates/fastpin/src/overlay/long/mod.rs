@@ -13,10 +13,10 @@ use autoscroll::*;
 /// hand; 完成 stitches and exports, 取消 restores the editor.
 pub(super) struct LongCaptureState {
     /// Absolute screen coordinates of the polled region.
-    pub(super) abs_x: i32,
-    pub(super) abs_y: i32,
-    pub(super) w: u32,
-    pub(super) h: u32,
+    abs_x: i32,
+    abs_y: i32,
+    w: u32,
+    h: u32,
     /// Screen-space scroll axis. Horizontal sessions rotate every frame so the
     /// SAD matcher and stitcher keep working on a vertical axis.
     axis: Axis,
@@ -51,7 +51,7 @@ pub(super) struct LongCaptureState {
     /// 沿 stitch 轴的已拼接长度（worker 从 `canvas_height()` 取得）：纵向为画布
     /// 高，横向为旋转后的画布长边 L。横向屏幕高是常量，绝不能拿它当增长值，
     /// 否则 trim / 状态栏 / 自动滚动都会停在首屏。
-    pub(super) total_height: usize,
+    total_height: usize,
     /// Latest live-preview thumbnail, rendered once when a progress frame
     /// arrives and cached here so the bar draws without touching the worker.
     /// `None` until the first frame established a canvas.
@@ -60,11 +60,11 @@ pub(super) struct LongCaptureState {
     /// two handles pick what 完成 exports. Ported from snow-shot's
     /// `ScreenshotScrollingTrimRange`; starts as the whole canvas so an
     /// untouched session exports everything.
-    pub(super) trim: crate::longtrim::TrimRange,
+    trim: crate::longtrim::TrimRange,
     /// Active thumbnail-handle drag, if any. Held across mouse moves so the
     /// handle keeps following the pointer even once it leaves the handle's hit
     /// radius.
-    pub(super) trim_drag: Option<TrimDrag>,
+    trim_drag: Option<TrimDrag>,
     /// Tight BGRA accumulator for the incremental preview bands the worker
     /// sends. Each band is blitted into this buffer (bottom for a downward
     /// scroll, top for an upward one) and `preview` is then rebuilt from it, so
@@ -83,7 +83,7 @@ pub(super) struct LongCaptureState {
     /// Top-level window under the selection centre: the one
     /// `focus_window_under` handed the foreground to, and the one auto-scroll
     /// posts its wheel messages to. `None` when no window could be found.
-    pub(super) target: Option<HWND>,
+    target: Option<HWND>,
     /// Opt-in automatic scrolling (default off). Session-only: never written
     /// to `config`, so a later capture cannot start scrolling by itself.
     auto_scroll: AutoScroll,
@@ -173,21 +173,80 @@ fn long_status_hint(axis: Axis) -> String {
 /// The drag is recorded when the pointer goes down on a handle or inside the
 /// selected band and stays active until mouse-up, so the handle keeps following
 /// the pointer after it has moved away from the handle itself.
-pub(super) struct TrimDrag {
+struct TrimDrag {
     /// stitch 轴：纵向读指针的 y，横向读 x，和绘制 / 命中测试保持同一轴。
-    pub(super) axis: Axis,
-    pub(super) edge: crate::longtrim::TrimHit,
+    axis: Axis,
+    edge: crate::longtrim::TrimHit,
     /// Trim selection at press time. Every move recomputes from this instead of
     /// from the live range, so the pointer delta is never applied twice.
-    pub(super) start_range: crate::longtrim::TrimRange,
+    start_range: crate::longtrim::TrimRange,
     /// Pointer position along the stitch axis in window-local logical pixels
     /// when the drag started. Moves apply `current - start_ptr`, which is all a
     /// drag needs: the handlers never learn the thumbnail's laid-out position.
-    pub(super) start_ptr: f32,
+    start_ptr: f32,
     /// Drawn thumbnail extent along the stitch axis in logical pixels: dh for a
     /// vertical capture, dw for a horizontal one. Captured at press time so a
     /// preview that grows mid-drag cannot rescale the pointer delta.
-    pub(super) thumb_extent: f32,
+    thumb_extent: f32,
+}
+
+impl LongCaptureState {
+    /// Clicking the dim backdrop activates the overlay and steals the wheel;
+    /// hand the foreground back to the window under the selection centre.
+    pub(super) fn refocus_target(&mut self, overlay: HWND) {
+        let center = POINT {
+            x: self.abs_x + (self.w / 2) as i32,
+            y: self.abs_y + (self.h / 2) as i32,
+        };
+        self.target = focus_window_under(overlay, center);
+    }
+
+    /// Apply an in-progress trim drag for a pointer move. Returns `false` when
+    /// no trim drag is active, so the caller falls through to the canvas tools.
+    pub(super) fn drag_trim(&mut self, position: GpuiPoint<Pixels>) -> bool {
+        let Some(drag) = self.trim_drag.as_ref() else {
+            return false;
+        };
+        // start_ptr was captured from event.position in logical pixels and
+        // thumb_extent is measured in logical pixels too; converting the
+        // pointer again would put the drag delta in the wrong unit.
+        let pointer = f32::from(if drag.axis == Axis::Horizontal {
+            position.x
+        } else {
+            position.y
+        });
+        let delta = pointer - drag.start_ptr;
+        let edge = drag.edge;
+        let start_range = drag.start_range;
+        let thumb_extent = drag.thumb_extent;
+        let canvas = self.total_height.max(1) as u32;
+        let next = match edge {
+            crate::longtrim::TrimHit::Handle(which) => crate::longtrim::dragged_edge(
+                start_range,
+                which,
+                match which {
+                    crate::longtrim::TrimEdge::Top => start_range.top,
+                    crate::longtrim::TrimEdge::Bottom => start_range.bottom,
+                },
+                delta,
+                thumb_extent,
+                canvas,
+            ),
+            crate::longtrim::TrimHit::Band => {
+                crate::longtrim::dragged_band(start_range, delta, thumb_extent, canvas)
+            }
+            crate::longtrim::TrimHit::None => None,
+        };
+        if let Some(next) = next {
+            self.trim = next;
+        }
+        true
+    }
+
+    /// End a trim drag on left release. Returns whether one was active.
+    pub(super) fn end_trim_drag(&mut self) -> bool {
+        self.trim_drag.take().is_some()
+    }
 }
 
 /// Wraps a tight BGRA thumbnail buffer in a GPUI `RenderImage`. The pixel
@@ -422,7 +481,7 @@ fn hole_clear_of_bar(mut hole: RECT, bar_top: i32, bar_bottom: i32) -> RECT {
 /// focused overlay would swallow every wheel tick the capture is waiting for. Handing the foreground to the topmost window under the
 /// selection center is what actually lets the user scroll. Returns that window
 /// so auto-scroll can post to the same target.
-pub(super) fn focus_window_under(overlay: HWND, pt: POINT) -> Option<HWND> {
+fn focus_window_under(overlay: HWND, pt: POINT) -> Option<HWND> {
     struct Ctx {
         exclude: HWND,
         pt: POINT,
@@ -633,7 +692,7 @@ impl OverlayView {
         });
         // The OCR/translate panel has no meaning mid-capture; the C# build
         // collapses ResultPanel here too.
-        self.panel = None;
+        self.recog.panel = None;
         self.phase = Phase::LongCapturing;
         // The hover preview is a scrolling-phase feature: it only makes sense
         // once there is a thumbnail to hover.

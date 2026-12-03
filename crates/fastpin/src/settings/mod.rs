@@ -18,6 +18,7 @@ mod pin_page;
 mod screenshot;
 pub(crate) mod system;
 pub mod text_input;
+mod text_style;
 mod translate;
 pub mod widgets;
 
@@ -184,6 +185,10 @@ enum SelectId {
     ToolbarPosition,
     PanelPosition,
     SelectionBorderStyle,
+    // 截屏页「文字样式」分组的下拉。
+    TextAlign,
+    TextFrame,
+    BubbleBody,
     // 贴图页下拉。
     PinLock,
     PinGroupSwitch,
@@ -313,6 +318,10 @@ impl SettingsView {
             // Keep the grid in sync with captures saved elsewhere while the
             // page stays open; the task stops itself when we leave the page.
             self.start_history_poll(cx);
+        }
+        if self.page == Page::Screenshot {
+            // 截图 / 贴图编辑器可能在开窗期间写回过文字样式，进页时同步一次。
+            self.refresh_text_style_from_config(cx);
         }
         if self.page == Page::Resources {
             // Model files may have changed since the window opened; sample once

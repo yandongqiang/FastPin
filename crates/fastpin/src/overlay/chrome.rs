@@ -196,6 +196,32 @@ impl OverlayView {
         ))
     }
 
+    /// The text-style popup, hung off the 「文字样式」 button in the properties
+    /// row like the outline-colour popup.
+    pub(super) fn text_style_popup_element(
+        &self,
+        scale: f32,
+        cx: &mut Context<Self>,
+        geom: Option<Rect>,
+        mon: Rect,
+    ) -> Option<impl IntoElement> {
+        if !self.ann.text_style_visible() {
+            return None;
+        }
+        let (cells, row, _below) = self.props_placement(scale, geom, mon)?;
+        let cell = toolbar::PropCell::Btn(toolbar::PROP_TEXT_STYLE);
+        let index = cells.iter().position(|c| *c == cell)?;
+        let center = row.x + toolbar::prop_cell_x(&cells, index) + cell.width() / 2.0;
+        let s = scale.max(0.01) as f64;
+        let mon = Rect::new(mon.x / s, mon.y / s, mon.width / s, mon.height / s);
+        let (w, h) = toolbar::text_style_size(theme::SWATCHES.len());
+        let pos = toolbar::place_swatches(center, row, w, h, mon, toolbar::ANCHOR_GAP);
+        Some(annotation::text_style_element(
+            self.ann.text_style_model((pos.x as f32, pos.y as f32)),
+            cx,
+        ))
+    }
+
     /// The rect / ellipse picker, centred on the shape button and placed like
     /// the colour popup. Its icon sub-buttons route through `handle_toolbar`
     /// exactly like bar items.

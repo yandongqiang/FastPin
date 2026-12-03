@@ -234,6 +234,8 @@ pub(crate) fn finish(
     let mut leftover = Vec::new();
     {
         let mut e = edit.borrow_mut();
+        // 本次用过的文字样式成为下次的默认值（没变就不写盘）。
+        e.ann.persist_text_style();
         if let Some(toolbar) = e.toolbar.take() {
             // Fails harmlessly when the toolbar itself is the caller; it
             // removes its own window after this returns.
@@ -291,6 +293,7 @@ pub(crate) fn finish_async(cx: &mut App, group: u64, commit: bool, tiles: Vec<Ti
     };
     let elements = {
         let mut e = edit.borrow_mut();
+        e.ann.persist_text_style();
         if let Some(toolbar) = e.toolbar.take() {
             let _ = toolbar.update(cx, |_, window, _| window.remove_window());
         }
@@ -389,6 +392,8 @@ fn toolbar_layout(n: usize) -> (f64, f64, f64, f64, f64) {
     // The shape picker is a two-button bar (44 px tall); reserve room above
     // the toolbar for whichever popup is taller.
     let (pw, ph) = toolbar::shape_popup_size();
+    // The text-style popup shares the same top slot.
+    let (tw, th) = toolbar::text_style_size(theme::SWATCHES.len());
     // Every second row must fit inside the fixed window frame. Measure every
     // tool that can own a property row: Text and SpeechBubble now carry frame,
     // corner and outline controls and are wider than the old arrow row. Using
@@ -413,8 +418,8 @@ fn toolbar_layout(n: usize) -> (f64, f64, f64, f64, f64) {
     // Rect frame keeps the corner slider, i.e. the widest possible row.
     .map(|tool| toolbar::props_size(&annotate::prop_cells(tool, TextFrame::Rect)).0)
     .fold(0.0, f64::max);
-    let w = bw.max(sw).max(pw).max(props_w);
-    let bar_y = sh.max(ph) + toolbar::ANCHOR_GAP;
+    let w = bw.max(sw).max(pw).max(tw).max(props_w);
+    let bar_y = sh.max(ph).max(th) + toolbar::ANCHOR_GAP;
     let props_h = toolbar::H + toolbar::ANCHOR_GAP;
     (w, bar_y + bh + props_h, (w - bw) / 2.0, bar_y, bw)
 }
@@ -606,7 +611,7 @@ impl Render for PinToolbar {
         let (w, _, _, bar_y, _) = toolbar_layout(ITEMS.len());
         let bar_w = toolbar::bar_size(items.len()).0;
         let bar_x = (w - bar_w) / 2.0;
-        let (model, swatches, shape_popup, props, outline_swatches) = {
+        let (model, swatches, shape_popup, props, outline_swatches, text_style) = {
             let e = edit.borrow();
             let model = e
                 .ann
@@ -661,7 +666,28 @@ impl Render for PinToolbar {
                 let x = (center - sw / 2.0).clamp(0.0, (w - sw).max(0.0));
                 e.ann.outline_swatches_model((x as f32, 0.0))
             });
-            (model, swatches, shape_popup, props, outline_swatches)
+            // The text-style popup also sits in the top slot, bottom-aligned
+            // to the bar so it hangs right above it, centred on its button.
+            let text_style = e.ann.text_style_visible().then(|| {
+                let (tw, th) = toolbar::text_style_size(theme::SWATCHES.len());
+                let cells = e.ann.prop_cells();
+                let cell = toolbar::PropCell::Btn(toolbar::PROP_TEXT_STYLE);
+                let idx = cells.iter().position(|c| *c == cell).unwrap_or(0);
+                let (pw, _) = toolbar::props_size(&cells);
+                let row_x = ((w - pw) / 2.0).clamp(0.0, (w - pw).max(0.0));
+                let center = row_x + toolbar::prop_cell_x(&cells, idx) + cell.width() / 2.0;
+                let x = (center - tw / 2.0).clamp(0.0, (w - tw).max(0.0));
+                let y = (bar_y - toolbar::ANCHOR_GAP - th).max(0.0);
+                e.ann.text_style_model((x as f32, y as f32))
+            });
+            (
+                model,
+                swatches,
+                shape_popup,
+                props,
+                outline_swatches,
+                text_style,
+            )
         };
         div()
             .size_full()
@@ -669,6 +695,7 @@ impl Render for PinToolbar {
             .children(swatches.map(|m| annotation::color_swatches_element(m, cx)))
             .children(outline_swatches.map(|m| annotation::outline_swatches_element(m, cx)))
             .children(shape_popup.map(|m| annotation::shape_popup_element(m, cx)))
+            .children(text_style.map(|m| annotation::text_style_element(m, cx)))
             .children(props.map(|m| annotation::props_element(m, cx)))
     }
 }

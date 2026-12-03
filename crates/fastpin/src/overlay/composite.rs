@@ -5,6 +5,7 @@
 use crate::config::{Watermark, WatermarkPosition};
 use crate::geom::{Point, Rect};
 use crate::image_budget::BUDGET;
+use crate::overlay::bubble::TextAlign;
 use crate::overlay::editor::{
     badge_font_size, cloud_polyline, dash_segments, ellipse_ring, spotlight_dim_argb, ArrowEnds,
     ArrowHead, BadgeStyle, DashPattern, Element, LineStyle, Shape, SpotlightKind, TextFrame,
@@ -114,6 +115,7 @@ fn draw_element(buf: &mut Bgra<'_>, el: &Element) {
             font_size,
             outline_width,
             outline_color,
+            attrs,
             ..
         } => {
             // 文字框边框走共享 coverage：先填充、后描边，最后逐行贴文字。
@@ -126,19 +128,20 @@ fn draw_element(buf: &mut Bgra<'_>, el: &Element) {
             }
             let style = TextStyle {
                 font_size: *font_size,
+                bold: attrs.bold,
                 argb: crate::overlay::editor::element_text_argb(el),
                 outline_width: *outline_width,
                 outline_color: *outline_color,
             };
             if let Some(placement) = crate::overlay::editor::text_placement(el) {
-                let centered = placement.centered.is_some();
+                let align = placement.align;
                 for (line, x, y) in &placement.lines {
                     if line.is_empty() {
                         continue;
                     }
                     let anchor = TextAnchor {
                         at: Point { x: *x, y: *y },
-                        centered,
+                        align,
                     };
                     draw_text(buf, anchor, line, style);
                 }
@@ -1499,20 +1502,31 @@ fn blit_text_raster(buf: &mut Bgra<'_>, px_data: &[u8], w: u32, h: u32, x0: i32,
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TextStyle {
     pub font_size: f64,
+    pub bold: bool,
     pub argb: u32,
     pub outline_width: f64,
     pub outline_color: u32,
 }
 
-/// 一行文字的落点：`centered` 时 `at.x` 是行中心，否则是左边。
+/// 一行文字的落点：`at.x` 是按 `align` 的锚点（左对齐为左边、居中为行
+/// 中心、右对齐为右边），见 `bubble::align_anchor`。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TextAnchor {
     pub at: Point,
-    pub centered: bool,
+    pub align: TextAlign,
+}
+
+/// 行左边：锚点减去按对齐方式应留在锚点左侧的那部分行宽。
+pub(crate) fn aligned_left(anchor: TextAnchor, width: f64) -> f64 {
+    match anchor.align {
+        TextAlign::Left => anchor.at.x,
+        TextAlign::Center => anchor.at.x - width / 2.0,
+        TextAlign::Right => anchor.at.x - width,
+    }
 }
 
 fn draw_text(buf: &mut Bgra<'_>, anchor: TextAnchor, text: &str, style: TextStyle) {
-    draw_text_with_raster(buf, anchor, text, style, text_raster::rasterize);
+    draw_text_with_raster(buf, anchor, text, style, text_raster::rasterize_weighted);
 }
 
 /// Same text pipeline with an injectable rasterizer, so a unit test can fail
@@ -1524,16 +1538,17 @@ fn draw_text_with_raster<F>(
     style: TextStyle,
     raster: F,
 ) where
-    F: Fn(&str, f64, u32) -> crate::error::Result<(Vec<u8>, u32, u32)>,
+    F: Fn(&str, f64, bool, u32) -> crate::error::Result<(Vec<u8>, u32, u32)>,
 {
     let TextStyle {
         font_size,
+        bold,
         argb,
         outline_width,
         outline_color,
     } = style;
     // 正文先栅格化：居中时要用它的宽度定左边，轮廓和正文必须对齐。
-    let fill = match raster(text, font_size, argb) {
+    let fill = match raster(text, font_size, bold, argb) {
         Ok(v) => Some(v),
         Err(e) => {
             crate::perf::log_app(&format!("text raster failed: {e}"));
@@ -1543,16 +1558,12 @@ fn draw_text_with_raster<F>(
     let Some((px_data, w, h)) = fill else {
         return;
     };
-    let left = if anchor.centered {
-        anchor.at.x - w as f64 / 2.0
-    } else {
-        anchor.at.x
-    };
+    let left = aligned_left(anchor, w as f64);
     let x0 = left.floor() as i32;
     let y0 = anchor.at.y.floor() as i32;
     if outline_width > 0.0 {
         let r = outline_width.round().max(1.0) as i32;
-        match raster(text, font_size, outline_color) {
+        match raster(text, font_size, bold, outline_color) {
             Ok((outline_px, ow, oh)) => {
                 // 和正文一样独立复核预算；超限只跳过描边，正文照常贴出。
                 if !text_layer_within_budget(ow, oh, outline_px.len()) {
@@ -1677,7 +1688,7 @@ mod tests {
         let (mut px, stride) = solid(8, 8, [0, 0, 0, 255]);
         let outline_color = 0xFFFF_FF00;
         let fill_color = 0xFFFF_0000;
-        let raster = |_text: &str, _font: f64, color: u32| {
+        let raster = |_text: &str, _font: f64, _bold: bool, color: u32| {
             if color == outline_color {
                 return Err(crate::error::Error::new("forced outline failure"));
             }
@@ -1695,11 +1706,12 @@ mod tests {
                 &mut buf,
                 TextAnchor {
                     at: Point { x: 2.0, y: 2.0 },
-                    centered: false,
+                    align: TextAlign::Left,
                 },
                 "x",
                 TextStyle {
                     font_size: 16.0,
+                    bold: false,
                     argb: fill_color,
                     outline_width: 2.0,
                     outline_color,
@@ -1717,7 +1729,7 @@ mod tests {
         // The existing contract holds: a failing *fill* raster still drops
         // the annotation entirely.
         let (mut px2, stride2) = solid(8, 8, [0, 0, 0, 255]);
-        let fail_all = |_text: &str, _font: f64, _color: u32| {
+        let fail_all = |_text: &str, _font: f64, _bold: bool, _color: u32| {
             Err::<(Vec<u8>, u32, u32), _>(crate::error::Error::new("forced fill failure"))
         };
         {
@@ -1731,11 +1743,12 @@ mod tests {
                 &mut buf,
                 TextAnchor {
                     at: Point { x: 2.0, y: 2.0 },
-                    centered: false,
+                    align: TextAlign::Left,
                 },
                 "x",
                 TextStyle {
                     font_size: 16.0,
+                    bold: false,
                     argb: fill_color,
                     outline_width: 0.0,
                     outline_color,
@@ -2234,6 +2247,7 @@ mod tests {
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
                 layout: Default::default(),
+                attrs: Default::default(),
             },
         };
         apply_annotations(&mut px, 200, 64, stride, 0.0, 0.0, &[el]);
@@ -2280,11 +2294,12 @@ mod tests {
                         x: bounds.x,
                         y: bounds.y,
                     },
-                    centered: false,
+                    align: TextAlign::Left,
                 },
                 "FastPin",
                 TextStyle {
                     font_size: 20.0,
+                    bold: false,
                     argb: 0xFFFF_FFFF,
                     outline_width: 0.0,
                     outline_color: 0xFF00_0000,
@@ -2306,11 +2321,12 @@ mod tests {
                         x: bounds.x,
                         y: bounds.y,
                     },
-                    centered: false,
+                    align: TextAlign::Left,
                 },
                 "FastPin",
                 TextStyle {
                     font_size: 20.0,
+                    bold: false,
                     argb: 0xFFFF_FFFF,
                     outline_width: 3.0,
                     outline_color: 0xFFFF_0000,
@@ -2359,6 +2375,7 @@ mod tests {
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
                 layout: Default::default(),
+                attrs: Default::default(),
             },
         };
         let cov = element_coverage(&el);
@@ -2422,6 +2439,7 @@ mod tests {
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
                 layout: Default::default(),
+                attrs: Default::default(),
             },
         };
         let cov = text_frame_coverage(&base, TextFrame::Rect);
@@ -2685,6 +2703,7 @@ mod tests {
                 outline_width: 0.0,
                 outline_color: 0,
                 layout: Default::default(),
+                attrs: Default::default(),
             },
         };
         // Full-screen geometry; the crop starts at (200, 100). After the

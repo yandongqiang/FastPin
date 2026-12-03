@@ -286,18 +286,116 @@ pub fn text_argb(stroke: u32, frame: TextFrame, fill: Option<u32>) -> u32 {
     (stroke & 0xFF00_0000) | rgb
 }
 
-/// 某个文字元素当前应该用的文字颜色。
+/// 某个文字元素当前应该用的文字颜色：用户选了文字颜色就用它（透明度
+/// 仍跟描边色走，和透明度滑块一致）；「自动」时按 `text_argb`。
 pub fn element_text_argb(el: &Element) -> u32 {
     match &el.shape {
+        Shape::Text { attrs, .. } if attrs.color.is_some() => {
+            let rgb = attrs.color.unwrap_or_default() & 0x00FF_FFFF;
+            (el.stroke & 0xFF00_0000) | rgb
+        }
         Shape::Text { frame, .. } => text_argb(el.stroke, *frame, el.fill),
         _ => el.stroke,
+    }
+}
+
+/// 文字样式：粗体、多行对齐、文字颜色。字号在 `Shape::Text::font_size`。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextAttrs {
+    pub bold: bool,
+    /// 默认左对齐（同 Snow Shot）；单行纯文字三种对齐看起来一样。
+    pub align: TextAlign,
+    /// 文字颜色 RGB（只用低 24 位）；`None` 为「自动」：纯文字跟描边色，
+    /// 带填充的文字框按填充亮度取黑 / 白（`text_argb`）。
+    pub color: Option<u32>,
+}
+
+impl Default for TextAttrs {
+    fn default() -> Self {
+        Self {
+            bold: false,
+            align: TextAlign::Left,
+            color: None,
+        }
+    }
+}
+
+/// 字号夹到文字样式弹窗的滑块范围，取整。
+fn clamp_font_size(size: f64) -> f64 {
+    let size = if size.is_finite() {
+        size
+    } else {
+        TEXT_FONT_SIZE
+    };
+    size.round()
+        .clamp(super::toolbar::TEXT_FONT_MIN, super::toolbar::TEXT_FONT_MAX)
+}
+
+fn align_from_setting(a: crate::config::TextAlignSetting) -> TextAlign {
+    use crate::config::TextAlignSetting as A;
+    match a {
+        A::Left => TextAlign::Left,
+        A::Center => TextAlign::Center,
+        A::Right => TextAlign::Right,
+    }
+}
+
+fn align_to_setting(a: TextAlign) -> crate::config::TextAlignSetting {
+    use crate::config::TextAlignSetting as A;
+    match a {
+        TextAlign::Left => A::Left,
+        TextAlign::Center => A::Center,
+        TextAlign::Right => A::Right,
+    }
+}
+
+fn frame_from_setting(f: crate::config::TextFrameSetting) -> TextFrame {
+    use crate::config::TextFrameSetting as F;
+    match f {
+        F::None => TextFrame::None,
+        F::Rect => TextFrame::Rect,
+        F::Ellipse => TextFrame::Ellipse,
+        F::Diamond => TextFrame::Diamond,
+    }
+}
+
+/// 只有文字边框能写进 `frame`；会话里不会出现别的值，万一出现按无边框存。
+fn frame_to_setting(f: TextFrame) -> crate::config::TextFrameSetting {
+    use crate::config::TextFrameSetting as F;
+    match f {
+        TextFrame::Rect => F::Rect,
+        TextFrame::Ellipse => F::Ellipse,
+        TextFrame::Diamond => F::Diamond,
+        TextFrame::None | TextFrame::ThoughtBubble => F::None,
+    }
+}
+
+fn body_from_setting(b: crate::config::BubbleBodySetting) -> TextFrame {
+    use crate::config::BubbleBodySetting as B;
+    match b {
+        B::Rect => TextFrame::Rect,
+        B::Ellipse => TextFrame::Ellipse,
+        B::Diamond => TextFrame::Diamond,
+        B::Thought => TextFrame::ThoughtBubble,
+    }
+}
+
+/// 气泡主体没有「无边框」；会话里不会出现，万一出现按矩形存。
+fn body_to_setting(b: TextFrame) -> crate::config::BubbleBodySetting {
+    use crate::config::BubbleBodySetting as B;
+    match b {
+        TextFrame::Ellipse => B::Ellipse,
+        TextFrame::Diamond => B::Diamond,
+        TextFrame::ThoughtBubble => B::Thought,
+        TextFrame::None | TextFrame::Rect => B::Rect,
     }
 }
 
 /// 气泡尾巴：尖端 + 基部宽度，几何见 `bubble`。基部不存，由主体轮廓和
 /// 「中心 → 尖端」方向算出来，所以根部始终贴着主体、两条腰与主体无缝相接。
 pub use super::bubble::BubbleTail;
-use super::bubble::{self, Body, BodyShape, MeasureFn, TextLayout};
+pub use super::bubble::TextAlign;
+use super::bubble::{self, Body, BodyShape, Font, MeasureFn, TextLayout};
 
 impl TextFrame {
     /// 对应的几何主体形状；纯文字没有主体。
@@ -343,13 +441,32 @@ pub fn text_geometry(el: &Element) -> Option<bubble::Geometry> {
     Some(bubble::geometry(&body, visible_tail(el), width))
 }
 
-/// 文字的一行：内容、锚点 x、顶边 y。`centered` 时 x 是行中心。
+/// 文字的一行：内容、锚点 x、顶边 y。x 的含义随 `align`：左对齐是行左边，
+/// 居中是行中心，右对齐是行右边（`bubble::align_anchor`）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextPlacement {
     pub lines: Vec<(String, f64, f64)>,
     pub line_height: f64,
-    /// 带框文字：行在 `(left, width)` 的内容框里水平居中。
-    pub centered: Option<(f64, f64)>,
+    /// 带框文字的内容框 `(left, width)`；纯文字为 None。
+    pub content: Option<(f64, f64)>,
+    pub align: TextAlign,
+}
+
+impl TextPlacement {
+    /// 空文字时插入点的锚点：带框在内容框里按对齐取 x、垂直居中；纯文字
+    /// 在外接框里按对齐取 x、贴顶边。
+    pub fn empty_anchor(&self, bounds: Rect) -> Point {
+        match self.content {
+            Some((left, width)) => Point {
+                x: bubble::align_anchor(left, width, self.align),
+                y: bounds.y + (bounds.height - self.line_height) / 2.0,
+            },
+            None => Point {
+                x: bubble::align_anchor(bounds.x, bounds.width, self.align),
+                y: bounds.y,
+            },
+        }
+    }
 }
 
 /// 文字元素每一行的落点，预览（GPUI）和导出（DirectWrite）都按它逐行画，
@@ -360,6 +477,7 @@ pub fn text_placement(el: &Element) -> Option<TextPlacement> {
         font_size,
         layout,
         outline_width,
+        attrs,
         ..
     } = &el.shape
     else {
@@ -383,18 +501,19 @@ pub fn text_placement(el: &Element) -> Option<TextPlacement> {
     };
     let body = text_body(el);
     let framed = body.as_ref().map(|b| (b, stroke, *outline_width));
-    let origins = bubble::line_origins(el.bounds, framed, layout);
-    let centered = body.map(|b| {
+    let origins = bubble::line_origins(el.bounds, framed, layout, attrs.align);
+    let content = body.map(|b| {
         let c = bubble::content_rect(&b, stroke, *outline_width);
         (c.x, c.width)
     });
     Some(TextPlacement {
         lines: origins
             .into_iter()
-            .map(|(l, x, y, _)| (l.to_string(), x, y))
+            .map(|(l, x, y)| (l.to_string(), x, y))
             .collect(),
         line_height: layout.line_height,
-        centered,
+        content,
+        align: attrs.align,
     })
 }
 
@@ -452,6 +571,8 @@ pub enum Shape {
         outline_color: u32,
         /// 排版结果（换行后的行 + 行高）。预览和导出逐行照画。
         layout: TextLayout,
+        /// 粗体 / 对齐 / 文字颜色。
+        attrs: TextAttrs,
     },
     /// Number bubble at `bounds`'s centre carrying `number`. `radius` is the
     /// outer size in image px (older files defaulted to `BADGE_RADIUS`), and
@@ -1047,11 +1168,18 @@ pub struct Session {
     pub text_outline_width: f64,
     /// 文字轮廓颜色，ARGB；默认不透明黑。
     pub text_outline_color: u32,
+    /// 新建文字 / 气泡的字号，image px。
+    pub text_font_size: f64,
+    /// 新建文字 / 气泡的粗体、对齐、文字颜色（默认：常规、左对齐、自动）。
+    pub text_attrs: TextAttrs,
     /// 文字标注的边框形态，见 `TextFrame`。
     pub text_frame: TextFrame,
     /// 气泡工具的主体形态：新建气泡用这个，与 `text_frame` 互不影响；
-    /// 改主体只影响之后新建的气泡，已有气泡的形状不变。
+    /// 选中气泡时改主体也作用到这个气泡上（`styled`）。
     pub bubble_body: TextFrame,
+    /// 会话开始时的文字默认样式（已按编辑器范围规范化）。结束时只把相对它
+    /// 改过的项写回配置，期间设置窗口改的其它项不会被本会话的旧值冲掉。
+    pub text_style_base: crate::config::TextStyle,
     mosaic_block: i32,
     /// Rect or Ellipse cutout for newly drawn spotlights.
     pub spotlight_kind: SpotlightKind,
@@ -1105,17 +1233,30 @@ pub fn refit_text(el: &mut Element, base_bounds: Rect, measure: MeasureFn) {
         corner_radius,
         outline_width,
         layout,
+        attrs,
         ..
     } = &mut el.shape
     else {
         return;
+    };
+    let font = Font {
+        size: *font_size,
+        bold: attrs.bold,
+    };
+    // 没有尾巴的文字（纯文字、文字工具放的带框文字）外接框完全由文字决定：
+    // 从左上角的 1×1 起排，字号调小 / 取消粗体 / 删字后框也跟着缩回去。
+    // 拖出的气泡保持用户拖出的主体，只长不缩。
+    let base_bounds = if tail.is_none() {
+        Rect::new(base_bounds.x, base_bounds.y, 1.0, 1.0)
+    } else {
+        base_bounds
     };
     let fitted = match frame.body_shape() {
         Some(shape) => bubble::fit_text(
             &Body::new(base_bounds, shape, *corner_radius),
             stroke,
             *outline_width,
-            *font_size,
+            font,
             text,
             // 文字工具放的带框文字没有尾巴，宽度跟着文字走；拖出的气泡保持
             // 用户拖出的宽度，在里面换行。
@@ -1127,7 +1268,7 @@ pub fn refit_text(el: &mut Element, base_bounds: Rect, measure: MeasureFn) {
                 x: base_bounds.x,
                 y: base_bounds.y,
             },
-            *font_size,
+            font,
             text,
             measure,
         ),
@@ -1197,8 +1338,10 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Self {
-        let ann = crate::config::get().screenshot.annotation;
-        Self {
+        let shot = crate::config::get().screenshot;
+        let ann = shot.annotation;
+        let ts = shot.text_style;
+        let mut session = Self {
             elements: Vec::new(),
             history: History::new(80),
             tool: Tool::Select,
@@ -1224,8 +1367,11 @@ impl Session {
             corner_radius: DEFAULT_CORNER_RADIUS,
             text_outline_width: 0.0,
             text_outline_color: 0xFF00_0000,
+            text_font_size: TEXT_FONT_SIZE,
+            text_attrs: TextAttrs::default(),
             text_frame: TextFrame::None,
             bubble_body: TextFrame::Rect,
+            text_style_base: crate::config::TextStyle::default(),
             mosaic_block: ann.clamped_mosaic_block(),
             spotlight_kind: SpotlightKind::default(),
             measure: default_measure(),
@@ -1233,7 +1379,30 @@ impl Session {
             moving: false,
             reedit: None,
             press_settled: false,
-        }
+        };
+        session.apply_text_style(&ts);
+        session.text_style_base = session.text_style_setting();
+        session
+    }
+
+    /// 把配置里的文字默认样式套到会话上（截图 / 贴图编辑开始时）。越界值夹到
+    /// 各自滑块的范围，非法颜色回退「自动」/ 黑色轮廓。只改默认值，不碰元素。
+    pub fn apply_text_style(&mut self, ts: &crate::config::TextStyle) {
+        use super::toolbar::{CORNER_MAX, CORNER_MIN, TEXT_OUTLINE_MAX, TEXT_OUTLINE_MIN};
+        let finite = |v: f64, fallback: f64| if v.is_finite() { v } else { fallback };
+        self.corner_radius =
+            finite(ts.corner_radius, DEFAULT_CORNER_RADIUS).clamp(CORNER_MIN, CORNER_MAX);
+        self.text_outline_width =
+            finite(ts.outline_width, 0.0).clamp(TEXT_OUTLINE_MIN, TEXT_OUTLINE_MAX);
+        self.text_outline_color = ts.outline_argb();
+        self.text_font_size = clamp_font_size(ts.font_size);
+        self.text_attrs = TextAttrs {
+            bold: ts.bold,
+            align: align_from_setting(ts.align),
+            color: ts.color_rgb(),
+        };
+        self.text_frame = frame_from_setting(ts.frame);
+        self.bubble_body = body_from_setting(ts.bubble_body);
     }
 
     /// The stroke colour elements are created with: the palette RGB plus the
@@ -1292,6 +1461,53 @@ impl Session {
     /// Set the glyph outline colour; the alpha byte is respected on export.
     pub fn set_text_outline_color(&mut self, argb: u32) {
         self.text_outline_color = argb;
+        self.restyle_selected(false);
+    }
+
+    /// 字号（文字样式弹窗的滑块），夹在滑块范围内；作用到选中 / 正在输入的
+    /// 文字上，同一次拖动只留一条撤销记录。
+    pub fn set_text_font_size(&mut self, size: f64) {
+        self.text_font_size = clamp_font_size(size);
+        self.restyle_selected(true);
+    }
+
+    /// 字号档位按钮（S / M / L / XL）：和滑块同一个范围，但每点一次是一条
+    /// 独立的撤销记录，不和前后的拖动或点击合并。
+    pub fn set_text_font_size_preset(&mut self, size: f64) {
+        self.text_font_size = clamp_font_size(size);
+        self.restyle_selected(false);
+    }
+
+    /// 当前文字默认样式，写回配置用（`config::save_text_style_edits`）。
+    pub fn text_style_setting(&self) -> crate::config::TextStyle {
+        crate::config::TextStyle {
+            font_size: self.text_font_size,
+            bold: self.text_attrs.bold,
+            align: align_to_setting(self.text_attrs.align),
+            color: crate::config::text_color_string(self.text_attrs.color),
+            outline_width: self.text_outline_width,
+            outline_color: format!("#{:08X}", self.text_outline_color),
+            frame: frame_to_setting(self.text_frame),
+            bubble_body: body_to_setting(self.bubble_body),
+            corner_radius: self.corner_radius,
+        }
+    }
+
+    /// 粗体开关。
+    pub fn toggle_text_bold(&mut self) {
+        self.text_attrs.bold = !self.text_attrs.bold;
+        self.restyle_selected(false);
+    }
+
+    /// 多行对齐：左 / 中 / 右。
+    pub fn set_text_align(&mut self, align: TextAlign) {
+        self.text_attrs.align = align;
+        self.restyle_selected(false);
+    }
+
+    /// 文字颜色：`None` 为「自动」（跟描边色 / 按填充取黑白），`Some` 取 RGB。
+    pub fn set_text_color(&mut self, rgb: Option<u32>) {
+        self.text_attrs.color = rgb.map(|c| c & 0x00FF_FFFF);
         self.restyle_selected(false);
     }
 
@@ -1354,9 +1570,13 @@ impl Session {
             corner_radius,
             outline_width,
             outline_color,
+            font_size,
+            attrs,
             ..
         } = &mut after.shape
         {
+            *font_size = self.text_font_size;
+            *attrs = self.text_attrs;
             if tail.is_some() {
                 if self.bubble_body.is_bubble_body() {
                     *frame = self.bubble_body;
@@ -1387,11 +1607,15 @@ impl Session {
             corner_radius,
             outline_width,
             outline_color,
+            font_size,
+            attrs,
             ..
         } = &el.shape
         else {
             return;
         };
+        self.text_font_size = *font_size;
+        self.text_attrs = *attrs;
         self.stroke = el.stroke | 0xFF00_0000;
         self.alpha = ((((el.stroke >> 24) & 0xFF) as f64) * 100.0 / 255.0).round() as u8;
         self.stroke_width = el.stroke_width;
@@ -1722,13 +1946,14 @@ impl Session {
             arrow_head: self.arrow_head,
             shape: Shape::Text {
                 text: String::new(),
-                font_size: TEXT_FONT_SIZE,
+                font_size: self.text_font_size,
                 frame,
                 tail: None,
                 corner_radius: self.corner_radius,
                 outline_width: self.text_outline_width,
                 outline_color: self.text_outline_color,
                 layout: TextLayout::default(),
+                attrs: self.text_attrs,
             },
         };
         refit_text(&mut el, base_bounds, self.measure);
@@ -1977,13 +2202,14 @@ impl Session {
             // 主体形态取气泡工具自己的选择（矩形/椭圆/菱形/思考），尾巴类型随主体。
             Tool::SpeechBubble => Shape::Text {
                 text: String::new(),
-                font_size: TEXT_FONT_SIZE,
+                font_size: self.text_font_size,
                 frame: self.bubble_body,
                 tail: Some(BubbleTail::default_for(bounds)),
                 corner_radius: self.corner_radius,
                 outline_width: self.text_outline_width,
                 outline_color: self.text_outline_color,
                 layout: TextLayout::default(),
+                attrs: self.text_attrs,
             },
             _ => Shape::Rect,
         };
@@ -2583,6 +2809,7 @@ mod tests {
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
                 layout: Default::default(),
+                attrs: Default::default(),
             },
             stroke_enabled: true,
             fill: None,
@@ -2625,6 +2852,7 @@ mod tests {
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
                 layout: Default::default(),
+                attrs: Default::default(),
             },
             stroke_enabled: true,
             fill: None,
@@ -3400,6 +3628,7 @@ mod tests {
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
                 layout: Default::default(),
+                attrs: Default::default(),
             },
             stroke_enabled: true,
             fill: None,
@@ -3439,6 +3668,7 @@ mod tests {
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
                 layout: Default::default(),
+                attrs: Default::default(),
             },
             stroke_enabled: true,
             fill: None,
@@ -3503,6 +3733,7 @@ mod tests {
                 outline_width: 3.0,
                 outline_color: 0xFF00_0000,
                 layout: Default::default(),
+                attrs: Default::default(),
             },
             stroke_enabled: true,
             fill: None,
@@ -4029,20 +4260,33 @@ mod tests {
     }
 
     #[test]
-    fn plain_text_wraps_only_on_newlines_and_framed_text_is_centred() {
+    fn plain_text_wraps_only_on_newlines_and_framed_text_starts_left() {
         let mut s = Session::new();
         s.add_text(pt(0.0, 0.0), "第一行\n第二行");
         let el = &s.elements[0];
         let p = text_placement(el).unwrap();
         assert_eq!(p.lines.len(), 2);
-        assert!(p.centered.is_none());
-        assert_eq!(p.lines[0].1, 0.0);
+        assert!(p.content.is_none());
+        // 默认左对齐（同 Snow Shot）：每行从元素左边开始。
+        assert_eq!(p.align, TextAlign::Left);
+        assert!(p.lines.iter().all(|l| (l.1 - el.bounds.x).abs() < 1e-9));
 
+        // 带框文字左对齐时贴的是框的内容区（含内边距），不是边框本身。
         s.text_frame = TextFrame::Ellipse;
-        s.add_text(pt(100.0, 100.0), "居中");
+        s.add_text(pt(100.0, 100.0), "左");
         let el = s.elements.last().unwrap();
         let p = text_placement(el).unwrap();
-        let (left, width) = p.centered.unwrap();
+        let (left, width) = p.content.unwrap();
+        assert!((p.lines[0].1 - left).abs() < 1e-9);
+        assert!(left > el.bounds.x + 1.0, "jammed against the frame");
+        assert!(left + width < el.bounds.x + el.bounds.width - 1.0);
+
+        // 明确选居中时仍然居中。
+        s.set_text_align(TextAlign::Center);
+        s.add_text(pt(300.0, 100.0), "居中");
+        let el = s.elements.last().unwrap();
+        let p = text_placement(el).unwrap();
+        let (left, width) = p.content.unwrap();
         assert!((p.lines[0].1 - (left + width / 2.0)).abs() < 1e-9);
         let c = el.bounds.x + el.bounds.width / 2.0;
         assert!((p.lines[0].1 - c).abs() < 1e-6);
@@ -4145,5 +4389,338 @@ mod tests {
         s.set_stroke_width(original + 3.0);
         s.set_stroke_width(original);
         assert_eq!(s.history.undo.len(), depth);
+    }
+
+    fn style_of(s: &Session, id: u64) -> (f64, TextAttrs, String) {
+        match &s.elements.iter().find(|e| e.id == id).unwrap().shape {
+            Shape::Text {
+                font_size,
+                attrs,
+                text,
+                ..
+            } => (*font_size, *attrs, text.clone()),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn default_text_style_keeps_todays_look() {
+        let mut s = Session::new();
+        s.add_text(pt(5.0, 5.0), "abc");
+        let (size, attrs, _) = style_of(&s, s.elements[0].id);
+        assert_eq!(size, TEXT_FONT_SIZE);
+        assert_eq!(attrs, TextAttrs::default());
+        assert!(!attrs.bold && attrs.color.is_none());
+        // 自动颜色：纯文字跟描边色；带填充的框按填充取黑 / 白。
+        assert_eq!(element_text_argb(&s.elements[0]), s.elements[0].stroke);
+        s.text_frame = TextFrame::Rect;
+        s.fill_enabled = true;
+        s.set_stroke_color(0xFFFF_FF00);
+        s.add_text(pt(5.0, 50.0), "abc");
+        let el = s.elements.last().unwrap();
+        assert_eq!(element_text_argb(el) & 0x00FF_FFFF, 0);
+    }
+
+    #[test]
+    fn explicit_text_colour_wins_over_auto_and_keeps_stroke_alpha() {
+        let mut s = Session::new();
+        s.text_frame = TextFrame::Rect;
+        s.fill_enabled = true;
+        s.set_alpha(50.0);
+        s.set_text_color(Some(0xFF12_3456));
+        s.add_text(pt(5.0, 5.0), "abc");
+        let el = &s.elements[0];
+        let argb = element_text_argb(el);
+        assert_eq!(argb & 0x00FF_FFFF, 0x12_3456);
+        assert_eq!(argb >> 24, el.stroke >> 24);
+        // 回到自动。
+        s.tool = Tool::Select;
+        s.selected_id = Some(el.id);
+        s.set_text_color(None);
+        let el = &s.elements[0];
+        assert_eq!(
+            element_text_argb(el),
+            text_argb(el.stroke, TextFrame::Rect, el.fill)
+        );
+    }
+
+    #[test]
+    fn new_text_and_bubbles_take_the_session_text_style() {
+        let mut s = Session::new();
+        s.set_text_font_size(36.0);
+        s.toggle_text_bold();
+        s.set_text_align(TextAlign::Right);
+        s.add_text(pt(5.0, 5.0), "abc");
+        let (size, attrs, _) = style_of(&s, s.elements[0].id);
+        assert_eq!(size, 36.0);
+        assert!(attrs.bold);
+        assert_eq!(attrs.align, TextAlign::Right);
+        let id = drag_bubble(&mut s, pt(100.0, 100.0), pt(260.0, 180.0));
+        let (size, attrs, _) = style_of(&s, id);
+        assert_eq!(size, 36.0);
+        assert!(attrs.bold);
+        // 字号夹在滑块范围内。
+        s.set_text_font_size(500.0);
+        assert_eq!(s.text_font_size, super::super::toolbar::TEXT_FONT_MAX);
+        s.set_text_font_size(1.0);
+        assert_eq!(s.text_font_size, super::super::toolbar::TEXT_FONT_MIN);
+    }
+
+    #[test]
+    fn bigger_bold_text_measures_bigger_and_shrinks_back() {
+        let mut s = Session::new();
+        s.add_text(pt(5.0, 5.0), "hello 你好");
+        let id = s.elements[0].id;
+        let small = s.elements[0].bounds;
+        s.tool = Tool::Select;
+        s.selected_id = Some(id);
+        s.set_text_font_size(40.0);
+        let big = s.elements[0].bounds;
+        assert!(big.width > small.width && big.height > small.height);
+        s.toggle_text_bold();
+        let bold = s.elements[0].bounds;
+        assert!(bold.width > big.width);
+        // 没有尾巴的文字外接框跟着文字走：调回去框也缩回去。
+        begin_style_gesture();
+        s.toggle_text_bold();
+        s.set_text_font_size(TEXT_FONT_SIZE);
+        assert_eq!(s.elements[0].bounds, small);
+        assert_eq!((small.x, small.y), (5.0, 5.0));
+    }
+
+    #[test]
+    fn alignment_moves_lines_inside_the_framed_content_box() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(210.0, 130.0));
+        assert!(s.start_text_edit(id));
+        s.update_text(id, "这是一段比较长的说明文字需要换行\n短");
+        s.commit_text(id, "这是一段比较长的说明文字需要换行\n短");
+        s.tool = Tool::Select;
+        s.selected_id = Some(id);
+        let el = |s: &Session| s.elements.iter().find(|e| e.id == id).unwrap().clone();
+        // 新气泡默认左对齐：每行贴内容区左边（已含内边距）。
+        let start = text_placement(&el(&s)).unwrap();
+        let (left, width) = start.content.unwrap();
+        assert_eq!(start.align, TextAlign::Left);
+        assert!(start.lines.iter().all(|l| (l.1 - left).abs() < 1e-9));
+        let body = el(&s).bounds;
+        assert!(left > body.x + 1.0, "left text jammed against the border");
+        s.set_text_align(TextAlign::Center);
+        let p = text_placement(&el(&s)).unwrap();
+        assert!(p
+            .lines
+            .iter()
+            .all(|l| (l.1 - (left + width / 2.0)).abs() < 1e-9));
+        // 对齐不改换行和垂直位置。
+        let ys = |p: &TextPlacement| p.lines.iter().map(|l| l.2).collect::<Vec<_>>();
+        assert_eq!(ys(&p), ys(&start));
+        s.set_text_align(TextAlign::Right);
+        let p = text_placement(&el(&s)).unwrap();
+        assert!(p.lines.iter().all(|l| (l.1 - (left + width)).abs() < 1e-9));
+        // 两次对齐各一条撤销，撤销回到左对齐。
+        assert!(s.undo());
+        assert!(s.undo());
+        assert_eq!(text_placement(&el(&s)).unwrap(), start);
+    }
+
+    #[test]
+    fn font_size_preset_is_one_undo_step_per_click_and_none_while_typing() {
+        let mut s = Session::new();
+        s.add_text(pt(5.0, 5.0), "abc");
+        let id = s.elements[0].id;
+        s.tool = Tool::Select;
+        s.selected_id = Some(id);
+        let depth = s.history.undo.len();
+        // 两次档位点击 = 两条撤销记录，即使中间是同一个「手势」也不合并。
+        begin_style_gesture();
+        s.set_text_font_size_preset(24.0);
+        s.set_text_font_size_preset(42.0);
+        assert_eq!(s.history.undo.len(), depth + 2);
+        assert_eq!(style_of(&s, id).0, 42.0);
+        assert_eq!(s.text_font_size, 42.0);
+        assert!(s.undo());
+        assert_eq!(style_of(&s, id).0, 24.0);
+        assert!(s.undo());
+        assert_eq!(style_of(&s, id).0, TEXT_FONT_SIZE);
+
+        // 草稿打开时：只改正在输入的文字，不进历史。
+        let mut s = Session::new();
+        s.tool = Tool::Text;
+        let id = s.start_text_at(pt(10.0, 10.0));
+        s.update_text(id, "abc");
+        s.set_text_font_size_preset(54.0);
+        assert!(s.history.undo.is_empty());
+        assert_eq!(style_of(&s, id).0, 54.0);
+    }
+
+    #[test]
+    fn text_style_setting_round_trips_through_the_config_type() {
+        let mut s = Session::new();
+        s.text_font_size = 42.0;
+        s.text_attrs = TextAttrs {
+            bold: true,
+            align: TextAlign::Right,
+            color: Some(0x0012_34AB),
+        };
+        s.text_outline_width = 3.0;
+        s.text_outline_color = 0x80FF_0000;
+        s.text_frame = TextFrame::Diamond;
+        s.bubble_body = TextFrame::ThoughtBubble;
+        s.corner_radius = 12.0;
+        let saved = s.text_style_setting();
+        assert_eq!(saved.color, "#1234AB");
+        assert_eq!(saved.outline_color, "#80FF0000");
+        let mut t = Session::new();
+        t.apply_text_style(&saved);
+        assert_eq!(t.text_style_setting(), saved);
+        assert_eq!(t.text_attrs, s.text_attrs);
+        assert_eq!(
+            (t.text_frame, t.bubble_body, t.text_outline_color),
+            (TextFrame::Diamond, TextFrame::ThoughtBubble, 0x80FF_0000)
+        );
+
+        // 默认配置 = 今天的默认值（左对齐）。
+        let mut d = Session::new();
+        d.apply_text_style(&crate::config::TextStyle::default());
+        assert_eq!(d.text_font_size, TEXT_FONT_SIZE);
+        assert_eq!(d.text_attrs, TextAttrs::default());
+        assert_eq!(d.text_attrs.align, TextAlign::Left);
+        assert_eq!(
+            (d.text_frame, d.bubble_body),
+            (TextFrame::None, TextFrame::Rect)
+        );
+        assert_eq!(d.corner_radius, DEFAULT_CORNER_RADIUS);
+
+        // 手改出来的越界 / 非法值夹回滑块范围。
+        let wild = crate::config::TextStyle {
+            font_size: 500.0,
+            outline_width: -4.0,
+            corner_radius: f64::NAN,
+            color: "not a colour".into(),
+            outline_color: "#zz".into(),
+            ..Default::default()
+        };
+        d.apply_text_style(&wild);
+        assert_eq!(d.text_font_size, super::super::toolbar::TEXT_FONT_MAX);
+        assert_eq!(d.text_outline_width, 0.0);
+        assert_eq!(d.corner_radius, DEFAULT_CORNER_RADIUS);
+        assert_eq!(d.text_attrs.color, None);
+        assert_eq!(d.text_outline_color, 0xFF00_0000);
+    }
+
+    /// 会话开始时记下的基准就是规范化后的当前样式：什么都不改，结束时不会把
+    /// 任何一项当成「本会话改过」写回配置。
+    #[test]
+    fn session_text_style_base_matches_its_starting_style() {
+        let mut s = Session::new();
+        assert_eq!(s.text_style_base, s.text_style_setting());
+        s.toggle_text_bold();
+        let mut latest = crate::config::TextStyle {
+            font_size: 54.0,
+            ..s.text_style_base.clone()
+        };
+        crate::config::merge_text_style_edits(
+            &mut latest,
+            &s.text_style_setting(),
+            &s.text_style_base,
+        );
+        assert_eq!(latest.font_size, 54.0, "没改字号就不碰别处写入的字号");
+        assert_eq!(latest.bold, !s.text_style_base.bold);
+    }
+
+    #[test]
+    fn text_style_while_typing_never_writes_the_draft_into_undo() {
+        // 阶段一的规则：草稿打开时改样式只改实时元素，不进历史。
+        let mut s = Session::new();
+        s.tool = Tool::Text;
+        let id = s.start_text_at(pt(10.0, 10.0));
+        s.update_text(id, "abc");
+        s.set_text_font_size(40.0);
+        s.toggle_text_bold();
+        s.set_text_align(TextAlign::Left);
+        s.set_text_color(Some(0x00FF_0000));
+        assert!(s.history.undo.is_empty(), "style writes during a draft");
+        let (size, attrs, _) = style_of(&s, id);
+        assert_eq!(size, 40.0);
+        assert!(attrs.bold);
+        // 放弃输入：元素消失，历史里没有「abc」。
+        s.discard_text(id);
+        assert!(s.elements.is_empty());
+        assert!(!s.undo());
+    }
+
+    #[test]
+    fn restyling_a_reedited_bubble_folds_into_the_commit_replace() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(160.0, 90.0));
+        assert!(s.start_text_edit(id));
+        s.commit_text(id, "旧");
+        let committed = s.elements[0].clone();
+        let depth = s.history.undo.len();
+        assert!(s.start_text_edit(id));
+        s.update_text(id, "新的文字");
+        s.toggle_text_bold();
+        s.set_text_font_size(30.0);
+        assert_eq!(s.history.undo.len(), depth);
+        // 放弃：样式和文字一起还原。
+        s.discard_text(id);
+        assert_eq!(s.elements[0], committed);
+        // 再来一次并提交：只多一条 Replace，撤销一次回到提交前。
+        assert!(s.start_text_edit(id));
+        s.update_text(id, "新的文字");
+        // 会话默认值仍是粗体（放弃只还原元素）；改对齐把整套样式写上去。
+        s.set_text_align(TextAlign::Left);
+        s.commit_text(id, "新的文字");
+        assert_eq!(s.history.undo.len(), depth + 1);
+        let (_, attrs, text) = style_of(&s, id);
+        assert!(attrs.bold && attrs.align == TextAlign::Left && text == "新的文字");
+        assert!(s.undo());
+        assert_eq!(s.elements[0], committed);
+    }
+
+    #[test]
+    fn selecting_text_adopts_its_text_style() {
+        let mut s = Session::new();
+        s.set_text_font_size(48.0);
+        s.toggle_text_bold();
+        s.set_text_align(TextAlign::Left);
+        s.set_text_color(Some(0x0000_00FF));
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(160.0, 90.0));
+        assert!(s.start_text_edit(id));
+        s.commit_text(id, "x");
+        // 不选中任何元素时改的只是默认值。
+        s.selected_id = None;
+        s.tool = Tool::Text;
+        s.set_text_font_size(20.0);
+        s.toggle_text_bold();
+        s.set_text_align(TextAlign::Center);
+        s.set_text_color(None);
+        s.tool = Tool::SpeechBubble;
+        s.selected_id = None;
+        s.pointer_pressed(pt(80.0, 50.0));
+        s.pointer_released();
+        assert_eq!(s.selected_id, Some(id));
+        assert_eq!(s.text_font_size, 48.0);
+        assert!(s.text_attrs.bold);
+        assert_eq!(s.text_attrs.align, TextAlign::Left);
+        assert_eq!(s.text_attrs.color, Some(0x0000_00FF));
+    }
+
+    #[test]
+    fn pinned_scale_keeps_text_style() {
+        let mut s = Session::new();
+        s.set_text_font_size(30.0);
+        s.toggle_text_bold();
+        s.add_text(pt(5.0, 5.0), "abc");
+        let scaled = s.elements[0].scaled(2.0);
+        match &scaled.shape {
+            Shape::Text {
+                font_size, attrs, ..
+            } => {
+                assert_eq!(*font_size, 60.0);
+                assert!(attrs.bold);
+            }
+            _ => unreachable!(),
+        }
     }
 }

@@ -277,6 +277,52 @@ pub const ROWS: &[RowMeta] = &[
         title: "选区边框线颜色",
         desc: "设置截屏选区边框线的颜色。",
     },
+    // 截屏页「文字样式」分组。
+    RowMeta {
+        page: Page::Screenshot,
+        title: "文字字号",
+        desc: "文字和气泡的默认字号，范围 10~72 像素；S / M / L / XL 对应 24 / 30 / 42 / 54。",
+    },
+    RowMeta {
+        page: Page::Screenshot,
+        title: "文字粗体",
+        desc: "新建文字和气泡默认使用粗体。",
+    },
+    RowMeta {
+        page: Page::Screenshot,
+        title: "文字对齐",
+        desc: "多行文字在文字框或气泡里的默认对齐方式。",
+    },
+    RowMeta {
+        page: Page::Screenshot,
+        title: "文字颜色",
+        desc: "「自动」跟随描边色，带填充时按填充深浅取黑或白；也可以指定颜色，不透明度仍跟标注的不透明度。",
+    },
+    RowMeta {
+        page: Page::Screenshot,
+        title: "文字轮廓粗细",
+        desc: "文字外圈描边的宽度，范围 0~6 像素，0 为无轮廓。",
+    },
+    RowMeta {
+        page: Page::Screenshot,
+        title: "文字轮廓颜色",
+        desc: "文字外圈描边的颜色，支持 #RRGGBB 或 #AARRGGBB。",
+    },
+    RowMeta {
+        page: Page::Screenshot,
+        title: "文字边框",
+        desc: "文字工具默认的边框：无边框、矩形、椭圆或菱形。",
+    },
+    RowMeta {
+        page: Page::Screenshot,
+        title: "气泡主体",
+        desc: "气泡工具默认的主体形状：矩形、椭圆、菱形或思考（云朵）。",
+    },
+    RowMeta {
+        page: Page::Screenshot,
+        title: "边框圆角",
+        desc: "带框文字和矩形气泡的圆角半径，范围 0~24 像素。",
+    },
     // 录屏
     RowMeta {
         page: Page::Record,
@@ -696,6 +742,8 @@ pub fn reset_page(settings: &mut Settings, page: Page) -> bool {
             settings.screenshot.hidden_toolbar_items =
                 default.screenshot.hidden_toolbar_items.clone();
             settings.screenshot.annotation = default.screenshot.annotation.clone();
+            // 文字默认样式（本页「文字样式」分组，编辑器也会写回），随本页重置。
+            settings.screenshot.text_style = default.screenshot.text_style.clone();
             settings.screenshot.smart_selection = default.screenshot.smart_selection;
             settings.screenshot.auto_scroll = default.screenshot.auto_scroll.clone();
             // 截屏页新增的配置，逐项回到默认，避免重置按钮留下半页旧值。
@@ -774,6 +822,7 @@ pub fn copy_page_fields(dst: &mut Settings, src: &Settings, page: Page) {
             let s = &src.screenshot;
             d.hidden_toolbar_items = s.hidden_toolbar_items.clone();
             d.annotation = s.annotation.clone();
+            d.text_style = s.text_style.clone();
             d.smart_selection = s.smart_selection;
             d.auto_scroll = s.auto_scroll.clone();
             d.capture_mode = s.capture_mode;
@@ -909,6 +958,18 @@ mod tests {
         s.screenshot.annotation.stroke_width = 9.0;
         s.screenshot.annotation.stroke_color = "#123456".into();
         s.screenshot.annotation.mosaic_block = 32;
+        // 文字样式：全部偏离 TextStyle::default()。
+        s.screenshot.text_style = crate::config::TextStyle {
+            font_size: 42.0,
+            bold: true,
+            align: crate::config::TextAlignSetting::Right,
+            color: "#3B82F6".into(),
+            outline_width: 3.0,
+            outline_color: "#FFFFFFFF".into(),
+            frame: crate::config::TextFrameSetting::Diamond,
+            bubble_body: crate::config::BubbleBodySetting::Thought,
+            corner_radius: 4.0,
+        };
         s.screenshot.auto_scroll.interval_ms = 1000;
         s.screenshot.auto_scroll.notches = 8;
         s.screenshot.watermark.text = "机密".into();
@@ -1219,6 +1280,7 @@ mod tests {
                 let d = &default.screenshot;
                 expected.screenshot.hidden_toolbar_items = d.hidden_toolbar_items.clone();
                 expected.screenshot.annotation = d.annotation.clone();
+                expected.screenshot.text_style = d.text_style.clone();
                 expected.screenshot.smart_selection = d.smart_selection;
                 expected.screenshot.auto_scroll = d.auto_scroll.clone();
                 expected.screenshot.capture_mode = d.capture_mode;

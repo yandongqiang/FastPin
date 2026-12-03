@@ -740,6 +740,20 @@ pub(super) fn dist_to_segment(p: Point, a: Point, b: Point) -> f64 {
     (ex * ex + ey * ey).sqrt()
 }
 
+thread_local! {
+    static STYLE_GESTURE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// 一次滑块拖动开始（属性栏滑块按下时调用）。之后的样式替换只和同一次拖动
+/// 的替换合并：两次分开的拖动、或换了一个滑块，各是一条撤销记录。
+pub fn begin_style_gesture() {
+    STYLE_GESTURE.with(|g| g.set(g.get().wrapping_add(1)));
+}
+
+fn current_style_gesture() -> u64 {
+    STYLE_GESTURE.with(|g| g.get())
+}
+
 #[derive(Clone, Debug)]
 enum Command {
     Add(Element),
@@ -762,13 +776,13 @@ enum Command {
         before: BubbleTail,
         after: BubbleTail,
     },
-    /// 整个元素替换（文字提交、改已选元素的样式）。`coalesce` 的连续替换
-    /// （拖滑块）合并成一条撤销记录。
+    /// 整个元素替换（文字提交、改已选元素的样式）。同一次滑块拖动
+    /// （`gesture` 相同）里的连续替换合并成一条撤销记录；`None` 不合并。
     Replace {
         id: u64,
         before: Box<Element>,
         after: Box<Element>,
-        coalesce: bool,
+        gesture: Option<u64>,
     },
 }
 
@@ -805,7 +819,9 @@ impl History {
         self.redo.clear();
     }
 
-    /// 执行一条替换；和栈顶同一元素的可合并替换合成一条（保留最早的 before）。
+    /// 执行一条替换；和栈顶同一元素、同一次滑块拖动的替换合成一条（保留
+    /// 最早的 before）。合并后若前后相同（滑块拖回原值），整条记录弹掉，
+    /// 不留一次「什么都不变」的撤销。
     fn execute_replace(
         &mut self,
         doc: &mut Vec<Element>,
@@ -814,17 +830,22 @@ impl History {
         after: Element,
         coalesce: bool,
     ) {
-        if coalesce {
+        let gesture = coalesce.then(current_style_gesture);
+        if let Some(g) = gesture {
             if let Some(Command::Replace {
                 id: top,
+                before: top_before,
                 after: top_after,
-                coalesce: true,
-                ..
+                gesture: Some(top_gesture),
             }) = self.undo.last_mut()
             {
-                if *top == id {
+                if *top == id && *top_gesture == g {
+                    let unchanged = **top_before == after;
                     **top_after = after.clone();
                     put_element(doc, after);
+                    if unchanged {
+                        self.undo.pop();
+                    }
                     self.redo.clear();
                     return;
                 }
@@ -836,7 +857,7 @@ impl History {
                 id,
                 before: Box::new(before),
                 after: Box::new(after),
-                coalesce,
+                gesture,
             },
         );
     }
@@ -1106,7 +1127,8 @@ fn default_measure() -> MeasureFn {
 
 /// 文字元素按当前文字重新排版：带框文字 / 气泡按 Snow Shot 的约束换行并
 /// 让主体从左上角长大（只长不缩，起点是 `base_bounds`）；纯文字外接框就是
-/// 文字本身。尖端是绝对坐标，主体长大时尾巴尖不动。
+/// 文字本身。尖端是绝对坐标，主体长大时尾巴尖不动——除非它会被长大的主体
+/// 吞掉（见 `keep_tail_outside`）。
 pub fn refit_text(el: &mut Element, base_bounds: Rect, measure: MeasureFn) {
     let stroke = if el.stroke_enabled {
         el.stroke_width
@@ -1149,7 +1171,60 @@ pub fn refit_text(el: &mut Element, base_bounds: Rect, measure: MeasureFn) {
         ),
     };
     *layout = fitted.layout;
+    let before = el.bounds;
     el.bounds = fitted.bounds;
+    keep_tail_outside(el, before);
+}
+
+/// 主体长大后尖端落进了主体（外接框或主体轮廓内）：尾巴被吞掉、画不出来。
+/// 菱形 / 云朵的内容区小，多打几行字就长得很高；此前只在新建时重放了默认
+/// 尾巴，输入和改样式时仍会吞。
+///
+/// Snow Shot 遇到这种情况直接删掉尾巴（它支持多条尾巴，还能再加）；
+/// FastPin 只有一条尾巴、也没有「加尾巴」入口，所以改为把尖端跟着主体的
+/// 增长按比例推出去：主体从左上角长大，尖端在原外接框里的相对位置决定它
+/// 分到多少增量（在右下方外侧的尖端整份平移，左上方的不动）。推出去仍被
+/// 吞（尖端原本就在主体内部）时退回默认尾巴。没被吞的尖端一律不动。
+fn keep_tail_outside(el: &mut Element, before: Rect) {
+    let after = el.bounds;
+    if after == before {
+        return;
+    }
+    let Some(body) = text_body(el) else {
+        return;
+    };
+    let Shape::Text { tail: Some(t), .. } = &mut el.shape else {
+        return;
+    };
+    let swallowed = |p: Point| rect_contains_open(after, p) || body.contains(p);
+    if !swallowed(t.tip) {
+        return;
+    }
+    let share = |p: f64, start: f64, len: f64| {
+        if len > 0.0 {
+            ((p - start) / len).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    };
+    let tip = Point {
+        x: t.tip.x
+            + (after.x - before.x)
+            + (after.width - before.width) * share(t.tip.x, before.x, before.width),
+        y: t.tip.y
+            + (after.y - before.y)
+            + (after.height - before.height) * share(t.tip.y, before.y, before.height),
+    };
+    *t = if swallowed(tip) {
+        BubbleTail::default_for(after)
+    } else {
+        BubbleTail { tip, ..*t }
+    };
+}
+
+/// 点严格在矩形内部（边上不算）。
+fn rect_contains_open(r: Rect, p: Point) -> bool {
+    p.x > r.x && p.x < r.x + r.width && p.y > r.y && p.y < r.y + r.height
 }
 
 impl Default for Session {
@@ -1272,15 +1347,39 @@ impl Session {
     }
 
     /// 把会话里的样式写到选中的文字 / 气泡上，记一条可撤销的替换。
-    /// `coalesce` 用于滑块：连续拖动只留一条撤销记录。
+    /// `coalesce` 用于滑块：同一次拖动只留一条撤销记录。
+    ///
+    /// 正在输入的元素（不论当前是什么工具）总是改样式的目标，但只就地改
+    /// 实时元素、不写历史：文字还没提交，写进历史的「before」会把未提交的
+    /// 文字带进撤销链（放弃输入后再撤销，被放弃的字又冒出来）。提交时
+    /// `commit_text` 的那一条 Replace 已经包含了这些样式；放弃则一并还原。
     pub fn restyle_selected(&mut self, coalesce: bool) {
-        let Some(id) = self.restyle_target() else {
+        let editing = self
+            .editing
+            .as_ref()
+            .map(|e| (e.id, e.base_bounds))
+            .filter(|(id, _)| self.elements.iter().any(|e| e.id == *id));
+        let Some(id) = editing.map(|(id, _)| id).or_else(|| self.restyle_target()) else {
             return;
         };
         let Some(before) = self.elements.iter().find(|e| e.id == id).cloned() else {
             return;
         };
-        let mut after = before.clone();
+        let after = self.styled(&before, editing.map_or(before.bounds, |(_, b)| b));
+        if after == before {
+            return;
+        }
+        if editing.is_some() {
+            put_element(&mut self.elements, after);
+        } else {
+            self.history
+                .execute_replace(&mut self.elements, id, before, after, coalesce);
+        }
+    }
+
+    /// `el` 套上会话当前样式并重新排版后的样子。
+    fn styled(&self, el: &Element, base_bounds: Rect) -> Element {
+        let mut after = el.clone();
         after.stroke = self.stroke_argb();
         after.stroke_width = self.stroke_width;
         after.stroke_enabled = self.stroke_enabled;
@@ -1309,11 +1408,8 @@ impl Session {
             *outline_width = self.text_outline_width;
             *outline_color = self.text_outline_color;
         }
-        refit_text(&mut after, before.bounds, self.measure);
-        if after != before {
-            self.history
-                .execute_replace(&mut self.elements, id, before, after, coalesce);
-        }
+        refit_text(&mut after, base_bounds, self.measure);
+        after
     }
 
     /// 选中文字 / 气泡时把它的样式读回会话，属性栏显示的就是它的样式，
@@ -1771,6 +1867,7 @@ impl Session {
     }
 
     pub fn undo(&mut self) -> bool {
+        self.settle_pointer_gesture();
         self.abort_text_edit();
         self.selected_id = None;
         let did = self.history.undo(&mut self.elements);
@@ -1781,6 +1878,7 @@ impl Session {
     }
 
     pub fn redo(&mut self) -> bool {
+        self.settle_pointer_gesture();
         self.abort_text_edit();
         self.selected_id = None;
         let did = self.history.redo(&mut self.elements);
@@ -1791,6 +1889,7 @@ impl Session {
     }
 
     pub fn clear(&mut self) {
+        self.settle_pointer_gesture();
         self.abort_text_edit();
         let snapshot = self.elements.clone();
         self.history
@@ -1799,7 +1898,22 @@ impl Session {
         self.draft = None;
     }
 
+    /// 正在进行的移动 / 尾巴拖动立即按「松开」收尾，写进历史。撤销、重做、
+    /// 清空、切工具都可能在按住鼠标时发生（键盘快捷键 / 工具栏），此时
+    /// 元素已经按实时位移挪过了：直接丢掉拖动状态会让这段位移既不在历史
+    /// 里、也撤不回去（撤销反而撤掉更早的一步，文档与历史错位）。
+    /// 收尾之后随后的真实松开因 `dragging == false` 被忽略。新建中的草稿
+    /// 不在这里处理，由调用方决定丢弃还是保留。
+    fn settle_pointer_gesture(&mut self) {
+        if self.dragging && (self.bubble_drag.is_some() || self.moving) {
+            // 收尾不是一次「单击」：不要因此进入文字再编辑。
+            self.reedit = None;
+            self.pointer_released();
+        }
+    }
+
     pub fn cancel_draft(&mut self) {
+        self.settle_pointer_gesture();
         self.draft = None;
         self.dragging = false;
         self.bubble_drag = None;
@@ -3154,6 +3268,73 @@ mod tests {
         assert!(!TextFrame::None.is_bubble_body());
     }
 
+    // ---- 主体长大后尾巴不被吞 ----
+
+    fn assert_tail_outside(el: &Element) {
+        let t = visible_tail(el).expect("bubble keeps its tail");
+        let b = el.bounds;
+        let inside_rect =
+            t.tip.x > b.x && t.tip.x < b.x + b.width && t.tip.y > b.y && t.tip.y < b.y + b.height;
+        assert!(
+            !inside_rect && !text_body(el).unwrap().contains(t.tip),
+            "tip {:?} swallowed by body {:?}",
+            t.tip,
+            b
+        );
+    }
+
+    #[test]
+    fn multiline_input_does_not_swallow_the_tail_of_small_bodies() {
+        for body in [
+            TextFrame::Diamond,
+            TextFrame::ThoughtBubble,
+            TextFrame::Ellipse,
+            TextFrame::Rect,
+        ] {
+            let mut s = Session::new();
+            s.bubble_body = body;
+            let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(110.0, 60.0));
+            assert_tail_outside(&s.elements[0]);
+            assert!(s.start_text_edit(id));
+            let text = "第一行文字\n第二行文字\n第三行文字\n第四行";
+            s.update_text(id, text);
+            assert!(s.elements[0].bounds.height > 60.0, "{body:?} grew");
+            assert_tail_outside(&s.elements[0]);
+            s.commit_text(id, text);
+            assert_tail_outside(&s.elements[0]);
+        }
+    }
+
+    #[test]
+    fn restyle_growth_does_not_swallow_the_tail() {
+        let mut s = Session::new();
+        s.bubble_body = TextFrame::Diamond;
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(110.0, 60.0));
+        s.commit_text(id, "一些文字\n两行");
+        s.tool = Tool::Select;
+        s.selected_id = Some(id);
+        s.set_stroke_width(20.0);
+        s.set_text_outline_width(8.0);
+        assert_tail_outside(&s.elements[0]);
+    }
+
+    #[test]
+    fn growth_keeps_a_user_placed_tail_where_it_was_when_not_swallowed() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(110.0, 60.0));
+        // 用户把尖端拖到主体右侧很远处：主体长高不会碰到它，尖端不动。
+        s.tool = Tool::Select;
+        s.selected_id = Some(id);
+        let tip = visible_tail(&s.elements[0]).unwrap().tip;
+        s.pointer_pressed(tip);
+        s.pointer_moved(pt(400.0, 30.0));
+        s.pointer_released();
+        let placed = visible_tail(&s.elements[0]).unwrap().tip;
+        assert!(s.start_text_edit(id));
+        s.update_text(id, "一\n二\n三\n四");
+        assert_eq!(visible_tail(&s.elements[0]).unwrap().tip, placed);
+    }
+
     #[test]
     fn bubble_body_choice_reaches_new_bubbles_only() {
         let mut s = Session::new();
@@ -3451,11 +3632,16 @@ mod tests {
             "width stays, text wraps"
         );
         assert!(matches!(&live.shape, Shape::Text { layout, .. } if layout.lines.len() > 1));
-        assert_eq!(
-            visible_tail(&live).unwrap().tip,
-            tip,
-            "tip keeps its canvas position"
+        // 主体长高越过了原来的尖端：尖端跟着增长推到主体下方，而不是被吞进
+        // 主体里（没被吞的尖端保持画布位置，见
+        // growth_keeps_a_user_placed_tail_where_it_was_when_not_swallowed）。
+        let live_tip = visible_tail(&live).unwrap().tip;
+        assert_eq!(live_tip.x, tip.x, "tip x keeps its canvas position");
+        assert!(
+            live_tip.y > live.bounds.y + live.bounds.height,
+            "tip pushed below the grown body"
         );
+        assert!(!text_body(&live).unwrap().contains(live_tip));
         s.commit_text(id, long);
         assert_eq!(text_of(&s, id).as_deref(), Some(long));
         // 撤销文字提交：回到没有文字的主体（Snow Shot 同款），再撤销才删掉气泡。
@@ -3565,6 +3751,76 @@ mod tests {
         assert_eq!(after.tip, before.tip);
         assert!(s.undo());
         assert_eq!(*visible_tail(&s.elements[0]).unwrap(), before);
+    }
+
+    // ---- 拖动途中撤销 / 切工具 ----
+
+    fn drag_rect(s: &mut Session) -> u64 {
+        s.tool = Tool::Rect;
+        s.pointer_pressed(pt(10.0, 10.0));
+        s.pointer_moved(pt(60.0, 60.0));
+        s.pointer_released();
+        s.elements.last().unwrap().id
+    }
+
+    #[test]
+    fn undo_mid_move_settles_the_move_first_and_undoes_only_it() {
+        let mut s = Session::new();
+        let id = drag_rect(&mut s);
+        let original = s.elements[0].bounds;
+        s.tool = Tool::Select;
+        s.pointer_pressed(pt(10.0, 30.0));
+        s.pointer_moved(pt(40.0, 30.0));
+        assert_eq!(s.elements[0].bounds.x, original.x + 30.0);
+        // 还没松开就 Ctrl+Z：撤掉的是这次拖动，元素回到原位、仍在文档里。
+        assert!(s.undo());
+        assert_eq!(s.elements.len(), 1);
+        assert_eq!(s.elements[0].bounds, original);
+        // 随后的松开什么都不做。
+        s.pointer_moved(pt(80.0, 30.0));
+        s.pointer_released();
+        assert_eq!(s.elements[0].bounds, original);
+        // 重做把这次拖动放回来，再撤销又回到原位：历史和文档一致。
+        assert!(s.redo());
+        assert_eq!(s.elements[0].bounds.x, original.x + 30.0);
+        assert!(s.undo());
+        assert_eq!(s.elements[0].bounds, original);
+        assert_eq!(s.elements[0].id, id);
+    }
+
+    #[test]
+    fn undo_mid_tail_drag_settles_the_tail_first() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(110.0, 60.0));
+        s.tool = Tool::Select;
+        s.selected_id = Some(id);
+        let before = *visible_tail(&s.elements[0]).unwrap();
+        s.pointer_pressed(before.tip);
+        s.pointer_moved(pt(before.tip.x + 40.0, before.tip.y + 20.0));
+        assert!(s.undo());
+        assert_eq!(s.elements.len(), 1, "the bubble itself survives");
+        assert_eq!(*visible_tail(&s.elements[0]).unwrap(), before);
+        // 松开不再改尾巴。
+        s.pointer_moved(pt(before.tip.x + 90.0, before.tip.y + 60.0));
+        s.pointer_released();
+        assert_eq!(*visible_tail(&s.elements[0]).unwrap(), before);
+    }
+
+    #[test]
+    fn tool_switch_mid_move_keeps_the_move_and_records_it() {
+        let mut s = Session::new();
+        drag_rect(&mut s);
+        let original = s.elements[0].bounds;
+        s.tool = Tool::Select;
+        s.pointer_pressed(pt(10.0, 30.0));
+        s.pointer_moved(pt(40.0, 30.0));
+        // 切工具（annotate 里先 cancel_draft）：拖到的位置保留，并有撤销记录。
+        s.cancel_draft();
+        s.tool = Tool::Rect;
+        assert_eq!(s.elements[0].bounds.x, original.x + 30.0);
+        assert!(s.undo());
+        assert_eq!(s.elements[0].bounds, original);
+        assert_eq!(s.elements.len(), 1);
     }
 
     #[test]
@@ -3701,5 +3957,104 @@ mod tests {
         assert!((p.lines[0].1 - (left + width / 2.0)).abs() < 1e-9);
         let c = el.bounds.x + el.bounds.width / 2.0;
         assert!((p.lines[0].1 - c).abs() < 1e-6);
+    }
+
+    // ---- 输入中改样式与滑块合并撤销 ----
+
+    #[test]
+    fn slider_during_text_input_then_discard_leaves_no_ghost_text_in_undo() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(110.0, 60.0));
+        assert!(s.start_text_edit(id));
+        s.update_text(id, "abc");
+        s.set_stroke_width(8.0);
+        // 输入中拖滑块：样式就地作用在正在编辑的气泡上。
+        assert_eq!(s.elements[0].stroke_width, 8.0);
+        // 右键放弃：气泡回到输入前（空、原样式）。
+        s.discard_text(id);
+        assert_eq!(text_of(&s, id).as_deref(), Some(""));
+        assert_ne!(s.elements[0].stroke_width, 8.0);
+        // 撤销只撤掉拖出的气泡本身，被放弃的文字不会冒出来。
+        assert!(s.undo());
+        assert!(s.elements.iter().all(|e| !matches!(
+            &e.shape,
+            Shape::Text { text, .. } if text == "abc"
+        )));
+        assert!(s.elements.is_empty());
+    }
+
+    #[test]
+    fn slider_during_text_input_then_commit_is_one_undo_step() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(110.0, 60.0));
+        let empty = s.elements[0].clone();
+        assert!(s.start_text_edit(id));
+        s.update_text(id, "abc");
+        s.set_stroke_width(8.0);
+        s.set_corner_radius(12.0);
+        s.commit_text(id, "abc");
+        assert_eq!(text_of(&s, id).as_deref(), Some("abc"));
+        assert_eq!(s.elements[0].stroke_width, 8.0);
+        // 一次撤销回到刚拖出的空气泡，中间不会出现「abc + 旧样式」。
+        assert!(s.undo());
+        assert_eq!(s.elements[0], empty);
+        assert!(s.undo());
+        assert!(s.elements.is_empty());
+    }
+
+    #[test]
+    fn text_tool_slider_restyles_the_text_being_edited() {
+        let mut s = Session::new();
+        s.tool = Tool::Text;
+        let id = s.start_text_at(pt(10.0, 10.0));
+        s.update_text(id, "hi");
+        s.set_text_outline_width(2.0);
+        let el = s.elements.iter().find(|e| e.id == id).unwrap();
+        assert!(matches!(
+            &el.shape,
+            Shape::Text { outline_width, .. } if *outline_width == 2.0
+        ));
+        s.commit_text(id, "hi");
+        assert_eq!(s.history.undo.len(), 1, "only the Add");
+    }
+
+    #[test]
+    fn separate_slider_gestures_are_separate_undo_steps() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(110.0, 60.0));
+        s.tool = Tool::Select;
+        s.selected_id = Some(id);
+        let radius = match &s.elements[0].shape {
+            Shape::Text { corner_radius, .. } => *corner_radius,
+            _ => unreachable!(),
+        };
+        begin_style_gesture();
+        s.set_stroke_width(4.0);
+        s.set_stroke_width(6.0);
+        begin_style_gesture();
+        s.set_corner_radius(radius + 10.0);
+        assert!(s.undo());
+        // 第二次拖动（圆角）单独撤销，第一次拖动（线宽）还在。
+        assert_eq!(s.elements[0].stroke_width, 6.0);
+        assert!(matches!(
+            &s.elements[0].shape,
+            Shape::Text { corner_radius, .. } if *corner_radius == radius
+        ));
+        assert!(s.undo());
+        assert_ne!(s.elements[0].stroke_width, 6.0);
+    }
+
+    #[test]
+    fn slider_dragged_back_to_the_start_leaves_no_empty_undo_step() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(110.0, 60.0));
+        s.tool = Tool::Select;
+        s.selected_id = Some(id);
+        let depth = s.history.undo.len();
+        let original = s.elements[0].stroke_width;
+        begin_style_gesture();
+        s.set_stroke_width(original + 3.0);
+        s.set_stroke_width(original);
+        assert_eq!(s.history.undo.len(), depth);
     }
 }

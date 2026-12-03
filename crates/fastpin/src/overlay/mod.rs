@@ -286,6 +286,8 @@ pub struct OverlayView {
     mag_origin: Option<(u32, u32, u32, u32)>,
     editor: Session,
     text_edit: Option<TextDraft>,
+    /// 右键按下丢弃文字草稿后吞掉随后的松开，避免顺带取消整个截图。
+    right_click: annotate::RightClickGate,
     /// Last mosaic readback, keyed by the elements that produced it. The overlay
     /// repaints every frame; without this each mosaic costs a GPU readback per frame.
     /// Shared via `Rc` so a cache hit does not clone a tiles Vec that can hold
@@ -1235,6 +1237,7 @@ impl OverlayView {
             mag_origin: None,
             editor: Session::new(),
             text_edit: None,
+            right_click: annotate::RightClickGate::default(),
             mosaic_cache: RefCell::new(None),
             mask_cache: RefCell::new(None),
             spotlight_cache: RefCell::new(None),
@@ -1318,6 +1321,7 @@ impl OverlayView {
             mag_origin: None,
             editor: Session::new(),
             text_edit: None,
+            right_click: annotate::RightClickGate::default(),
             mosaic_cache: RefCell::new(None),
             mask_cache: RefCell::new(None),
             spotlight_cache: RefCell::new(None),
@@ -2021,7 +2025,9 @@ impl OverlayView {
             if self.phase == Phase::LongCapturing {
                 return;
             }
-            if annotate::discard_text_draft(&mut self.editor, &mut self.text_edit) {
+            let discarded = annotate::discard_text_draft(&mut self.editor, &mut self.text_edit);
+            self.right_click.pressed(discarded);
+            if discarded {
                 cx.notify();
                 return;
             }
@@ -2275,6 +2281,11 @@ impl OverlayView {
             }
         }
         if event.button == MouseButton::Right {
+            // 按下已经丢弃了文字草稿：这次松开到此为止，不再取消截图。
+            if self.right_click.released() {
+                cx.notify();
+                return;
+            }
             if annotate::discard_text_draft(&mut self.editor, &mut self.text_edit) {
                 cx.notify();
                 return;

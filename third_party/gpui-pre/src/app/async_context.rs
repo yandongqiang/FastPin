@@ -179,6 +179,25 @@ impl AsyncApp {
         lock.update(f)
     }
 
+    /// FastPin patch: like [`Self::update`], but returns `None` instead of
+    /// panicking when the app is already borrowed (or released). A Win32 modal
+    /// loop (MessageBoxW, TrackPopupMenu) opened while the app is borrowed keeps
+    /// dispatching posted messages; a handler that re-enters the app from there
+    /// must back off rather than double-borrow the `RefCell`.
+    pub fn try_update<R>(&self, f: impl FnOnce(&mut App) -> R) -> Option<R> {
+        let app = self.app.upgrade()?;
+        let mut lock = app.try_borrow_mut().ok()?;
+        Some(lock.update(f))
+    }
+
+    /// FastPin patch: whether [`Self::try_update`] would back off right now,
+    /// without running anything (no effect flush).
+    pub fn is_borrowed(&self) -> bool {
+        self.app
+            .upgrade()
+            .is_none_or(|app| app.try_borrow_mut().is_err())
+    }
+
     /// Arrange for the given callback to be invoked whenever the given entity emits an event of a given type.
     /// The callback is provided a handle to the emitting entity and a reference to the emitted event.
     pub fn subscribe<T, Event>(

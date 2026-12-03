@@ -380,6 +380,27 @@ pub fn discard_text_draft(session: &mut Session, text: &mut Option<TextDraft>) -
     }
 }
 
+/// 截图覆盖层的右键：按下和松开两个事件都会到画布。按下时若丢弃了正在
+/// 输入的文字，随后那次松开必须被吞掉，否则它会落到「没有草稿 → 取消截图」
+/// 分支，连同所有标注把整个截图关掉。
+#[derive(Debug, Default)]
+pub struct RightClickGate {
+    swallow_release: bool,
+}
+
+impl RightClickGate {
+    /// 右键按下。`discarded_draft` 为这次按下是否丢弃了文字草稿。
+    pub fn pressed(&mut self, discarded_draft: bool) {
+        self.swallow_release = discarded_draft;
+    }
+
+    /// 右键松开。返回 `true` 表示这次松开已被对应的按下消费，宿主什么都
+    /// 不做；只吞一次。
+    pub fn released(&mut self) -> bool {
+        std::mem::take(&mut self.swallow_release)
+    }
+}
+
 /// 每次改动输入缓冲区后调用：把文字（含未上屏的组合串）实时写进元素并
 /// 重新排版，主体随之长大；插入点跟到最后一行。
 pub fn sync_text_draft(session: &mut Session, text: &mut Option<TextDraft>) {
@@ -924,6 +945,8 @@ fn slider_row<T: 'static, V: 'static>(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
+                        // 每次按下滑块是一次新的拖动：撤销只合并这次拖动里的改动。
+                        crate::overlay::editor::begin_style_gesture();
                         let f = toolbar::slider_fraction(
                             f32::from(event.position.x) as f64,
                             track_x as f64,
@@ -1972,6 +1995,23 @@ pub fn toolbar_item_at(p: Point, geom: Rect, items: &[&'static str]) -> Option<&
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn right_release_after_a_discarding_press_is_swallowed_once() {
+        let mut gate = RightClickGate::default();
+        // 按下丢弃了草稿：随后的松开被吞掉，不会走到取消截图。
+        gate.pressed(true);
+        assert!(gate.released());
+        // 只吞一次：下一次右键松开照常处理。
+        assert!(!gate.released());
+        // 没有草稿的按下不吞松开。
+        gate.pressed(false);
+        assert!(!gate.released());
+        // 按下丢弃后又来一次没有草稿的按下（例如松开丢在窗口外）：标记被重置。
+        gate.pressed(true);
+        gate.pressed(false);
+        assert!(!gate.released());
+    }
     use super::*;
     use crate::overlay::toolbar::PropCell;
 

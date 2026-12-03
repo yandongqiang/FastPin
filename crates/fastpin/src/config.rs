@@ -2059,7 +2059,8 @@ fn recover_string_vec(input: &serde_json::Value, key: &str, label: &str) -> Opti
 }
 
 /// 顶层字段逐个恢复。`screenshot` 内部含多个枚举，交给 `recover_screenshot`
-/// 再按二级字段恢复，尽量少丢用户数据。
+/// 再按二级字段恢复，尽量少丢用户数据。新增字段必须在这里（或对应的
+/// `recover_*`）接上，`field_recovery_covers_every_settings_field` 会检查。
 fn recover_settings(input: &serde_json::Value) -> Settings {
     let mut out = Settings::default();
     if !input.is_object() {
@@ -2074,6 +2075,9 @@ fn recover_settings(input: &serde_json::Value) -> Settings {
     out.hotkeys = recover_hotkeys(input.get("hotkeys"));
     if let Some(value) = recover_field(input, "appearance", "appearance") {
         out.appearance = value;
+    }
+    if let Some(value) = recover_field(input, "runAsAdmin", "runAsAdmin") {
+        out.run_as_admin = value;
     }
     out
 }
@@ -2205,6 +2209,9 @@ fn recover_screenshot(input: Option<&serde_json::Value>) -> Screenshot {
         "showMagnifier" => show_magnifier,
         "showInfoBar" => show_info_bar,
         "showShortcutHints" => show_shortcut_hints,
+        "selectionBorderStyle" => selection_border_style,
+        "selectionBorderWidth" => selection_border_width,
+        "selectionBorderColor" => selection_border_color,
     );
     // 两个数组字段需要额外的长度上限，避免损坏文件里的大数组拖慢启动。
     if let Some(value) =
@@ -3291,5 +3298,156 @@ mod tests {
         assert!(config.exists(), "正常配置文件不能删除");
         assert!(unrelated.exists(), "非临时文件不能删除");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- 逐字段恢复必须覆盖所有字段 ----
+
+    #[test]
+    fn recovery_keeps_run_as_admin_and_selection_border_fields() {
+        // 一个坏枚举触发逐字段恢复；其余好字段都要保住。
+        let text = r##"{
+            "runAsAdmin": true,
+            "screenshot": {
+                "captureMode": "banana",
+                "selectionBorderStyle": "solid",
+                "selectionBorderWidth": 6,
+                "selectionBorderColor": "#00FF00"
+            }
+        }"##;
+        let s = parse(text);
+        assert!(s.run_as_admin);
+        assert_eq!(
+            serde_json::to_value(s.screenshot.selection_border_style).unwrap(),
+            serde_json::json!("solid")
+        );
+        assert_eq!(s.screenshot.selection_border_width, 6);
+        assert_eq!(s.screenshot.selection_border_color, "#00FF00");
+        assert_eq!(
+            s.screenshot.capture_mode,
+            Screenshot::default().capture_mode
+        );
+    }
+
+    /// 给一个叶子值找几个可能被严格反序列化接受、且和原值不同的替换值。
+    /// 枚举字符串的其它变体另由 `enum_variants_from_error` 提供。
+    fn leaf_alternatives(value: &serde_json::Value) -> Vec<serde_json::Value> {
+        use serde_json::{json, Value};
+        match value {
+            Value::Bool(b) => vec![json!(!b)],
+            Value::Number(n) => {
+                let mut out = Vec::new();
+                if let Some(u) = n.as_u64() {
+                    out.push(json!(u + 1));
+                    if u > 0 {
+                        out.push(json!(u - 1));
+                    }
+                }
+                if let Some(i) = n.as_i64() {
+                    out.push(json!(i - 1));
+                }
+                if let Some(f) = n.as_f64() {
+                    out.push(json!(f + 0.5));
+                    out.push(json!(f * 0.5));
+                }
+                out
+            }
+            Value::String(s) => vec![json!(format!("{s}x")), json!("#12345678")],
+            Value::Null => vec![json!("x"), json!(1), json!(true), json!([1, 2])],
+            Value::Array(items) if items.is_empty() => vec![json!(["x"]), json!([1])],
+            _ => Vec::new(),
+        }
+    }
+
+    /// serde 的未知变体报错：`expected `a` or `b`` / `expected one of `a`, `b`, `c``。
+    fn enum_variants_from_error(err: &str) -> Vec<serde_json::Value> {
+        let Some((_, expected)) = err.split_once("expected") else {
+            return Vec::new();
+        };
+        expected
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(|variant| serde_json::json!(variant))
+            .collect()
+    }
+
+    /// 所有叶子的 JSON 指针（数组元素也算叶子，空对象跳过）。
+    fn leaf_pointers(value: &serde_json::Value, prefix: String, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    leaf_pointers(v, format!("{prefix}/{k}"), out);
+                }
+            }
+            serde_json::Value::Array(items) if !items.is_empty() => {
+                for (i, v) in items.iter().enumerate() {
+                    leaf_pointers(v, format!("{prefix}/{i}"), out);
+                }
+            }
+            _ => out.push(prefix),
+        }
+    }
+
+    fn normalized(mut s: Settings) -> serde_json::Value {
+        // 两条路径在 parse 里随后都会再走一遍 migrate_legacy；这里先对齐。
+        s.translation.migrate_legacy();
+        serde_json::to_value(s).unwrap()
+    }
+
+    /// 防漏网：默认配置的每一个叶子逐个改成另一个合法值，逐字段恢复的结果
+    /// 必须和严格反序列化完全一致。以后新增字段忘了接进 `recover_*`，这里
+    /// 会直接报出它的 JSON 路径。
+    #[test]
+    fn field_recovery_covers_every_settings_field() {
+        let base = serde_json::to_value(Settings::default()).unwrap();
+        let mut pointers = Vec::new();
+        leaf_pointers(&base, String::new(), &mut pointers);
+        let mut checked = Vec::new();
+        let mut missed = Vec::new();
+        for ptr in &pointers {
+            let original = base.pointer(ptr).unwrap().clone();
+            let mut candidates = leaf_alternatives(&original);
+            // 字符串先试一次，借报错拿到枚举的其它变体。
+            if original.is_string() {
+                let mut probe = base.clone();
+                *probe.pointer_mut(ptr).unwrap() = serde_json::json!("\u{1}not-a-variant");
+                if let Err(e) = serde_json::from_value::<Settings>(probe) {
+                    candidates.extend(
+                        enum_variants_from_error(&e.to_string())
+                            .into_iter()
+                            .filter(|v| *v != original),
+                    );
+                }
+            }
+            let mutated = candidates.into_iter().find_map(|candidate| {
+                let mut m = base.clone();
+                *m.pointer_mut(ptr).unwrap() = candidate;
+                let strict = serde_json::from_value::<Settings>(m.clone()).ok()?;
+                let strict = normalized(strict);
+                (strict != normalized(Settings::default())).then_some((m, strict))
+            });
+            let Some((m, strict)) = mutated else {
+                continue;
+            };
+            checked.push(ptr.clone());
+            if normalized(recover_settings(&m)) != strict {
+                missed.push(ptr.clone());
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "recover_settings drops these fields: {missed:?}"
+        );
+        // 不能因为找不到替换值而空跑：绝大多数叶子都要真正被检查到。
+        assert!(
+            checked.len() * 10 >= pointers.len() * 9,
+            "only {} of {} leaves were exercised: unchecked {:?}",
+            checked.len(),
+            pointers.len(),
+            pointers
+                .iter()
+                .filter(|p| !checked.contains(p))
+                .collect::<Vec<_>>()
+        );
     }
 }

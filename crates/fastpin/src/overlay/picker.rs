@@ -65,46 +65,120 @@ pub(super) struct UiaPending {
 /// thumbs, separators, high-DPI icons) from the candidate list entirely.
 const MIN_CANDIDATE_EXTENT: u32 = 1;
 
+/// Window-picker state: top-level window rects, smart-selection candidates
+/// under the cursor, and the non-blocking UIA query / cache bookkeeping.
+pub(super) struct PickerState {
+    pub(super) windows: Vec<Rect>,
+    /// Smart-selection candidates for the point under the cursor: the finest
+    /// boundary first, coarser ancestors behind it. Empty when the mode is
+    /// disabled or the cursor is over dead space, which is exactly when a free
+    /// drag must be allowed to start.
+    pub(super) candidates: Vec<crate::smart_selection::Candidate>,
+    /// The mode this capture was opened with. Read once so flipping the setting
+    /// cannot change the picker's behaviour underneath an open overlay.
+    pub(super) smart_selection: crate::config::SmartSelectionMode,
+    /// Where the last candidate lookup happened, so a mouse move that stays on
+    /// the same pixel does not re-enumerate every child window.
+    pub(super) candidates_at: Option<Point>,
+    /// 正在进行的 UIA 查询；UIA 在专用 STA 线程上运行，这里只非阻塞轮询，
+    /// 超时或 epoch 过期的回执一律丢弃，绝不等待跨进程 COM。
+    pub(super) uia_pending: Option<UiaPending>,
+    /// 最近一次成功应用的 UIA 矩形。鼠标小幅移动时复用，避免每次换像素都把
+    /// UIA 候选清空；新查询不会清它，只有窗口切换 / 新一轮截图才失效。
+    pub(super) uia_last: Vec<RECT>,
+    /// `uia_last` 对应的目标窗口（顶层应用窗口，不是 overlay 自己）。
+    pub(super) uia_last_target: Option<HWND>,
+    /// `uia_last` 对应的查询屏幕点，用于容差比较。
+    pub(super) uia_last_point: POINT,
+    /// UIA 查询序号，用于丢弃鼠标移动后返回的过期结果。
+    uia_epoch: u64,
+    /// 截图会话序号。变化时 worker 刷新 snow-shot selector 的窗口快照。
+    uia_session: u64,
+    /// 连续超时次数；达到阈值后暂时禁用当前窗口的 UIA 候选（熔断）。
+    uia_timeouts: u8,
+    /// 被熔断的 UIA 提供程序所属顶层窗口；hover 移到别的窗口时解除。
+    uia_blocked_hwnd: Option<HWND>,
+}
+
+impl PickerState {
+    pub(super) fn new(smart_selection: crate::config::SmartSelectionMode) -> Self {
+        Self {
+            windows: Vec::new(),
+            candidates: Vec::new(),
+            smart_selection,
+            candidates_at: None,
+            uia_pending: None,
+            uia_last: Vec::new(),
+            uia_last_target: None,
+            uia_last_point: POINT::default(),
+            uia_epoch: 0,
+            uia_session: 0,
+            uia_timeouts: 0,
+            uia_blocked_hwnd: None,
+        }
+    }
+
+    /// New capture on a reused view: nothing from the previous image may leak
+    /// into this one.
+    pub(super) fn reset_for_capture(&mut self, smart_selection: crate::config::SmartSelectionMode) {
+        self.smart_selection = smart_selection;
+        self.candidates.clear();
+        self.candidates_at = None;
+        // 上一张图的 UIA 回执和缓存都不能落到这一张图上。
+        self.uia_pending = None;
+        self.uia_last.clear();
+        self.uia_last_target = None;
+        // 新一轮截图：worker 据此刷新 snow-shot selector 的窗口快照。
+        self.uia_session = self.uia_session.wrapping_add(1);
+        self.uia_timeouts = 0;
+        self.uia_blocked_hwnd = None;
+    }
+}
+
 impl OverlayView {
     /// 记一次 UIA 失败；连续 UIA_TIMEOUT_TRIP 次后熔断该窗口，之后不再投递。
     fn note_uia_timeout(&mut self, target: HWND) {
-        self.uia_timeouts = self.uia_timeouts.saturating_add(1);
-        if self.uia_timeouts >= UIA_TIMEOUT_TRIP {
-            self.uia_blocked_hwnd = Some(target);
-            self.uia_timeouts = 0;
+        self.picker.uia_timeouts = self.picker.uia_timeouts.saturating_add(1);
+        if self.picker.uia_timeouts >= UIA_TIMEOUT_TRIP {
+            self.picker.uia_blocked_hwnd = Some(target);
+            self.picker.uia_timeouts = 0;
         }
     }
 
     /// 发起一次异步 UIA 查询。只有目标窗口与上次熔断的窗口不同时才重新启用。
     pub(super) fn request_uia(&mut self, self_hwnd: HWND, pt: POINT) {
-        if !self.smart_selection.wants_sub_elements() {
-            self.uia_pending = None;
+        if !self.picker.smart_selection.wants_sub_elements() {
+            self.picker.uia_pending = None;
             return;
         }
         let Some(target) = window_under_point(self_hwnd, pt) else {
-            self.uia_pending = None;
+            self.picker.uia_pending = None;
             return;
         };
-        if self.uia_blocked_hwnd == Some(target) {
-            self.uia_pending = None;
+        if self.picker.uia_blocked_hwnd == Some(target) {
+            self.picker.uia_pending = None;
             return;
         }
-        self.uia_epoch = self.uia_epoch.wrapping_add(1);
+        self.picker.uia_epoch = self.picker.uia_epoch.wrapping_add(1);
         // 排除覆盖层自身窗口（snow-shot selector 在顶层窗口快照里剔除它），
         // 并带上截图会话序号让 worker 在新一轮截图时刷新快照。
-        let query =
-            crate::uia::elements_at_point_async(self_hwnd, pt, self.uia_epoch, self.uia_session);
+        let query = crate::uia::elements_at_point_async(
+            self_hwnd,
+            pt,
+            self.picker.uia_epoch,
+            self.picker.uia_session,
+        );
         if query.failed_fast {
             // 队列满是**背压**（快速移动时请求太多），不是 provider 卡死。
             // 过去把它计入超时，60Hz 移动下连续三次 failed_fast 就熔断整个
             // 窗口，且熔断后不再发请求，只能重新截图恢复。这里只丢弃本次
             // 请求，真正的超时由 poll 中"长时间收不到任何帧"来判定。
-            self.uia_pending = None;
+            self.picker.uia_pending = None;
             return;
         }
-        self.uia_pending = Some(UiaPending {
+        self.picker.uia_pending = Some(UiaPending {
             rx: query.rx,
-            epoch: self.uia_epoch,
+            epoch: self.picker.uia_epoch,
             target,
             point: pt,
             started: Instant::now(),
@@ -116,7 +190,7 @@ impl OverlayView {
     pub(super) fn poll_uia_result(&mut self, window: &Window) {
         // 把借用收进局部作用域，回调里可以自由改写 self 的字段。
         let received = {
-            let Some(pending) = self.uia_pending.as_ref() else {
+            let Some(pending) = self.picker.uia_pending.as_ref() else {
                 return;
             };
             let info = (
@@ -153,17 +227,17 @@ impl OverlayView {
                     // 推后超时计时，否则 refinement 持续 1500ms 期间用户的自然
                     // 移动会被误判为 400ms 超时，累积三次就熔断该窗口。
                     if reply.final_reply {
-                        self.uia_pending = None;
-                    } else if let Some(pending) = self.uia_pending.as_mut() {
+                        self.picker.uia_pending = None;
+                    } else if let Some(pending) = self.picker.uia_pending.as_mut() {
                         pending.started = Instant::now();
                     }
                     return;
                 }
-                self.uia_timeouts = 0;
-                self.uia_blocked_hwnd = None;
+                self.picker.uia_timeouts = 0;
+                self.picker.uia_blocked_hwnd = None;
                 let uia_rects: Vec<RECT> = reply.rects.into_iter().map(|el| el.rect).collect();
-                self.candidates = detect_candidates(
-                    self.smart_selection,
+                self.picker.candidates = detect_candidates(
+                    self.picker.smart_selection,
                     hwnd,
                     point,
                     self.origin_x,
@@ -179,22 +253,22 @@ impl OverlayView {
                 // uia_cache_usable 会一直判为“缓存可用”，后续鼠标移动都不再
                 // 发起查询——于是元素检测持续为空，只有重新截图清空缓存才恢复。
                 if uia_rects.is_empty() {
-                    self.uia_last.clear();
-                    self.uia_last_target = None;
+                    self.picker.uia_last.clear();
+                    self.picker.uia_last_target = None;
                 } else {
-                    self.uia_last = uia_rects;
-                    self.uia_last_target = Some(target);
+                    self.picker.uia_last = uia_rects;
+                    self.picker.uia_last_target = Some(target);
                 }
-                self.uia_last_point = point;
+                self.picker.uia_last_point = point;
                 self.hover = crate::smart_selection::preview_rect(
-                    self.smart_selection,
-                    &self.candidates,
+                    self.picker.smart_selection,
+                    &self.picker.candidates,
                     self.mouse,
                 );
                 if reply.final_reply {
                     // refinement 已结束，释放 pending；此间的每一帧都已应用。
-                    self.uia_pending = None;
-                } else if let Some(pending) = self.uia_pending.as_mut() {
+                    self.picker.uia_pending = None;
+                } else if let Some(pending) = self.picker.uia_pending.as_mut() {
                     // 每收到一帧就把超时计时推后，refinement 持续期间不算超时；
                     // 只有真正没有新帧到达（provider 卡死）才触发熔断计数。
                     pending.started = Instant::now();
@@ -202,14 +276,14 @@ impl OverlayView {
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 if started.elapsed() > crate::uia::UIA_QUERY_TIMEOUT {
-                    self.uia_pending = None;
+                    self.picker.uia_pending = None;
                     self.note_uia_timeout(target);
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 // 回执通道断开（worker 退出 / 请求被丢弃）也算一次失败，
                 // 过去这里只清 pending，导致熔断计数永远到不了阈值。
-                self.uia_pending = None;
+                self.picker.uia_pending = None;
                 self.note_uia_timeout(target);
             }
         }

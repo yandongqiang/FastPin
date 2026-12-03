@@ -136,14 +136,12 @@ pub(super) struct OverlayPaint {
     pub(super) start: Instant,
     pub(super) has_sel: bool,
     pub(super) scale: f32,
-    pub(super) marks: Rc<Vec<Element>>,
-    pub(super) masks: Vec<Option<Rc<ElementRuns>>>,
-    pub(super) dim: Option<Rc<Vec<CoverageRun>>>,
-    pub(super) mosaic: Rc<MosaicTiles>,
+    /// Annotation preview (`AnnotationState::preview`); its selection
+    /// indicator only appears under the select / bubble tools.
+    pub(super) preview: AnnotationPreview,
     pub(super) candidates: Vec<crate::smart_selection::Candidate>,
     pub(super) show_magnifier: bool,
     pub(super) show_guides: bool,
-    pub(super) selected: Option<u64>,
 }
 
 pub(super) fn paint_overlay(window: &mut Window, bounds: Bounds<Pixels>, paint: OverlayPaint) {
@@ -155,14 +153,10 @@ pub(super) fn paint_overlay(window: &mut Window, bounds: Bounds<Pixels>, paint: 
         start,
         has_sel,
         scale,
-        marks,
-        masks,
-        dim,
-        mosaic,
+        preview,
         candidates,
         show_magnifier,
         show_guides,
-        selected,
     } = paint;
     let origin = Point { x: 0.0, y: 0.0 };
     let hole = shown.map(|r| annotate::rect_to_bounds(r, scale));
@@ -238,18 +232,10 @@ pub(super) fn paint_overlay(window: &mut Window, bounds: Bounds<Pixels>, paint: 
                 bounds: annotate::rect_to_bounds(r, scale),
             };
             window.with_content_mask(Some(mask), |window| {
-                if let Some(runs) = &dim {
-                    annotate::paint_spotlight(window, runs, origin, scale);
-                }
-                annotate::paint_marks(window, &marks, &masks, &mosaic, origin, scale, selected);
+                annotation::paint_preview(window, &preview, origin, scale);
             });
         }
-        None => {
-            if let Some(runs) = &dim {
-                annotate::paint_spotlight(window, runs, origin, scale);
-            }
-            annotate::paint_marks(window, &marks, &masks, &mosaic, origin, scale, selected);
-        }
+        None => annotation::paint_preview(window, &preview, origin, scale),
     }
     if phase == Phase::Selecting && show_magnifier {
         if let Some(pixels) = mag {
@@ -440,27 +426,39 @@ fn paint_magnifier(
     ));
 }
 
-impl OverlayView {
-    /// Pixelated tiles plus the ids of the elements that produced them; an element
-    /// missing from that list still needs a placeholder drawn for it.
-    pub(super) fn mosaic_tiles(&self, marks: &[Element], cx: &mut App) -> Rc<MosaicTiles> {
-        let Some(cap) = self.cap.as_ref() else {
-            return Rc::new(MosaicTiles::default());
-        };
-        annotate::mosaic_tiles(
-            &self.mosaic_cache,
-            marks,
-            (cap.width, cap.height),
-            |x, y, w, h| {
-                cx.with_gpu_context(|_d, ctx| crop_sdr_bgra(cap, ctx, x, y, w, h))?
-                    .ok()
-            },
-        )
-    }
+/// Magnifier state: the last 15×15 readback and the colour picked at the
+/// crosshair, with its display format and the last copy notice.
+pub(super) struct MagnifierState {
+    pub(super) mag: Option<(Vec<u8>, u32, u32, u32)>,
+    /// Clamped (x, y) the last magnifier readback was taken at, so a mouse
+    /// move that lands on the same source pixel skips the GPU round trip.
+    /// (x, y, w, h) of the last magnifier readback; size is part of the key so
+    /// a shrinking capture cannot be skipped by a stale hit.
+    pub(super) mag_origin: Option<(u32, u32, u32, u32)>,
+    /// Screen colour picker state: the colour under the magnifier crosshair and
+    /// the format it is shown in. `C` copies it, `F` cycles the format. Ported
+    /// from snow-shot's `ScreenshotColorPicker` controller/window pair.
+    pub(super) picked_color: Option<crate::colorpicker::Color>,
+    pub(super) color_format: crate::colorpicker::ColorFormat,
+    pub(super) last_color_notice: Option<SharedString>,
+}
 
+impl MagnifierState {
+    pub(super) fn new() -> Self {
+        Self {
+            mag: None,
+            mag_origin: None,
+            picked_color: None,
+            color_format: crate::colorpicker::ColorFormat::Hex,
+            last_color_notice: None,
+        }
+    }
+}
+
+impl OverlayView {
     pub(super) fn refresh_magnifier_gpu(&mut self, cx: &mut App) {
         let Some(cap) = self.cap.as_ref() else {
-            self.mag = None;
+            self.magnifier.mag = None;
             return;
         };
         let half = (MAG_COUNT / 2) as i32;
@@ -471,31 +469,35 @@ impl OverlayView {
         let w = MAG_COUNT.min(cap.width.saturating_sub(x));
         let h = MAG_COUNT.min(cap.height.saturating_sub(y));
         if w == 0 || h == 0 {
-            self.mag = None;
-            self.mag_origin = None;
-            self.picked_color = None;
+            self.magnifier.mag = None;
+            self.magnifier.mag_origin = None;
+            self.magnifier.picked_color = None;
             return;
         }
         // A staging texture + CopySubresourceRegion + Map is a GPU sync; skip it
         // when the cursor has not moved to a new source pixel since the last
         // readback (high-polling mice fire hundreds of moves per painted frame).
-        if self.mag_origin == Some((x, y, w, h)) && self.mag.is_some() {
+        if self.magnifier.mag_origin == Some((x, y, w, h)) && self.magnifier.mag.is_some() {
             return;
         }
-        self.mag = cx
+        self.magnifier.mag = cx
             .with_gpu_context(|_device, ctx| crate::capture::crop_sdr_bgra(cap, ctx, x, y, w, h))
             .and_then(|r| r.ok());
-        self.mag_origin = if self.mag.is_some() {
+        self.magnifier.mag_origin = if self.magnifier.mag.is_some() {
             Some((x, y, w, h))
         } else {
             None
         };
         // 放大镜以光标为中心；不足 MAG_COUNT 时以实际缓冲中心取色。
-        self.picked_color = self.mag.as_ref().and_then(|(buf, bw, bh, stride)| {
-            let cx = *bw / 2;
-            let cy = *bh / 2;
-            crate::colorpicker::Color::from_bgra(buf, cx, cy, *bw, *bh, *stride)
-        });
+        self.magnifier.picked_color =
+            self.magnifier
+                .mag
+                .as_ref()
+                .and_then(|(buf, bw, bh, stride)| {
+                    let cx = *bw / 2;
+                    let cy = *bh / 2;
+                    crate::colorpicker::Color::from_bgra(buf, cx, cy, *bw, *bh, *stride)
+                });
     }
 
     /// `C`: copy the colour under the cursor in the current format. Mirrors
@@ -508,20 +510,20 @@ impl OverlayView {
         cx: &mut Context<Self>,
     ) {
         // Never steal keys from a text draft — the IME already got this `c`.
-        if self.text_edit.is_some() {
+        if self.ann.text.is_some() {
             return;
         }
         self.refresh_magnifier_gpu(cx);
-        let Some(color) = self.picked_color else {
+        let Some(color) = self.magnifier.picked_color else {
             return;
         };
-        let text = crate::colorpicker::format_color(color, self.color_format);
+        let text = crate::colorpicker::format_color(color, self.magnifier.color_format);
         match crate::codec::set_clipboard_text(&text) {
             Ok(()) => {
-                self.last_color_notice = Some(format!("已复制颜色 {text}").into());
+                self.magnifier.last_color_notice = Some(format!("已复制颜色 {text}").into());
             }
             Err(_) => {
-                self.last_color_notice = Some("复制颜色失败".into());
+                self.magnifier.last_color_notice = Some("复制颜色失败".into());
             }
         }
         cx.notify();
@@ -535,15 +537,15 @@ impl OverlayView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.text_edit.is_some() {
+        if self.ann.text.is_some() {
             return;
         }
-        self.color_format = self.color_format.next();
-        if let Some(color) = self.picked_color {
-            self.last_color_notice = Some(
+        self.magnifier.color_format = self.magnifier.color_format.next();
+        if let Some(color) = self.magnifier.picked_color {
+            self.magnifier.last_color_notice = Some(
                 format!(
                     "颜色格式 {}",
-                    crate::colorpicker::format_color(color, self.color_format)
+                    crate::colorpicker::format_color(color, self.magnifier.color_format)
                 )
                 .into(),
             );
@@ -566,33 +568,14 @@ impl OverlayView {
         // no second clone and no temporary Vec, even while a badge is held.
         let frame = Rect::new(sel.x / s, sel.y / s, sel.width / s, sel.height / s);
         let offset = Point { x: sel.x, y: sel.y };
-        // Badge and text layers position themselves with absolute window-local
-        // coordinates, so their container must be an absolute full-window box.
-        // A plain flow div sits below the full-size canvas and pushes every
-        // bubble and caret off-screen -- which is why badges looked as though
-        // they were never drawn even though the element was in the document.
-        // Anchor the origin explicitly: GPUI/taffy positions an inset-auto
-        // abspos box at its static flow slot (or the flex start, depending on
-        // the container), neither of which is guaranteed to be (0,0). Pinning
-        // left/top=0 makes the full-window box unambiguous on the real tree.
-        Some(
-            div()
-                .absolute()
-                .left(px(0.))
-                .top(px(0.))
-                .size_full()
-                .children([
-                    annotate::badge_layer(frame, offset, scale, marks).into_any_element(),
-                    annotate::text_layer(TextLayer {
-                        frame,
-                        offset,
-                        scale,
-                        elements: marks,
-                        draft: self.text_edit.as_ref(),
-                    })
-                    .into_any_element(),
-                ]),
-        )
+        Some(annotation::preview_layers(
+            frame,
+            offset,
+            scale,
+            marks,
+            marks,
+            self.ann.text.as_ref(),
+        ))
     }
 }
 

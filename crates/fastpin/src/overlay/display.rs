@@ -100,6 +100,51 @@ impl Drop for ResyncSelfChangeGuard<'_> {
     }
 }
 
+/// Display-side state: the freeze swap chain and its device generation,
+/// GPU-reset recovery, per-capture monitor rects and the display resync bookkeeping.
+pub(super) struct DisplayState {
+    pub(super) freeze_swap: Option<IDXGISwapChain1>,
+    /// Device generation the attached freeze visual belongs to. `None` while
+    /// there is no published visual (or after a reset dropped it).
+    pub(super) freeze_generation: Option<u64>,
+    /// A post-reset rebuild task is already scheduled.
+    pub(super) recovering_gpu: bool,
+    /// Monitor bounds in capture-relative coordinates, captured once per
+    /// capture instead of enumerated every frame -- the overlay repaints at
+    /// 60fps for the marching ants, and `active_monitor_rect` is called
+    /// several times per frame.
+    pub(super) monitor_rects: Vec<Rect>,
+    /// 冻结图左上角当前所在的虚拟桌面原点（物理像素）。热插拔改变并集原点时
+    /// 用它把 origin_x/origin_y 平移到新坐标系，冻结图 / 监视器 / 长截图 abs
+    /// 坐标才不会各用一套坐标。
+    display_vd_origin: Option<(i32, i32)>,
+    /// DPI / 显示器变化后的几何重同步任务是否已排队（避免观察点重复触发）。
+    resync_pending: bool,
+    /// SetWindowPos 正在同步派发窗口消息：此时收到的 WM_MOVE / WM_SIZE 都是
+    /// 重同步自己造成的，必须直接丢弃，否则会再排一个定时器形成自我触发循环。
+    resync_self_change: bool,
+    /// 显示器观察点：随 view 一起释放时退订，避免 app 级观察点无人回收。
+    display_subscription: Option<Subscription>,
+}
+
+impl DisplayState {
+    pub(super) fn new(
+        freeze_swap: Option<IDXGISwapChain1>,
+        freeze_generation: Option<u64>,
+    ) -> Self {
+        Self {
+            freeze_swap,
+            freeze_generation,
+            recovering_gpu: false,
+            monitor_rects: Vec::new(),
+            display_vd_origin: None,
+            resync_pending: false,
+            resync_self_change: false,
+            display_subscription: None,
+        }
+    }
+}
+
 impl OverlayView {
     pub(super) fn sync_from_cap(&mut self, window: &Window) {
         let (ox, oy, w, h) = match &self.cap {
@@ -120,10 +165,10 @@ impl OverlayView {
                 h: m.h,
             })
             .collect();
-        self.display_vd_origin = Some((vd.x, vd.y));
-        self.monitor_rects = monitor_rects_for_origin(&monitors, ox, oy);
+        self.display.display_vd_origin = Some((vd.x, vd.y));
+        self.display.monitor_rects = monitor_rects_for_origin(&monitors, ox, oy);
         let hwnd = crate::platform::hwnd_of(window);
-        self.windows = detect_windows(hwnd, ox, oy);
+        self.picker.windows = detect_windows(hwnd, ox, oy);
         // Read the cursor before probing candidates: the first frame used to
         // snap to the previous mouse position because the probe ran before
         // `GetCursorPos`.
@@ -144,9 +189,9 @@ impl OverlayView {
             };
         }
         self.mouse = mouse;
-        self.down_pt = mouse;
-        self.candidates = detect_candidates(
-            self.smart_selection,
+        self.press.down_pt = mouse;
+        self.picker.candidates = detect_candidates(
+            self.picker.smart_selection,
             hwnd,
             pt,
             ox,
@@ -157,7 +202,7 @@ impl OverlayView {
         );
         // UIA 在后台线程查询；结果由 render 里的 poll_uia_result 应用。
         self.request_uia(hwnd, pt);
-        self.hover = hit_window(&self.windows, mouse);
+        self.hover = hit_window(&self.picker.windows, mouse);
     }
 
     /// DPI 变化 / 显示器热插拔时 GPUI 只按逻辑像素重排窗口，而冻结图与
@@ -171,7 +216,7 @@ impl OverlayView {
         .detach();
         // 显示器观察点注册在 app 级，必须持有 Subscription 随 view 一起退订；
         // 窗口 bounds 观察点则随窗口销毁自动失效，仍可 detach。
-        self.display_subscription = Some(cx.observe_displays(|_, cx| {
+        self.display.display_subscription = Some(cx.observe_displays(|_, cx| {
             // 全局句柄可能已指向新一轮截图；update 时自然拿到当前 view。
             if let Some(handle) = OVERLAY_WINDOW.with(|s| *s.borrow()) {
                 let _ = handle.update(cx, |view, _window, cx| {
@@ -184,10 +229,12 @@ impl OverlayView {
     fn schedule_display_resync(&mut self, cx: &mut Context<Self>) {
         // 自触发屏蔽优先于 pending：SetWindowPos 同步派发的窗口事件到达时，
         // 既不排队也不碰 pending，避免 50ms 定时器无限自我续期。
-        if !resync_should_schedule(self.resync_pending, self.resync_self_change) || !self.visible {
+        if !resync_should_schedule(self.display.resync_pending, self.display.resync_self_change)
+            || !self.visible
+        {
             return;
         }
-        self.resync_pending = true;
+        self.display.resync_pending = true;
         cx.spawn(async move |_this, cx| {
             // 先让 GPUI 处理完本次 resize/move，再按物理坐标写回窗口位置。
             cx.background_executor()
@@ -209,7 +256,7 @@ impl OverlayView {
         // 写回之后才清。SetWindowPos 会同步派发 WM_MOVE / WM_SIZE，若在入口
         // 就清掉标志，这些自触发事件会立刻排下一轮 50ms 定时器。
         self.apply_display_resync_inner(window, cx);
-        self.resync_pending = false;
+        self.display.resync_pending = false;
     }
 
     fn apply_display_resync_inner(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -232,14 +279,14 @@ impl OverlayView {
         // 屏幕已经换了一套坐标。同步平移 origin，冻结图 / 监视器 / 长截图 abs
         // 才会在同一个坐标系里，绝不把旧 cap 原点与新监视器坐标混用。
         let mut placement_changed = false;
-        match self.display_vd_origin {
+        match self.display.display_vd_origin {
             Some((prev_x, prev_y)) if prev_x != vd.x || prev_y != vd.y => {
                 self.origin_x = shift_origin_for_desktop(self.origin_x, prev_x, vd.x);
                 self.origin_y = shift_origin_for_desktop(self.origin_y, prev_y, vd.y);
-                self.display_vd_origin = Some((vd.x, vd.y));
+                self.display.display_vd_origin = Some((vd.x, vd.y));
                 placement_changed = true;
             }
-            None => self.display_vd_origin = Some((vd.x, vd.y)),
+            None => self.display.display_vd_origin = Some((vd.x, vd.y)),
             _ => {}
         }
         let desired = RECT {
@@ -265,7 +312,8 @@ impl OverlayView {
             cap.origin_x = ox;
             cap.origin_y = oy;
         }
-        self.monitor_rects = monitor_rects_for_origin(&monitors, self.origin_x, self.origin_y);
+        self.display.monitor_rects =
+            monitor_rects_for_origin(&monitors, self.origin_x, self.origin_y);
         if placement_changed && self.long.take().is_some() {
             // 坐标已平移 / 冻结屏已拔掉：继续滚动会把滚轮投到错误的窗口。
             set_long_passthrough(hwnd, None);
@@ -289,7 +337,7 @@ impl OverlayView {
         if geometry_changed {
             // guard 只在 SetWindowPos 调用期间生效：它同步派发窗口消息，
             // 屏蔽标志必须可靠翻转，即使回调 panic 也不能留在 true。
-            let _guard = ResyncSelfChangeGuard::new(&mut self.resync_self_change);
+            let _guard = ResyncSelfChangeGuard::new(&mut self.display.resync_self_change);
             unsafe {
                 let _ = SetWindowPos(
                     hwnd,
@@ -306,7 +354,7 @@ impl OverlayView {
     }
 
     pub(super) fn attach_and_show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(swap) = &self.freeze_swap {
+        if let Some(swap) = &self.display.freeze_swap {
             if let Err(e) = window.set_background_swap_chain(Some(swap)) {
                 eprintln!("set_background_swap_chain: {e}");
             }
@@ -374,14 +422,14 @@ impl OverlayView {
     /// recreated and the freeze visual is empty. Schedule exactly one rebuild
     /// per generation (the state machine also refuses while resetting).
     pub(super) fn maybe_recover_gpu(&mut self, cx: &mut Context<Self>) {
-        if !self.visible || self.recovering_gpu {
+        if !self.visible || self.display.recovering_gpu {
             return;
         }
         let state = crate::gpu_lifecycle::snapshot();
-        if !crate::gpu_lifecycle::should_rebuild_freeze(state, self.freeze_generation) {
+        if !crate::gpu_lifecycle::should_rebuild_freeze(state, self.display.freeze_generation) {
             return;
         }
-        self.recovering_gpu = true;
+        self.display.recovering_gpu = true;
         cx.spawn(async move |_this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(1))
@@ -401,7 +449,7 @@ impl OverlayView {
     /// recreated DirectComposition tree. A failed capture/present closes the
     /// overlay cleanly instead of leaving it on an empty visual.
     fn recover_gpu_after_reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.recovering_gpu = false;
+        self.display.recovering_gpu = false;
         if !self.visible {
             return;
         }
@@ -424,8 +472,8 @@ impl OverlayView {
             );
         }
         self.cap = None;
-        self.freeze_swap = None;
-        self.freeze_generation = None;
+        self.display.freeze_swap = None;
+        self.display.freeze_generation = None;
 
         let rebuilt = (|| -> crate::error::Result<(CapturedDesktop, IDXGISwapChain1)> {
             let mut perf = PerfSession::start();
@@ -456,14 +504,14 @@ impl OverlayView {
             Ok((cap, swap)) => {
                 let missing_regions = cap.missing_regions.clone();
                 let missing_count = missing_regions.len();
-                self.capture_warning = missing_regions_warning(&missing_regions);
+                self.recog.capture_warning = missing_regions_warning(&missing_regions);
                 self.freeze_size = (cap.width, cap.height);
                 self.cap = Some(cap);
-                self.freeze_swap = Some(swap);
-                self.freeze_generation = Some(generation);
+                self.display.freeze_swap = Some(swap);
+                self.display.freeze_generation = Some(generation);
                 self.phase = Phase::Active;
-                self.mag = None;
-                self.mag_origin = None;
+                self.magnifier.mag = None;
+                self.magnifier.mag_origin = None;
                 self.sync_from_cap(window);
                 // Re-publish into the tree gpui just recreated; gpui keeps the
                 // freeze visual below the UI visual.

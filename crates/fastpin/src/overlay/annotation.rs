@@ -1,0 +1,818 @@
+//! Annotation state shared by the two editing hosts: the capture overlay
+//! (`OverlayView`) and the pin editor (`pin_edit::GroupEdit`).
+//!
+//! Both hosts used to carry the same seven fields side by side; they now hold
+//! one `AnnotationState` each. The hosts still own everything that differs
+//! between them (coordinate mapping, repaint, finish/cancel, host-only
+//! toolbar items, the pin's backdrop readback, the overlay's selection).
+
+use std::cell::RefCell;
+use std::ops::Range;
+use std::rc::Rc;
+
+use gpui::{
+    div, px, Bounds, Context, CursorStyle, IntoElement, ParentElement, Pixels, Styled,
+    UTF16Selection, Window,
+};
+
+use super::annotate::{
+    self, MaskCache, MosaicCache, MosaicTiles, OnFraction, OnPick, PropsModel, ShapePopupModel,
+    SpotlightDimCache, SwatchesModel, TextDraft, TextLayer, ToolbarModel,
+};
+use super::composite::{CoverageRun, ElementRuns};
+use super::editor::{Element, Session, TextFrame, Tool};
+use super::toolbar;
+use crate::geom::{Point, Rect};
+
+pub(crate) struct AnnotationState {
+    /// The element list, current tool / style and undo history.
+    pub(crate) session: Session,
+    /// The open text / bubble input, if any (see `annotate::TextDraft`).
+    pub(crate) text: Option<TextDraft>,
+    /// The colour popup is open. Session state, not settings: the picker changes
+    /// the colour of the next annotation, it does not rewrite the saved default.
+    pub(crate) color_open: bool,
+    /// The glyph outline-colour popup is open. Independent of `color_open`;
+    /// opening either one always dismisses the other.
+    pub(crate) outline_color_open: bool,
+    /// Coverage masks for the annotation elements, keyed by the exact element
+    /// list, so repaints only rasterize the strokes again when they change.
+    pub(crate) mask_cache: MaskCache,
+    /// Last mosaic readback, keyed by the elements that produced it. Shared via
+    /// `Rc` so a cache hit does not clone a tiles Vec that can hold thousands of
+    /// entries.
+    pub(crate) mosaic_cache: MosaicCache,
+    /// Runs of the spotlight dim layer, keyed by the marks and the dimmed
+    /// bounds so the full-canvas mask is not rebuilt every frame.
+    pub(crate) spotlight_cache: SpotlightDimCache,
+}
+
+impl AnnotationState {
+    pub(crate) fn new() -> Self {
+        Self {
+            session: Session::new(),
+            text: None,
+            color_open: false,
+            outline_color_open: false,
+            mask_cache: RefCell::new(None),
+            mosaic_cache: RefCell::new(None),
+            spotlight_cache: RefCell::new(None),
+        }
+    }
+}
+
+// ---- what both hosts render from the state ---------------------------------
+//
+// Pure reads: each host still decides where its chrome goes (the overlay
+// follows the selection and clamps to the monitor, the pin toolbar uses a
+// fixed window frame) and passes the origin in.
+impl AnnotationState {
+    /// The frame the properties row edits: the bubble tool carries its own
+    /// body choice, the text tool carries the framed-text choice.
+    pub(crate) fn active_frame(&self) -> TextFrame {
+        if self.session.tool == Tool::SpeechBubble {
+            self.session.bubble_body
+        } else {
+            self.session.text_frame
+        }
+    }
+
+    /// Cells of the properties row for the active tool (empty: no row).
+    pub(crate) fn prop_cells(&self) -> Vec<toolbar::PropCell> {
+        annotate::prop_cells(self.session.tool, self.active_frame())
+    }
+
+    pub(crate) fn toolbar_model(
+        &self,
+        origin: (f32, f32),
+        items: Vec<&'static str>,
+    ) -> ToolbarModel {
+        ToolbarModel {
+            origin,
+            items,
+            tool_id: self.session.tool.id(),
+            can_undo: self.session.history.can_undo(),
+            can_redo: self.session.history.can_redo(),
+            color_open: self.color_open,
+            stroke: self.session.stroke_argb(),
+            line_style: self.session.line_style,
+            shape_open: self.session.shape_open,
+        }
+    }
+
+    pub(crate) fn props_model(&self, origin: (f32, f32)) -> PropsModel {
+        let s = &self.session;
+        PropsModel {
+            origin,
+            tool: s.tool,
+            stroke_enabled: s.stroke_enabled,
+            fill_enabled: s.fill_enabled,
+            stroke_width: s.stroke_width,
+            line_style: s.line_style,
+            arrow_ends: s.arrow_ends,
+            arrow_head: s.arrow_head,
+            badge_style: s.badge_style,
+            badge_size: s.badge_size,
+            corner_radius: s.corner_radius,
+            text_outline_width: s.text_outline_width,
+            text_outline_color: s.text_outline_color,
+            outline_color_open: self.outline_color_open,
+            spotlight_kind: s.spotlight_kind,
+            text_frame: s.text_frame,
+            bubble_body: s.bubble_body,
+        }
+    }
+
+    /// The main colour popup's model.
+    pub(crate) fn color_swatches_model(&self, origin: (f32, f32)) -> SwatchesModel {
+        SwatchesModel {
+            origin,
+            current: self.session.stroke,
+            alpha: self.session.alpha,
+        }
+    }
+
+    /// The glyph outline-colour popup's model; its alpha lives in the colour.
+    pub(crate) fn outline_swatches_model(&self, origin: (f32, f32)) -> SwatchesModel {
+        SwatchesModel {
+            origin,
+            current: self.session.text_outline_color,
+            alpha: (self.session.text_outline_color >> 24) as u8,
+        }
+    }
+
+    /// The rect / ellipse picker's model.
+    pub(crate) fn shape_popup_model(&self, origin: (f32, f32)) -> ShapePopupModel {
+        ShapePopupModel {
+            origin,
+            current: if self.session.tool == Tool::Ellipse {
+                Tool::Ellipse
+            } else {
+                Tool::Rect
+            },
+        }
+    }
+
+    /// Canvas cursor while annotating: text input or the text tool -> I-beam,
+    /// select -> arrow, every drawing tool -> crosshair.
+    pub(crate) fn cursor(&self) -> CursorStyle {
+        match (self.text.is_some(), self.session.tool) {
+            (true, _) | (_, Tool::Text) => CursorStyle::IBeam,
+            (_, Tool::Select) => CursorStyle::Arrow,
+            _ => CursorStyle::Crosshair,
+        }
+    }
+
+    /// The element whose selection indicator / tail handles are painted. Only
+    /// the select and bubble tools show it (Snow Shot does the same).
+    pub(crate) fn selected_for_paint(&self) -> Option<u64> {
+        self.session
+            .selected_id
+            .filter(|_| matches!(self.session.tool, Tool::Select | Tool::SpeechBubble))
+    }
+}
+
+// ---- live preview (D19) -----------------------------------------------------
+
+/// Everything the canvas paint needs for one frame of the annotation preview,
+/// gathered while the host's state is borrowed: the paint closure runs later
+/// and must own its data. Both hosts build it with `AnnotationState::preview`
+/// and paint it with `paint_preview`.
+pub(crate) struct AnnotationPreview {
+    /// Committed elements + the held draft (`Session::visible`), cloned once
+    /// per frame and shared with the badge / text layers via `Rc`.
+    pub(crate) marks: Rc<Vec<Element>>,
+    pub(crate) masks: Vec<Option<Rc<ElementRuns>>>,
+    pub(crate) mosaic: Rc<MosaicTiles>,
+    pub(crate) dim: Option<Rc<Vec<CoverageRun>>>,
+    pub(crate) selected: Option<u64>,
+}
+
+impl AnnotationState {
+    /// One frame of preview data: coverage masks, spotlight dim runs and
+    /// mosaic tiles, each through its cache, in that order.
+    ///
+    /// Host differences are parameters:
+    /// - `dim_bounds`: the rect spotlight dims (overlay: the shown selection,
+    ///   none while there is no selection; pin: the whole group). `None` skips
+    ///   the spotlight cache entirely, as the overlay did.
+    /// - `extent` + `readback`: edit-space size and BGRA readback for mosaic
+    ///   cells (overlay: the frozen capture on the GPU; pin: the group
+    ///   backdrop). `None` (overlay without a capture) gives empty tiles
+    ///   without touching the mosaic cache.
+    pub(crate) fn preview(
+        &self,
+        dim_bounds: Option<Rect>,
+        extent: Option<(u32, u32)>,
+        readback: impl FnMut(u32, u32, u32, u32) -> Option<(Vec<u8>, u32, u32, u32)>,
+    ) -> AnnotationPreview {
+        let marks: Rc<Vec<Element>> = Rc::new(self.session.visible().cloned().collect());
+        let masks = annotate::mark_masks(&self.mask_cache, &marks);
+        let dim = dim_bounds
+            .and_then(|bounds| annotate::spotlight_dim_runs(&self.spotlight_cache, bounds, &marks));
+        let mosaic = match extent {
+            Some(extent) => annotate::mosaic_tiles(&self.mosaic_cache, &marks, extent, readback),
+            None => Rc::new(MosaicTiles::default()),
+        };
+        AnnotationPreview {
+            marks,
+            masks,
+            mosaic,
+            dim,
+            selected: self.selected_for_paint(),
+        }
+    }
+}
+
+/// Paints the preview: spotlight dim first, so a cutout shows the image and
+/// marks inside it stay bright, then mosaic tiles and the vector marks. The
+/// host sets any content mask (the overlay clips to the selection).
+pub(crate) fn paint_preview(
+    window: &mut Window,
+    preview: &AnnotationPreview,
+    offset: Point,
+    scale: f32,
+) {
+    if let Some(runs) = &preview.dim {
+        annotate::paint_spotlight(window, runs, offset, scale);
+    }
+    annotate::paint_marks(
+        window,
+        &preview.marks,
+        &preview.masks,
+        &preview.mosaic,
+        offset,
+        scale,
+        preview.selected,
+    );
+}
+
+/// The badge and text layers as one absolute full-window box. They position
+/// themselves with window-local coordinates, so the container is pinned at
+/// left/top = 0: GPUI/taffy places an inset-auto abspos box at its static flow
+/// slot (or the flex start), neither of which is guaranteed to be (0,0), and a
+/// plain flow div would sit below the full-size canvas and push every bubble
+/// and caret off-screen.
+///
+/// `frame` is the logical window-local box text is clipped to (overlay: the
+/// selection; pin: the viewport); `offset` the edit-space point at its origin.
+pub(crate) fn preview_layers(
+    frame: Rect,
+    offset: Point,
+    scale: f32,
+    badges: &[Element],
+    texts: &[Element],
+    draft: Option<&TextDraft>,
+) -> gpui::AnyElement {
+    div()
+        .absolute()
+        .left(px(0.))
+        .top(px(0.))
+        .size_full()
+        .children([
+            annotate::badge_layer(frame, offset, scale, badges).into_any_element(),
+            annotate::text_layer(TextLayer {
+                frame,
+                offset,
+                scale,
+                elements: texts,
+                draft,
+            })
+            .into_any_element(),
+        ])
+        .into_any_element()
+}
+
+// ---- toolbar ----------------------------------------------------------------
+
+/// The toolbar items a host shows from its base list: line style (solid /
+/// dashed / cloud) lives on the properties row, not the bar, and items hidden
+/// in settings are dropped. The overlay passes `PHASE1_ITEMS`, the pin editor
+/// its own list without the capture-only actions.
+pub(crate) fn visible_toolbar_items(base: &[&'static str], hidden: &[String]) -> Vec<&'static str> {
+    base.iter()
+        .copied()
+        .filter(|id| !toolbar::is_line_style(id))
+        .filter(|id| toolbar::is_visible(id, hidden))
+        .collect()
+}
+
+impl AnnotationState {
+    /// The toolbar ids both hosts handle the same way: the shared dispatcher
+    /// (tools, colour popup, undo / redo / clear, text draft), then the
+    /// outline-colour popup toggle, which every other id dismisses so the two
+    /// popups never stay open together. False: a host-specific id (完成, 取消,
+    /// OCR, ...) the host must handle itself.
+    pub(crate) fn handle_toolbar(&mut self, id: &str) -> bool {
+        let common = annotate::handle_common_toolbar(
+            &mut self.session,
+            &mut self.text,
+            &mut self.color_open,
+            id,
+        );
+        let outline = annotate::handle_outline_color_toolbar(
+            &mut self.session,
+            &mut self.outline_color_open,
+            id,
+        );
+        common || outline
+    }
+}
+
+// ---- pointer / keyboard steps both hosts share ------------------------------
+//
+// Each host still owns its own press bookkeeping (the overlay's selection
+// move / resize and crop clipping, the pin's `edit_down`), when to repaint,
+// and what Enter / Esc do once no draft is open. These are the annotation
+// steps in between, so the two hosts can no longer drift apart on them.
+impl AnnotationState {
+    /// A press outside the chrome closes every popup (colour, outline colour,
+    /// shape picker).
+    pub(crate) fn close_popups(&mut self) {
+        self.color_open = false;
+        self.outline_color_open = false;
+        self.session.shape_open = false;
+    }
+
+    /// Folds the open text draft into the document. True when there was one.
+    pub(crate) fn commit_text(&mut self) -> bool {
+        let had = self.text.is_some();
+        annotate::commit_text_draft(&mut self.session, &mut self.text);
+        had
+    }
+
+    /// Drops the open text draft (new text vanishes, a re-edited element is
+    /// restored). True when there was one.
+    pub(crate) fn discard_text(&mut self) -> bool {
+        annotate::discard_text_draft(&mut self.session, &mut self.text)
+    }
+
+    /// A drawing press at `pt`: starts the stroke, or opens a text input when
+    /// the tool asks for one (text tool, click on a text / bubble). True when
+    /// a text input opened, i.e. the press is over and no drag follows.
+    pub(crate) fn press(&mut self, pt: Point) -> bool {
+        let press = self.session.pointer_pressed(pt);
+        match TextDraft::for_press(&mut self.session, press, pt) {
+            Some(draft) => {
+                self.text = Some(draft);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Pointer moved with the button held since `down`. Drawing tools resume
+    /// the press if it was lost and extend the stroke; select / text only drag
+    /// a selected element. True when the annotation consumed the move.
+    pub(crate) fn drag(&mut self, down: Point, pt: Point) -> bool {
+        if self.session.tool != Tool::Select && self.session.tool != Tool::Text {
+            self.session.resume_press(down);
+            self.session.pointer_moved(pt);
+            return true;
+        }
+        if self.session.is_dragging() && self.session.selected_id.is_some() {
+            self.session.pointer_moved(pt);
+            return true;
+        }
+        false
+    }
+
+    /// Button released at `pt`. A bubble dragged out opens its text input
+    /// (targeting the new bubble). True when a text input opened.
+    pub(crate) fn release(&mut self, pt: Point) -> bool {
+        let press = self.session.pointer_released();
+        match TextDraft::for_press(&mut self.session, press, pt) {
+            Some(draft) => {
+                self.text = Some(draft);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Undo. The draft is not in history, so undoing past it would silently
+    /// drop the previous annotation while the text field stayed on screen:
+    /// the first undo only drops the draft.
+    pub(crate) fn undo(&mut self) {
+        if !self.discard_text() {
+            self.session.undo();
+        }
+    }
+
+    /// Redo, ignored while a draft is open.
+    pub(crate) fn redo(&mut self) {
+        if self.text.is_none() {
+            self.session.redo();
+        }
+    }
+
+    /// Backspace in the open draft. True when a character was removed.
+    pub(crate) fn backspace(&mut self) -> bool {
+        let went = self.text.as_mut().is_some_and(|t| t.backspace());
+        if went {
+            annotate::sync_text_draft(&mut self.session, &mut self.text);
+        }
+        went
+    }
+}
+
+// ---- IME ---------------------------------------------------------------------
+//
+// Both hosts implement gpui's `EntityInputHandler` by forwarding to the open
+// text draft. The forwarding lives here; each host keeps its own trait impl
+// because it reaches the state differently (overlay: a field; pin: the
+// group's `Rc<RefCell<GroupEdit>>`) and repaints differently.
+impl AnnotationState {
+    pub(crate) fn ime_text_for_range(
+        &self,
+        range_utf16: Range<usize>,
+        actual_range: &mut Option<Range<usize>>,
+    ) -> Option<String> {
+        Some(
+            self.text
+                .as_ref()?
+                .text_for_range(range_utf16, actual_range),
+        )
+    }
+
+    pub(crate) fn ime_selected_range(&self) -> Option<UTF16Selection> {
+        Some(self.text.as_ref()?.selected_range())
+    }
+
+    pub(crate) fn ime_marked_range(&self) -> Option<Range<usize>> {
+        self.text.as_ref()?.marked_range()
+    }
+
+    pub(crate) fn ime_unmark(&mut self) {
+        if let Some(t) = self.text.as_mut() {
+            t.unmark();
+        }
+    }
+
+    /// Commits IME / typed text into the draft and mirrors it into the
+    /// session. False when no draft is open (nothing changed).
+    pub(crate) fn ime_replace(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+    ) -> bool {
+        let Some(t) = self.text.as_mut() else {
+            return false;
+        };
+        t.replace(range_utf16, new_text);
+        annotate::sync_text_draft(&mut self.session, &mut self.text);
+        true
+    }
+
+    /// Composition (marked) text, same contract as `ime_replace`.
+    pub(crate) fn ime_replace_and_mark(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+    ) -> bool {
+        let Some(t) = self.text.as_mut() else {
+            return false;
+        };
+        t.replace_and_mark(range_utf16, new_text);
+        annotate::sync_text_draft(&mut self.session, &mut self.text);
+        true
+    }
+
+    /// Candidate-window anchor. `offset` is the edit-space point at the
+    /// window's top-left (overlay: origin; pin: its tile offset).
+    pub(crate) fn ime_bounds(
+        &self,
+        element_bounds: Bounds<Pixels>,
+        offset: Point,
+        scale: f32,
+    ) -> Option<Bounds<Pixels>> {
+        Some(
+            self.text
+                .as_ref()?
+                .ime_bounds(element_bounds, offset, scale),
+        )
+    }
+}
+
+// ---- popup and slider writes ------------------------------------------------
+impl AnnotationState {
+    /// A swatch in the main colour popup: recolour and close the popup.
+    pub(crate) fn pick_color(&mut self, argb: u32) {
+        self.session.set_stroke_color(argb);
+        self.color_open = false;
+    }
+
+    /// The main colour popup's opacity slider.
+    pub(crate) fn set_alpha_fraction(&mut self, f: f64) {
+        self.session
+            .set_alpha(toolbar::alpha_for_fraction(f) as f64);
+    }
+
+    /// A swatch in the outline-colour popup: recolour and close the popup.
+    pub(crate) fn pick_outline_color(&mut self, argb: u32) {
+        self.session.set_text_outline_color(argb);
+        self.outline_color_open = false;
+    }
+
+    /// The outline-colour popup's opacity slider: keeps the RGB, replaces A.
+    pub(crate) fn set_outline_alpha_fraction(&mut self, f: f64) {
+        let a = toolbar::alpha_for_fraction(f) as u32;
+        let argb = (a << 24) | (self.session.text_outline_color & 0x00FF_FFFF);
+        self.session.set_text_outline_color(argb);
+    }
+
+    pub(crate) fn set_stroke_width_fraction(&mut self, f: f64) {
+        self.session
+            .set_stroke_width(toolbar::width_for_fraction(f));
+    }
+
+    pub(crate) fn set_badge_size_fraction(&mut self, f: f64) {
+        self.session
+            .set_badge_size(toolbar::badge_radius_for_fraction(f));
+    }
+
+    pub(crate) fn set_corner_radius_fraction(&mut self, f: f64) {
+        self.session
+            .set_corner_radius(toolbar::corner_radius_for_fraction(f));
+    }
+
+    pub(crate) fn set_outline_width_fraction(&mut self, f: f64) {
+        self.session
+            .set_text_outline_width(toolbar::outline_width_for_fraction(f));
+    }
+}
+
+// ---- the host hooks and the popup / slider elements built on them -----------
+
+/// What a window that hosts the annotation editor supplies to the shared
+/// popup, slider and toolbar elements below. The two hosts differ only here:
+///
+/// * `OverlayView` owns its `AnnotationState` directly and repaints itself.
+/// * `pin_edit::PinToolbar` reaches the state through the group's `GroupEdit`
+///   (which may already be gone) and is a separate window from the pin canvas.
+///
+/// Static dispatch only: every element callback is a plain `Rc<dyn Fn>` built
+/// from the host type, so the gpui `cx.listener`-style borrow rules are the
+/// same as the hand-written closures these replace.
+pub(crate) trait AnnotationHost: Sized + 'static {
+    /// Run `f` on the host's annotation state. `None` when the state is gone
+    /// (pin: the edit session already ended); the write is then skipped.
+    fn with_ann<R>(&mut self, f: impl FnOnce(&mut AnnotationState) -> R) -> Option<R>;
+
+    /// A toolbar / properties-row / shape-popup button. Shared ids are handled
+    /// by `AnnotationState::handle_toolbar`; the host adds its own ids and its
+    /// own repaint.
+    fn on_toolbar_item(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>);
+
+    /// Repaint after a colour pick, opacity or slider write. These writes can
+    /// restyle the selected element (`Session::restyle_selected`), so a host
+    /// whose canvas is another window must repaint that window too.
+    fn after_style_write(&mut self, cx: &mut Context<Self>);
+}
+
+fn item_cb<H: AnnotationHost>() -> annotate::OnItem<H> {
+    Rc::new(|id, this: &mut H, window, cx| this.on_toolbar_item(id, window, cx))
+}
+
+fn pick_cb<H: AnnotationHost>(write: fn(&mut AnnotationState, u32)) -> OnPick<H> {
+    Rc::new(move |argb, this: &mut H, _, cx| {
+        this.with_ann(|a| write(a, argb));
+        this.after_style_write(cx);
+    })
+}
+
+fn fraction_cb<H: AnnotationHost>(write: fn(&mut AnnotationState, f64)) -> OnFraction<H> {
+    Rc::new(move |f, this: &mut H, _, cx| {
+        this.with_ann(|a| write(a, f));
+        this.after_style_write(cx);
+    })
+}
+
+/// The main toolbar row, dispatching to `on_toolbar_item`.
+pub(crate) fn toolbar_element<H: AnnotationHost>(
+    model: ToolbarModel,
+    cx: &mut Context<H>,
+) -> impl IntoElement {
+    annotate::toolbar_element(model, item_cb::<H>(), cx)
+}
+
+/// The properties row with its four sliders.
+pub(crate) fn props_element<H: AnnotationHost>(
+    model: PropsModel,
+    cx: &mut Context<H>,
+) -> impl IntoElement {
+    annotate::props_element(
+        model,
+        item_cb::<H>(),
+        fraction_cb::<H>(AnnotationState::set_stroke_width_fraction),
+        fraction_cb::<H>(AnnotationState::set_badge_size_fraction),
+        fraction_cb::<H>(AnnotationState::set_corner_radius_fraction),
+        fraction_cb::<H>(AnnotationState::set_outline_width_fraction),
+        cx,
+    )
+}
+
+/// The main colour popup: swatch pick closes it, the slider sets opacity.
+pub(crate) fn color_swatches_element<H: AnnotationHost>(
+    model: SwatchesModel,
+    cx: &mut Context<H>,
+) -> impl IntoElement {
+    annotate::swatches_element(
+        model,
+        pick_cb::<H>(AnnotationState::pick_color),
+        fraction_cb::<H>(AnnotationState::set_alpha_fraction),
+        cx,
+    )
+}
+
+/// The glyph outline-colour popup (same palette, its own colour and alpha).
+pub(crate) fn outline_swatches_element<H: AnnotationHost>(
+    model: SwatchesModel,
+    cx: &mut Context<H>,
+) -> impl IntoElement {
+    annotate::swatches_element(
+        model,
+        pick_cb::<H>(AnnotationState::pick_outline_color),
+        fraction_cb::<H>(AnnotationState::set_outline_alpha_fraction),
+        cx,
+    )
+}
+
+/// The rect / ellipse picker; its buttons route like toolbar items.
+pub(crate) fn shape_popup_element<H: AnnotationHost>(
+    model: ShapePopupModel,
+    cx: &mut Context<H>,
+) -> impl IntoElement {
+    annotate::shape_popup_element(model, item_cb::<H>(), cx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_frame_follows_the_bubble_tool() {
+        let mut a = AnnotationState::new();
+        a.session.text_frame = TextFrame::Rect;
+        a.session.bubble_body = TextFrame::Ellipse;
+        a.session.tool = Tool::Text;
+        assert_eq!(a.active_frame(), TextFrame::Rect);
+        a.session.tool = Tool::SpeechBubble;
+        assert_eq!(a.active_frame(), TextFrame::Ellipse);
+    }
+
+    #[test]
+    fn cursor_is_ibeam_while_a_draft_is_open() {
+        let mut a = AnnotationState::new();
+        a.session.tool = Tool::Select;
+        assert_eq!(a.cursor(), CursorStyle::Arrow);
+        a.session.tool = Tool::Rect;
+        assert_eq!(a.cursor(), CursorStyle::Crosshair);
+        a.session.tool = Tool::Text;
+        assert_eq!(a.cursor(), CursorStyle::IBeam);
+        a.session.tool = Tool::Rect;
+        a.text = Some(TextDraft::new(crate::geom::Point { x: 0.0, y: 0.0 }));
+        assert_eq!(a.cursor(), CursorStyle::IBeam);
+    }
+
+    #[test]
+    fn selection_indicator_only_for_select_and_bubble() {
+        let mut a = AnnotationState::new();
+        a.session.selected_id = Some(7);
+        a.session.tool = Tool::Select;
+        assert_eq!(a.selected_for_paint(), Some(7));
+        a.session.tool = Tool::SpeechBubble;
+        assert_eq!(a.selected_for_paint(), Some(7));
+        a.session.tool = Tool::Pen;
+        assert_eq!(a.selected_for_paint(), None);
+    }
+
+    #[test]
+    fn preview_without_capture_skips_mosaic_readback_and_spotlight() {
+        let mut a = AnnotationState::new();
+        a.session.selected_id = Some(3);
+        a.session.tool = Tool::Select;
+        let mut reads = 0;
+        let p = a.preview(None, None, |_, _, _, _| {
+            reads += 1;
+            None
+        });
+        assert_eq!(reads, 0);
+        assert!(p.marks.is_empty());
+        assert!(p.masks.is_empty());
+        assert!(p.mosaic.tiles.is_empty());
+        assert!(p.dim.is_none());
+        assert_eq!(p.selected, Some(3));
+    }
+
+    #[test]
+    fn picking_a_swatch_closes_its_popup() {
+        let mut a = AnnotationState::new();
+        a.color_open = true;
+        a.pick_color(0xFF00_FF00);
+        assert!(!a.color_open);
+        a.outline_color_open = true;
+        a.pick_outline_color(0x8012_3456);
+        assert!(!a.outline_color_open);
+        assert_eq!(a.session.text_outline_color, 0x8012_3456);
+    }
+
+    #[test]
+    fn outline_alpha_slider_keeps_the_rgb() {
+        let mut a = AnnotationState::new();
+        a.session.set_text_outline_color(0x4012_3456);
+        a.set_outline_alpha_fraction(1.0);
+        let want = ((toolbar::alpha_for_fraction(1.0) as u32) << 24) | 0x0012_3456;
+        assert_eq!(a.session.text_outline_color, want);
+    }
+
+    #[test]
+    fn outline_model_reads_alpha_from_the_colour() {
+        let mut a = AnnotationState::new();
+        a.session.set_text_outline_color(0x8012_3456);
+        let m = a.outline_swatches_model((1.0, 2.0));
+        assert_eq!((m.current, m.alpha), (0x8012_3456, 0x80));
+    }
+
+    #[test]
+    fn colour_and_outline_popups_are_mutually_exclusive() {
+        let mut a = AnnotationState::new();
+        assert!(a.handle_toolbar(toolbar::PROP_TEXT_OUTLINE_COLOR));
+        assert!(a.outline_color_open);
+        assert!(a.handle_toolbar(toolbar::COLOR));
+        assert!(a.color_open && !a.outline_color_open);
+        // A host-only id is not handled here, but still dismisses the outline popup.
+        a.outline_color_open = true;
+        assert!(!a.handle_toolbar(toolbar::COMPLETE));
+        assert!(!a.outline_color_open);
+    }
+
+    #[test]
+    fn visible_items_drop_line_style_and_hidden() {
+        let base = [toolbar::SELECT, toolbar::LINE_SOLID, toolbar::UNDO];
+        let hidden = vec![toolbar::UNDO.to_string()];
+        assert_eq!(visible_toolbar_items(&base, &hidden), vec![toolbar::SELECT]);
+    }
+
+    fn draft_with(a: &mut AnnotationState, text: &str) {
+        a.text = Some(TextDraft::new(Point { x: 10.0, y: 10.0 }));
+        assert!(a.ime_replace(None, text));
+    }
+
+    #[test]
+    fn first_undo_only_drops_the_draft_and_redo_waits() {
+        let mut a = AnnotationState::new();
+        draft_with(&mut a, "hi");
+        assert!(a.commit_text());
+        assert_eq!(a.session.elements.len(), 1);
+        draft_with(&mut a, "x");
+        a.redo(); // ignored while a draft is open
+        a.undo(); // drops the draft, keeps the committed text
+        assert!(a.text.is_none());
+        assert_eq!(a.session.elements.len(), 1);
+        a.undo();
+        assert!(a.session.elements.is_empty());
+        a.redo();
+        assert_eq!(a.session.elements.len(), 1);
+    }
+
+    #[test]
+    fn commit_and_discard_report_whether_a_draft_was_open() {
+        let mut a = AnnotationState::new();
+        assert!(!a.commit_text());
+        assert!(!a.discard_text());
+        draft_with(&mut a, "x");
+        assert!(a.discard_text());
+        assert!(a.session.elements.is_empty());
+    }
+
+    #[test]
+    fn backspace_only_reports_a_removed_character() {
+        let mut a = AnnotationState::new();
+        assert!(!a.backspace(), "no draft");
+        draft_with(&mut a, "ab");
+        assert!(a.backspace());
+        assert!(a.backspace());
+        assert!(!a.backspace(), "draft is empty");
+    }
+
+    #[test]
+    fn drag_is_consumed_by_drawing_tools_only() {
+        let mut a = AnnotationState::new();
+        a.session.tool = Tool::Pen;
+        assert!(a.drag(Point { x: 0.0, y: 0.0 }, Point { x: 5.0, y: 5.0 }));
+        let mut a = AnnotationState::new();
+        a.session.tool = Tool::Select;
+        assert!(!a.drag(Point { x: 0.0, y: 0.0 }, Point { x: 5.0, y: 5.0 }));
+    }
+
+    #[test]
+    fn close_popups_closes_all_three() {
+        let mut a = AnnotationState::new();
+        a.color_open = true;
+        a.outline_color_open = true;
+        a.session.shape_open = true;
+        a.close_popups();
+        assert!(!a.color_open && !a.outline_color_open && !a.session.shape_open);
+    }
+}

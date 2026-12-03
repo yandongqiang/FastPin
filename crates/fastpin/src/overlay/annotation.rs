@@ -17,7 +17,7 @@ use gpui::{
 
 use super::annotate::{
     self, MaskCache, MosaicCache, MosaicTiles, OnFraction, OnPick, PropsModel, ShapePopupModel,
-    SpotlightDimCache, SwatchesModel, TextDraft, TextLayer, ToolbarModel,
+    SpotlightDimCache, SwatchesModel, TextDraft, TextLayer, TextStyleModel, ToolbarModel,
 };
 use super::composite::{CoverageRun, ElementRuns};
 use super::editor::{Element, Session, TextFrame, Tool};
@@ -35,6 +35,9 @@ pub(crate) struct AnnotationState {
     /// The glyph outline-colour popup is open. Independent of `color_open`;
     /// opening either one always dismisses the other.
     pub(crate) outline_color_open: bool,
+    /// The text-style popup (font size, bold, alignment, text colour) is open.
+    /// Mutually exclusive with the two colour popups.
+    pub(crate) text_style_open: bool,
     /// Coverage masks for the annotation elements, keyed by the exact element
     /// list, so repaints only rasterize the strokes again when they change.
     pub(crate) mask_cache: MaskCache,
@@ -54,6 +57,7 @@ impl AnnotationState {
             text: None,
             color_open: false,
             outline_color_open: false,
+            text_style_open: false,
             mask_cache: RefCell::new(None),
             mosaic_cache: RefCell::new(None),
             spotlight_cache: RefCell::new(None),
@@ -117,6 +121,7 @@ impl AnnotationState {
             text_outline_width: s.text_outline_width,
             text_outline_color: s.text_outline_color,
             outline_color_open: self.outline_color_open,
+            text_style_open: self.text_style_open,
             spotlight_kind: s.spotlight_kind,
             text_frame: s.text_frame,
             bubble_body: s.bubble_body,
@@ -139,6 +144,28 @@ impl AnnotationState {
             current: self.session.text_outline_color,
             alpha: (self.session.text_outline_color >> 24) as u8,
         }
+    }
+
+    /// The text-style popup's model: the session's text defaults, which are
+    /// also the style of the selected / edited text (`adopt_style`).
+    pub(crate) fn text_style_model(&self, origin: (f32, f32)) -> TextStyleModel {
+        let s = &self.session;
+        TextStyleModel {
+            origin,
+            font_size: s.text_font_size,
+            bold: s.text_attrs.bold,
+            align: s.text_attrs.align,
+            color: s.text_attrs.color,
+        }
+    }
+
+    /// The text-style popup shows only while its button is on the row: the
+    /// text and bubble tools. Switching tools hides it without a click.
+    pub(crate) fn text_style_visible(&self) -> bool {
+        self.text_style_open
+            && self
+                .prop_cells()
+                .contains(&toolbar::PropCell::Btn(toolbar::PROP_TEXT_STYLE))
     }
 
     /// The rect / ellipse picker's model.
@@ -304,6 +331,16 @@ impl AnnotationState {
     /// popups never stay open together. False: a host-specific id (完成, 取消,
     /// OCR, ...) the host must handle itself.
     pub(crate) fn handle_toolbar(&mut self, id: &str) -> bool {
+        // Text style first: its ids must not commit the open draft.
+        if annotate::handle_text_style_toolbar(
+            &mut self.session,
+            &mut self.text_style_open,
+            &mut self.color_open,
+            &mut self.outline_color_open,
+            id,
+        ) {
+            return true;
+        }
         let common = annotate::handle_common_toolbar(
             &mut self.session,
             &mut self.text,
@@ -331,6 +368,7 @@ impl AnnotationState {
     pub(crate) fn close_popups(&mut self) {
         self.color_open = false;
         self.outline_color_open = false;
+        self.text_style_open = false;
         self.session.shape_open = false;
     }
 
@@ -540,6 +578,28 @@ impl AnnotationState {
         self.session
             .set_text_outline_width(toolbar::outline_width_for_fraction(f));
     }
+
+    /// Writes the text defaults (size, bold, alignment, colour, outline, frame,
+    /// bubble body, corner) back to the config when an editing session ends,
+    /// so the next capture / pin edit starts with them. Once per session, not
+    /// per slider frame; nothing is written when they did not change.
+    pub(crate) fn persist_text_style(&self) {
+        if let Err(e) = crate::config::save_text_style(&self.session.text_style_setting()) {
+            crate::perf::log_app(&format!("text style: 保存默认文字样式失败：{e}"));
+        }
+    }
+
+    /// The text-style popup's font-size slider.
+    pub(crate) fn set_font_size_fraction(&mut self, f: f64) {
+        self.session
+            .set_text_font_size(toolbar::font_size_for_fraction(f));
+    }
+
+    /// A swatch in the text-style popup: a fixed text colour (RGB). The popup
+    /// stays open so size / bold / alignment can follow.
+    pub(crate) fn pick_text_color(&mut self, rgb: u32) {
+        self.session.set_text_color(Some(rgb));
+    }
 }
 
 // ---- the host hooks and the popup / slider elements built on them -----------
@@ -634,6 +694,21 @@ pub(crate) fn outline_swatches_element<H: AnnotationHost>(
         model,
         pick_cb::<H>(AnnotationState::pick_outline_color),
         fraction_cb::<H>(AnnotationState::set_outline_alpha_fraction),
+        cx,
+    )
+}
+
+/// The text-style popup; its buttons route like toolbar items (and are
+/// intercepted before the draft commit, see `handle_toolbar`).
+pub(crate) fn text_style_element<H: AnnotationHost>(
+    model: TextStyleModel,
+    cx: &mut Context<H>,
+) -> impl IntoElement {
+    annotate::text_style_element(
+        model,
+        item_cb::<H>(),
+        fraction_cb::<H>(AnnotationState::set_font_size_fraction),
+        pick_cb::<H>(AnnotationState::pick_text_color),
         cx,
     )
 }
@@ -814,5 +889,55 @@ mod tests {
         a.session.shape_open = true;
         a.close_popups();
         assert!(!a.color_open && !a.outline_color_open && !a.session.shape_open);
+    }
+
+    #[test]
+    fn text_style_buttons_restyle_the_draft_without_committing_it() {
+        let mut a = AnnotationState::new();
+        a.session.tool = Tool::Text;
+        assert!(a.press(Point { x: 10.0, y: 10.0 }));
+        assert!(a.ime_replace(None, "abc"));
+        a.color_open = true;
+        // The toggle opens the popup, closes the colour popup, keeps the draft.
+        assert!(a.handle_toolbar(toolbar::PROP_TEXT_STYLE));
+        assert!(a.text_style_open && !a.color_open);
+        assert!(a.text_style_visible());
+        for id in [
+            toolbar::PROP_TEXT_BOLD,
+            toolbar::PROP_TEXT_ALIGN_RIGHT,
+            toolbar::PROP_TEXT_COLOR_AUTO,
+        ] {
+            assert!(a.handle_toolbar(id));
+        }
+        a.set_font_size_fraction(1.0);
+        a.pick_text_color(0x00_FF00);
+        assert!(a.text.is_some(), "draft still open");
+        assert!(a.text_style_open, "popup stays open");
+        assert!(!a.session.history.can_undo(), "nothing in undo yet");
+        let el = &a.session.elements[0];
+        match &el.shape {
+            crate::overlay::editor::Shape::Text {
+                font_size, attrs, ..
+            } => {
+                assert_eq!(*font_size, toolbar::TEXT_FONT_MAX);
+                assert!(attrs.bold);
+                assert_eq!(attrs.align, crate::overlay::editor::TextAlign::Right);
+                assert_eq!(attrs.color, Some(0x00_FF00));
+            }
+            _ => unreachable!(),
+        }
+        // Undo first drops the draft, and nothing styled is left behind.
+        a.undo();
+        assert!(a.session.elements.is_empty());
+        assert!(!a.session.undo());
+        // Any other button closes the popup; switching tools hides it.
+        a.text_style_open = true;
+        a.session.tool = Tool::Rect;
+        assert!(!a.text_style_visible());
+        assert!(a.handle_toolbar(toolbar::UNDO));
+        assert!(!a.text_style_open);
+        a.text_style_open = true;
+        a.close_popups();
+        assert!(!a.text_style_open);
     }
 }

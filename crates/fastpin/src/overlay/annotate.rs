@@ -15,8 +15,8 @@ use std::rc::Rc;
 
 use gpui::{
     div, fill, point, prelude::*, px, rgb, size, svg, white, AnyElement, AnyView, Bounds,
-    BoxShadow, Context, CursorStyle, MouseButton, MouseDownEvent, Pixels, Render, SharedString,
-    UTF16Selection, Window,
+    BoxShadow, Context, CursorStyle, FontWeight, MouseButton, MouseDownEvent, Pixels, Render,
+    SharedString, UTF16Selection, Window,
 };
 
 use crate::geom::{Point, Rect};
@@ -24,7 +24,7 @@ use crate::overlay::composite::{element_coverage, spotlight_dim_mask, CoverageRu
 use crate::overlay::editor::{
     badge_font_size, element_text_argb, spotlight_dim_argb, tail_handles, text_placement,
     ArrowEnds, ArrowHead, BadgeStyle, Element, LineStyle, PressKind, Session, Shape, SpotlightKind,
-    TextFrame, Tool, TEXT_FONT_SIZE,
+    TextAlign, TextFrame, Tool, TEXT_FONT_SIZE,
 };
 use crate::overlay::{text_raster, theme, toolbar};
 
@@ -105,17 +105,13 @@ impl TextDraft {
         match placement.lines.last() {
             Some((_, x, y)) => {
                 self.pt = Point {
-                    x: placement.centered.map_or(*x, |(left, _)| left),
+                    x: placement.content.map_or(*x, |(left, _)| left),
                     y: *y,
                 };
             }
             None => {
-                if let Some((left, width)) = placement.centered {
-                    let body_mid_y = el.bounds.y + el.bounds.height / 2.0;
-                    self.pt = Point {
-                        x: left + width / 2.0,
-                        y: body_mid_y - placement.line_height / 2.0,
-                    };
+                if placement.content.is_some() {
+                    self.pt = placement.empty_anchor(el.bounds);
                 }
             }
         }
@@ -351,6 +347,42 @@ pub fn handle_outline_color_toolbar(
     *outline_color_open || id == toolbar::PROP_TEXT_OUTLINE_COLOR
 }
 
+/// The text-style popup, toggled by its properties-row button. Call this
+/// *before* `handle_common_toolbar`: neither the toggle nor the popup's own
+/// buttons commit the open text draft, so bold / alignment / 「自动」 land on the
+/// text being typed (`Session::restyle_selected` writes the live element
+/// without history while a draft is open). The toggle closes the other
+/// popups; any other id closes this one and reports unhandled.
+pub fn handle_text_style_toolbar(
+    session: &mut Session,
+    text_style_open: &mut bool,
+    color_open: &mut bool,
+    outline_color_open: &mut bool,
+    id: &str,
+) -> bool {
+    match id {
+        toolbar::PROP_TEXT_STYLE => {
+            *text_style_open = !*text_style_open;
+            *color_open = false;
+            *outline_color_open = false;
+            session.shape_open = false;
+        }
+        toolbar::PROP_TEXT_BOLD => session.toggle_text_bold(),
+        toolbar::PROP_TEXT_ALIGN_LEFT => session.set_text_align(TextAlign::Left),
+        toolbar::PROP_TEXT_ALIGN_CENTER => session.set_text_align(TextAlign::Center),
+        toolbar::PROP_TEXT_ALIGN_RIGHT => session.set_text_align(TextAlign::Right),
+        toolbar::PROP_TEXT_COLOR_AUTO => session.set_text_color(None),
+        _ => match toolbar::text_size_preset(id) {
+            Some(size) => session.set_text_font_size_preset(size),
+            None => {
+                *text_style_open = false;
+                return false;
+            }
+        },
+    }
+    true
+}
+
 /// Fold a pending text draft into the document. Any click that leaves the text
 /// field -- canvas or toolbar -- has to run this or the typed text is lost.
 pub fn commit_text_draft(session: &mut Session, text: &mut Option<TextDraft>) {
@@ -512,8 +544,9 @@ pub fn prop_cells(tool: Tool, frame: TextFrame) -> Vec<toolbar::PropCell> {
         );
         cells.push(toolbar::PropCell::WidthSlider);
     } else if tool == Tool::Text {
-        // 文字边框：描边开关/填充/线宽/线型 + 无边框/矩形/椭圆/菱形。
+        // 文字边框：文字样式 + 描边开关/填充/线宽/线型 + 无边框/矩形/椭圆/菱形。
         // 气泡只在气泡工具里建，这里不再给对话/思考，避免同一种气泡两种存法。
+        cells.push(Btn(toolbar::PROP_TEXT_STYLE));
         cells.push(Btn(toolbar::PROP_STROKE));
         cells.push(Btn(toolbar::PROP_FILL));
         cells.push(toolbar::PropCell::WidthSlider);
@@ -535,6 +568,7 @@ pub fn prop_cells(tool: Tool, frame: TextFrame) -> Vec<toolbar::PropCell> {
     } else if tool == Tool::SpeechBubble {
         // 对话气泡：描边/填充/线宽/线型 + 四种主体（矩形/椭圆/菱形/思考），尾巴可拖。
         // 只影响之后新建的气泡，已有气泡的形状不变。
+        cells.push(Btn(toolbar::PROP_TEXT_STYLE));
         cells.push(Btn(toolbar::PROP_STROKE));
         cells.push(Btn(toolbar::PROP_FILL));
         cells.push(toolbar::PropCell::WidthSlider);
@@ -606,6 +640,8 @@ pub struct PropsModel {
     pub text_outline_color: u32,
     /// The outline-colour popup is open; highlights its toolbar button.
     pub outline_color_open: bool,
+    /// The text-style popup is open; highlights its toolbar button.
+    pub text_style_open: bool,
     /// Active spotlight cutout kind for highlighting the shape button.
     pub spotlight_kind: SpotlightKind,
     /// 文字边框形态，见 `TextFrame`。
@@ -625,6 +661,9 @@ fn prop_active(model: &PropsModel, id: &str) -> bool {
     // second popup is open, just like COLOR does for `color_open`.
     if id == toolbar::PROP_TEXT_OUTLINE_COLOR {
         return model.outline_color_open;
+    }
+    if id == toolbar::PROP_TEXT_STYLE {
+        return model.text_style_open;
     }
     // The three arrow variants are prop buttons now: the active one tracks the
     // session's arrow tool rather than a stored style.
@@ -1407,6 +1446,7 @@ pub fn text_layer(layer: TextLayer<'_>) -> impl IntoElement {
                 font_size,
                 outline_width,
                 outline_color,
+                attrs,
                 ..
             } = &el.shape
             else {
@@ -1419,18 +1459,10 @@ pub fn text_layer(layer: TextLayer<'_>) -> impl IntoElement {
                 match lines.last_mut() {
                     Some(last) => last.0.push('|'),
                     None => {
-                        // 空文字：插入点落在内容框中央（带框）或左上角（纯文字）。
-                        let y = match placement.centered {
-                            Some(_) => {
-                                el.bounds.y + (el.bounds.height - placement.line_height) / 2.0
-                            }
-                            None => el.bounds.y,
-                        };
-                        let x = match placement.centered {
-                            Some((left, width)) => left + width / 2.0,
-                            None => el.bounds.x,
-                        };
-                        lines.push(("|".to_string(), x, y));
+                        // 空文字：插入点按对齐落在内容框里垂直居中（带框）或
+                        // 外接框顶边（纯文字）。
+                        let at = placement.empty_anchor(el.bounds);
+                        lines.push(("|".to_string(), at.x, at.y));
                     }
                 }
             }
@@ -1445,19 +1477,26 @@ pub fn text_layer(layer: TextLayer<'_>) -> impl IntoElement {
                     .line_height(line_height)
                     .whitespace_nowrap()
                     .font_family(text_raster::FONT_FAMILY)
+                    .font_weight(if attrs.bold {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
                     .text_color(argb_color(color))
                     .text_size(size);
-                let d = match placement.centered {
-                    // 居中：给一个以锚点为中心的宽盒子，让 GPUI 居中排这一行，
-                    // 盒子宽到足以放下任何一行，不会触发 GPUI 自己换行。
-                    Some(_) => {
-                        let half = 4096.0_f32;
-                        d.left(px((x - offset.x) as f32 / scale + dx - half))
-                            .w(px(half * 2.0))
-                            .flex()
-                            .justify_center()
-                    }
-                    None => d.left(px((x - offset.x) as f32 / scale + dx)),
+                // 居中 / 右对齐：给一个以锚点为中心 / 右边的宽盒子，让 GPUI
+                // 在盒子里排这一行（与导出 `composite::aligned_left` 同一锚点），
+                // 盒子宽到足以放下任何一行，不会触发 GPUI 自己换行。
+                let anchor = (x - offset.x) as f32 / scale + dx;
+                let wide = 8192.0_f32;
+                let d = match placement.align {
+                    TextAlign::Left => d.left(px(anchor)),
+                    TextAlign::Center => d
+                        .left(px(anchor - wide / 2.0))
+                        .w(px(wide))
+                        .flex()
+                        .justify_center(),
+                    TextAlign::Right => d.left(px(anchor - wide)).w(px(wide)).flex().justify_end(),
                 };
                 d.child(line.to_string()).into_any_element()
             };
@@ -1777,6 +1816,233 @@ pub fn swatches_element<V: 'static>(
         )
 }
 
+/// The text-style popup (properties-row 「文字样式」 button): bold and the three
+/// alignments, the font-size slider, then 「自动」 + palette for the text colour.
+pub struct TextStyleModel {
+    /// Logical, window-local top-left of the popup.
+    pub origin: (f32, f32),
+    /// Font size in image px.
+    pub font_size: f64,
+    pub bold: bool,
+    pub align: TextAlign,
+    /// Text colour RGB, `None` = 自动.
+    pub color: Option<u32>,
+}
+
+struct FontSizeSliderDrag;
+
+fn text_style_active(model: &TextStyleModel, id: &str) -> bool {
+    match id {
+        toolbar::PROP_TEXT_BOLD => model.bold,
+        toolbar::PROP_TEXT_ALIGN_LEFT => model.align == TextAlign::Left,
+        toolbar::PROP_TEXT_ALIGN_CENTER => model.align == TextAlign::Center,
+        toolbar::PROP_TEXT_ALIGN_RIGHT => model.align == TextAlign::Right,
+        _ => false,
+    }
+}
+
+pub fn text_style_element<V: 'static>(
+    model: TextStyleModel,
+    on_item: OnItem<V>,
+    on_font_size: OnFraction<V>,
+    on_color: OnPick<V>,
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    let origin = model.origin;
+    let buttons: Vec<AnyElement> = [
+        toolbar::PROP_TEXT_BOLD,
+        toolbar::PROP_TEXT_ALIGN_LEFT,
+        toolbar::PROP_TEXT_ALIGN_CENTER,
+        toolbar::PROP_TEXT_ALIGN_RIGHT,
+    ]
+    .into_iter()
+    .map(|id| {
+        toolbar_button(
+            id,
+            text_style_active(&model, id),
+            false,
+            None,
+            on_item.clone(),
+            cx,
+        )
+        .into_any_element()
+    })
+    .collect();
+    // 字号档位：当前字号正好等于某一档时高亮它。
+    let presets: Vec<AnyElement> = toolbar::TEXT_SIZE_PRESETS
+        .into_iter()
+        .map(|(id, text, size)| {
+            let on = (model.font_size - size).abs() < 0.5;
+            let on_item = on_item.clone();
+            div()
+                .id(id)
+                .w(px(toolbar::TEXT_PRESET_W as f32))
+                .h(px(toolbar::SWATCH as f32))
+                .rounded(px(7.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(if on {
+                    theme::accent()
+                } else {
+                    theme::primary_fg()
+                })
+                .bg(if on {
+                    theme::active_background()
+                } else {
+                    theme::transparent()
+                })
+                .border_1()
+                .border_color(if on { theme::accent() } else { theme::border() })
+                .cursor(CursorStyle::PointingHand)
+                .tooltip(move |_, cx| {
+                    let view: AnyView = cx.new(|_| ToolLabel(toolbar::label(id).into())).into();
+                    view
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        on_item(id, this, window, cx);
+                    }),
+                )
+                .child(text)
+                .into_any_element()
+        })
+        .collect();
+    let size_label = div()
+        .w(px(toolbar::ALPHA_LABEL_W as f32))
+        .text_size(px(11.))
+        .text_color(theme::secondary_fg())
+        .child("字号");
+    let auto = model.color.is_none();
+    let on_auto = on_item.clone();
+    let auto_chip = div()
+        .id(toolbar::PROP_TEXT_COLOR_AUTO)
+        .w(px(toolbar::TEXT_AUTO_W as f32))
+        .h(px(toolbar::SWATCH as f32))
+        .rounded(px(7.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.))
+        .text_color(if auto {
+            theme::accent()
+        } else {
+            theme::primary_fg()
+        })
+        .bg(if auto {
+            theme::active_background()
+        } else {
+            theme::transparent()
+        })
+        .border_1()
+        .border_color(if auto {
+            theme::accent()
+        } else {
+            theme::border()
+        })
+        .cursor(CursorStyle::PointingHand)
+        .tooltip(move |_, cx| {
+            let view: AnyView = cx
+                .new(|_| ToolLabel(toolbar::label(toolbar::PROP_TEXT_COLOR_AUTO).into()))
+                .into();
+            view
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                on_auto(toolbar::PROP_TEXT_COLOR_AUTO, this, window, cx);
+            }),
+        )
+        .child("自动");
+    let current = model.color;
+    let swatches = theme::SWATCHES.map(|(hex, rgb24)| {
+        let on_color = on_color.clone();
+        div()
+            .id(SharedString::from(format!("text-color-{hex}")))
+            .w(px(toolbar::SWATCH as f32))
+            .h(px(toolbar::SWATCH as f32))
+            .rounded_full()
+            .bg(rgb(rgb24))
+            .border_2()
+            .border_color(if current == Some(rgb24) {
+                theme::accent()
+            } else {
+                theme::border()
+            })
+            .cursor(CursorStyle::PointingHand)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    on_color(rgb24, this, window, cx);
+                }),
+            )
+    });
+    div()
+        .absolute()
+        .left(px(origin.0))
+        .top(px(origin.1))
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(toolbar::ROW_GAP as f32))
+        .p(px(toolbar::PAD as f32))
+        .rounded_xl()
+        .bg(theme::surface())
+        .border_1()
+        .border_color(theme::border())
+        .shadow(chrome_shadow())
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(toolbar::ITEM_GAP as f32))
+                .children(buttons)
+                .child(div().w(px(
+                    (toolbar::TEXT_PRESET_GAP - 2.0 * toolbar::ITEM_GAP) as f32
+                )))
+                .children(presets),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(toolbar::ROW_GAP as f32))
+                .child(size_label)
+                .child(slider_row(
+                    "text-font-size-track",
+                    FontSizeSliderDrag,
+                    toolbar::alpha_track_x(origin.0 as f64) as f32,
+                    toolbar::ALPHA_TRACK_W as f32,
+                    toolbar::fraction_for_font_size(model.font_size),
+                    format!("{:.0}px", model.font_size),
+                    toolbar::ALPHA_READOUT_W as f32,
+                    on_font_size,
+                    cx,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(toolbar::SWATCH_GAP as f32))
+                .child(auto_chip)
+                .children(swatches),
+        )
+}
+
 /// The rect / ellipse picker that the merged shape button opens. Both entries
 /// are icon-only buttons; `on_item` receives SHAPE_RECT / SHAPE_ELLIPSE.
 pub struct ShapePopupModel {
@@ -2087,6 +2353,7 @@ mod tests {
             text_outline_width: 0.0,
             text_outline_color: 0xFF00_0000,
             outline_color_open: false,
+            text_style_open: false,
             spotlight_kind: SpotlightKind::Ellipse,
             text_frame: s.text_frame,
             bubble_body: s.bubble_body,
@@ -2170,6 +2437,7 @@ mod tests {
             text_outline_width: 3.0,
             text_outline_color: 0xFF00_0000,
             outline_color_open: false,
+            text_style_open: false,
             spotlight_kind: SpotlightKind::Ellipse,
             text_frame: TextFrame::Rect,
             bubble_body: TextFrame::Rect,
@@ -2444,6 +2712,7 @@ mod tests {
             text_outline_width: 0.0,
             text_outline_color: 0xFF00_0000,
             outline_color_open: false,
+            text_style_open: false,
             spotlight_kind: SpotlightKind::Ellipse,
             text_frame: TextFrame::None,
             bubble_body: TextFrame::Rect,

@@ -696,6 +696,8 @@ pub fn reset_page(settings: &mut Settings, page: Page) -> bool {
             settings.screenshot.hidden_toolbar_items =
                 default.screenshot.hidden_toolbar_items.clone();
             settings.screenshot.annotation = default.screenshot.annotation.clone();
+            // 文字默认样式由编辑器写，但属于「截图」的标注默认值，随本页重置。
+            settings.screenshot.text_style = default.screenshot.text_style.clone();
             settings.screenshot.smart_selection = default.screenshot.smart_selection;
             settings.screenshot.auto_scroll = default.screenshot.auto_scroll.clone();
             // 截屏页新增的配置，逐项回到默认，避免重置按钮留下半页旧值。
@@ -774,6 +776,7 @@ pub fn copy_page_fields(dst: &mut Settings, src: &Settings, page: Page) {
             let s = &src.screenshot;
             d.hidden_toolbar_items = s.hidden_toolbar_items.clone();
             d.annotation = s.annotation.clone();
+            d.text_style = s.text_style.clone();
             d.smart_selection = s.smart_selection;
             d.auto_scroll = s.auto_scroll.clone();
             d.capture_mode = s.capture_mode;

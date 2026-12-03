@@ -265,6 +265,10 @@ pub struct Screenshot {
     /// Where 保存 writes. `None` means `Pictures\FastPin`; see `screenshot_dir`.
     pub save_dir: Option<PathBuf>,
     pub annotation: Annotation,
+    /// 文字 / 气泡工具的默认样式（字号、粗体、对齐、文字颜色、轮廓、边框、
+    /// 主体、圆角）。由截图 / 贴图编辑器在会话结束时写回，设置页不编辑它，
+    /// 只在重置「截图」页或全部重置时回到默认值。
+    pub text_style: TextStyle,
     /// Exported-image watermark (text and/or image). Empty by default — the
     /// export composite only touches the image when this is visible.
     pub watermark: Watermark,
@@ -329,6 +333,7 @@ impl Default for Screenshot {
             hidden_toolbar_items: Vec::new(),
             save_dir: None,
             annotation: Annotation::default(),
+            text_style: TextStyle::default(),
             watermark: Watermark::default(),
             smart_selection: SmartSelectionMode::default(),
             auto_scroll: AutoScroll::default(),
@@ -1506,6 +1511,110 @@ pub struct Annotation {
     pub mosaic_block: i32,
 }
 
+/// 文字的多行对齐（与编辑器的 `TextAlign` 一一对应）。默认左对齐，同 Snow Shot。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TextAlignSetting {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// 文字工具的边框（与编辑器的 `TextFrame` 文字边框一一对应）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TextFrameSetting {
+    #[default]
+    None,
+    Rect,
+    Ellipse,
+    Diamond,
+}
+
+/// 气泡工具的主体（与编辑器的 `TextFrame` 气泡主体一一对应）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BubbleBodySetting {
+    #[default]
+    Rect,
+    Ellipse,
+    Diamond,
+    Thought,
+}
+
+/// 文字 / 气泡工具的默认样式。颜色用十六进制字符串，文件可以手改，理由同
+/// `Annotation`；越界数值在套用到编辑器时再夹到滑块范围内。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TextStyle {
+    /// 字号，image px；套用时夹到 10..=72。
+    pub font_size: f64,
+    pub bold: bool,
+    pub align: TextAlignSetting,
+    /// 文字颜色 "#RRGGBB"；空字符串为「自动」（跟描边色，填充时取黑 / 白）。
+    pub color: String,
+    /// 文字轮廓宽度，image px；0 为无轮廓。套用时夹到 0..=6。
+    pub outline_width: f64,
+    /// 文字轮廓颜色 "#AARRGGBB" / "#RRGGBB"。
+    pub outline_color: String,
+    /// 文字工具的边框。
+    pub frame: TextFrameSetting,
+    /// 气泡工具的主体。
+    pub bubble_body: BubbleBodySetting,
+    /// 带框文字 / 矩形气泡的圆角，image px；套用时夹到 0..=24。
+    pub corner_radius: f64,
+}
+
+impl Default for TextStyle {
+    // 取编辑器常量，两边不会漂移。
+    fn default() -> Self {
+        Self {
+            font_size: crate::overlay::editor::TEXT_FONT_SIZE,
+            bold: false,
+            align: TextAlignSetting::default(),
+            color: String::new(),
+            outline_width: 0.0,
+            outline_color: "#FF000000".into(),
+            frame: TextFrameSetting::default(),
+            bubble_body: BubbleBodySetting::default(),
+            corner_radius: crate::overlay::editor::DEFAULT_CORNER_RADIUS,
+        }
+    }
+}
+
+impl TextStyle {
+    /// 文字颜色 RGB；空 / 非法为 `None`（自动）。
+    pub fn color_rgb(&self) -> Option<u32> {
+        if self.color.trim().is_empty() {
+            return None;
+        }
+        parse_hex_color(&self.color).map(|c| c & 0x00FF_FFFF)
+    }
+
+    /// 轮廓颜色 ARGB；非法回退不透明黑。
+    pub fn outline_argb(&self) -> u32 {
+        parse_hex_color(&self.outline_color).unwrap_or(0xFF00_0000)
+    }
+}
+
+/// 文字颜色写成配置里的字符串：`None` → ""，`Some(rgb)` → "#RRGGBB"。
+pub fn text_color_string(rgb: Option<u32>) -> String {
+    rgb.map(|c| format!("#{:06X}", c & 0x00FF_FFFF))
+        .unwrap_or_default()
+}
+
+/// 编辑器会话结束时写回文字默认样式：从最新配置出发，只改 `text_style`；
+/// 和磁盘上一样就不写，避免每次截图都落盘。
+pub fn save_text_style(style: &TextStyle) -> Result<()> {
+    let mut latest = get();
+    if latest.screenshot.text_style == *style {
+        return Ok(());
+    }
+    latest.screenshot.text_style = style.clone();
+    save(&latest)
+}
+
 /// Where a watermark sits on the exported image (9-grid).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2217,6 +2326,7 @@ fn recover_screenshot(input: Option<&serde_json::Value>) -> Screenshot {
     }
     // 这些二级字段本身也是结构体，坏值再往下一层恢复，保住同结构里的好字段。
     out.annotation = recover_annotation(input.get("annotation"));
+    out.text_style = recover_text_style(input.get("textStyle"));
     out.watermark = recover_watermark(input.get("watermark"));
     out.auto_scroll = recover_auto_scroll(input.get("autoScroll"));
     out.export = recover_export(input.get("export"));
@@ -2238,6 +2348,27 @@ fn recover_annotation(input: Option<&serde_json::Value>) -> Annotation {
         "strokeWidth" => stroke_width,
         "strokeColor" => stroke_color,
         "mosaicBlock" => mosaic_block,
+    );
+    out
+}
+
+fn recover_text_style(input: Option<&serde_json::Value>) -> TextStyle {
+    let mut out = TextStyle::default();
+    let Some(input) = input else { return out };
+    if !input.is_object() {
+        eprintln!("settings.json: 字段 screenshot.textStyle 不是对象，已回退默认值");
+        return out;
+    }
+    recover_fields!(input, out, "screenshot.textStyle",
+        "fontSize" => font_size,
+        "bold" => bold,
+        "align" => align,
+        "color" => color,
+        "outlineWidth" => outline_width,
+        "outlineColor" => outline_color,
+        "frame" => frame,
+        "bubbleBody" => bubble_body,
+        "cornerRadius" => corner_radius,
     );
     out
 }
@@ -3311,6 +3442,86 @@ mod tests {
             s.screenshot.capture_mode,
             Screenshot::default().capture_mode
         );
+    }
+
+    #[test]
+    fn old_config_without_text_style_loads_the_left_aligned_defaults() {
+        let s = parse(r##"{ "screenshot": { "annotation": { "strokeWidth": 5 } } }"##);
+        assert_eq!(s.screenshot.text_style, TextStyle::default());
+        let d = TextStyle::default();
+        assert_eq!(d.font_size, crate::overlay::editor::TEXT_FONT_SIZE);
+        assert_eq!(d.align, TextAlignSetting::Left);
+        assert!(!d.bold && d.color.is_empty() && d.color_rgb().is_none());
+        assert_eq!(d.outline_argb(), 0xFF00_0000);
+        assert_eq!(d.frame, TextFrameSetting::None);
+        assert_eq!(d.bubble_body, BubbleBodySetting::Rect);
+        // 只写了一部分字段时，其余字段走默认值。
+        let s = parse(r##"{ "screenshot": { "textStyle": { "fontSize": 42, "bold": true } } }"##);
+        assert_eq!(s.screenshot.text_style.font_size, 42.0);
+        assert!(s.screenshot.text_style.bold);
+        assert_eq!(s.screenshot.text_style.align, TextAlignSetting::Left);
+    }
+
+    #[test]
+    fn text_style_round_trips_with_camel_case_keys() {
+        let mut s = Settings::default();
+        s.screenshot.text_style = TextStyle {
+            font_size: 54.0,
+            bold: true,
+            align: TextAlignSetting::Right,
+            color: text_color_string(Some(0x00AB_CDEF)),
+            outline_width: 2.0,
+            outline_color: "#80112233".into(),
+            frame: TextFrameSetting::Ellipse,
+            bubble_body: BubbleBodySetting::Thought,
+            corner_radius: 4.0,
+        };
+        let json = serde_json::to_value(&s).unwrap();
+        let ts = &json["screenshot"]["textStyle"];
+        assert_eq!(ts["fontSize"], serde_json::json!(54.0));
+        assert_eq!(ts["align"], serde_json::json!("right"));
+        assert_eq!(ts["color"], serde_json::json!("#ABCDEF"));
+        assert_eq!(ts["frame"], serde_json::json!("ellipse"));
+        assert_eq!(ts["bubbleBody"], serde_json::json!("thought"));
+        let back = parse(&json.to_string());
+        assert_eq!(back.screenshot.text_style, s.screenshot.text_style);
+        assert_eq!(back.screenshot.text_style.color_rgb(), Some(0x00AB_CDEF));
+        assert_eq!(text_color_string(None), "");
+    }
+
+    #[test]
+    fn recovery_keeps_text_style_fields_next_to_a_broken_one() {
+        // 一个坏枚举触发逐字段恢复；textStyle 里其余好字段都要保住，坏字段回默认。
+        let text = r##"{
+            "screenshot": {
+                "captureMode": "banana",
+                "textStyle": {
+                    "fontSize": 30,
+                    "bold": true,
+                    "align": "sideways",
+                    "color": "#FF0000",
+                    "outlineWidth": 2,
+                    "outlineColor": "#FF00FF00",
+                    "frame": "diamond",
+                    "bubbleBody": "ellipse",
+                    "cornerRadius": 3
+                }
+            }
+        }"##;
+        let ts = parse(text).screenshot.text_style;
+        assert_eq!(ts.font_size, 30.0);
+        assert!(ts.bold);
+        assert_eq!(ts.align, TextAlignSetting::Left);
+        assert_eq!(ts.color, "#FF0000");
+        assert_eq!(ts.outline_width, 2.0);
+        assert_eq!(ts.outline_color, "#FF00FF00");
+        assert_eq!(ts.frame, TextFrameSetting::Diamond);
+        assert_eq!(ts.bubble_body, BubbleBodySetting::Ellipse);
+        assert_eq!(ts.corner_radius, 3.0);
+        // textStyle 整个不是对象：回默认，别的字段不受影响。
+        let s = parse(r##"{ "runAsAdmin": true, "screenshot": { "textStyle": 7 } }"##);
+        assert!(s.run_as_admin);
+        assert_eq!(s.screenshot.text_style, TextStyle::default());
     }
 
     /// 给一个叶子值找几个可能被严格反序列化接受、且和原值不同的替换值。

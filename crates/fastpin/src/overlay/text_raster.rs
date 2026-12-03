@@ -15,8 +15,9 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_LINE_METRICS, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_LINE_METRICS, DWRITE_TEXT_METRICS,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
@@ -114,16 +115,28 @@ impl Drop for Apartment {
     }
 }
 
+fn weight(bold: bool) -> DWRITE_FONT_WEIGHT {
+    if bold {
+        DWRITE_FONT_WEIGHT_BOLD
+    } else {
+        DWRITE_FONT_WEIGHT_NORMAL
+    }
+}
+
 /// 用 DirectWrite 测量 `text`：换行宽度为 `wrap`（`None` 不自动换行），
 /// 返回逐行内容、尺寸、行高和最小可换行宽度。气泡排版用它决定主体大小，
 /// 预览和导出再按这些行逐行绘制，所以两边换行一致。失败时退回
 /// `bubble::estimate_measure`。
-pub fn measure(text: &str, font_size: f64, wrap: Option<f64>) -> crate::overlay::bubble::Measured {
-    match measure_dwrite(text, font_size, wrap) {
+pub fn measure(
+    text: &str,
+    font: crate::overlay::bubble::Font,
+    wrap: Option<f64>,
+) -> crate::overlay::bubble::Measured {
+    match measure_dwrite(text, font.size, font.bold, wrap) {
         Ok(m) => m,
         Err(e) => {
             crate::perf::log_app(&format!("text measure failed: {e}"));
-            crate::overlay::bubble::estimate_measure(text, font_size, wrap)
+            crate::overlay::bubble::estimate_measure(text, font, wrap)
         }
     }
 }
@@ -131,6 +144,7 @@ pub fn measure(text: &str, font_size: f64, wrap: Option<f64>) -> crate::overlay:
 fn measure_dwrite(
     text: &str,
     font_size: f64,
+    bold: bool,
     wrap: Option<f64>,
 ) -> Result<crate::overlay::bubble::Measured> {
     let _apartment = Apartment::join();
@@ -146,7 +160,7 @@ fn measure_dwrite(
         let format = dwrite.CreateTextFormat(
             PCWSTR(family.as_ptr()),
             None::<&IDWriteFontCollection>,
-            DWRITE_FONT_WEIGHT_NORMAL,
+            weight(bold),
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
             font_size as f32,
@@ -206,6 +220,17 @@ fn measure_dwrite(
 /// may be called from any thread. A caller that already lives in an apartment
 /// (the overlay UI thread is STA, export workers are MTA) keeps its own model.
 pub fn rasterize(text: &str, font_size: f64, argb: u32) -> Result<(Vec<u8>, u32, u32)> {
+    rasterize_weighted(text, font_size, false, argb)
+}
+
+/// `rasterize` with an explicit weight: `bold` selects DirectWrite's BOLD
+/// weight, the same one `measure` uses, so wrapped lines fit their measured box.
+pub fn rasterize_weighted(
+    text: &str,
+    font_size: f64,
+    bold: bool,
+    argb: u32,
+) -> Result<(Vec<u8>, u32, u32)> {
     let _apartment = Apartment::join();
     unsafe {
         let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
@@ -214,7 +239,7 @@ pub fn rasterize(text: &str, font_size: f64, argb: u32) -> Result<(Vec<u8>, u32,
         let format = dwrite.CreateTextFormat(
             PCWSTR(family.as_ptr()),
             None::<&IDWriteFontCollection>,
-            DWRITE_FONT_WEIGHT_NORMAL,
+            weight(bold),
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
             font_size as f32,
@@ -318,6 +343,7 @@ pub fn rasterize(text: &str, font_size: f64, argb: u32) -> Result<(Vec<u8>, u32,
 mod tests {
     use super::*;
     use crate::image_budget::{BudgetError, ImageBudget};
+    use crate::overlay::bubble::Font;
 
     /// 小预算让超限分支可以在不分配大内存的情况下被测到。
     fn small() -> ImageBudget {
@@ -333,16 +359,40 @@ mod tests {
     /// 最小宽度不超过最宽的单字。
     #[test]
     fn measure_wraps_at_the_requested_width() {
-        let single = measure("FastPin 截图标注", 20.0, None);
+        let single = measure("FastPin 截图标注", Font::regular(20.0), None);
         assert_eq!(single.lines.len(), 1);
         assert!(single.width > 0.0 && single.line_height > 0.0);
-        let wrapped = measure("FastPin 截图标注", 20.0, Some(single.width / 2.0));
+        let wrapped = measure(
+            "FastPin 截图标注",
+            Font::regular(20.0),
+            Some(single.width / 2.0),
+        );
         assert!(wrapped.lines.len() >= 2, "{wrapped:?}");
         assert_eq!(wrapped.lines.concat().replace(' ', ""), "FastPin截图标注");
         assert!(wrapped.min_width <= single.width);
-        let empty = measure("", 20.0, None);
+        let empty = measure("", Font::regular(20.0), None);
         assert!(empty.lines.is_empty());
         assert!(empty.line_height > 0.0);
+    }
+
+    /// 粗体用 DirectWrite 的 BOLD 字重：测量更宽，栅格也更宽，二者一致，
+    /// 预览按粗体排出的行在导出里同样放得下。
+    #[test]
+    fn bold_measures_and_rasterizes_wider() {
+        let text = "FastPin 粗体";
+        let regular = measure(text, Font::regular(24.0), None);
+        let bold = measure(
+            text,
+            Font {
+                size: 24.0,
+                bold: true,
+            },
+            None,
+        );
+        assert!(bold.width > regular.width, "{bold:?} vs {regular:?}");
+        let (_, rw, _) = rasterize_weighted(text, 24.0, false, 0xFFFF_FFFF).unwrap();
+        let (_, bw, _) = rasterize_weighted(text, 24.0, true, 0xFFFF_FFFF).unwrap();
+        assert!(bw > rw);
     }
 
     #[test]

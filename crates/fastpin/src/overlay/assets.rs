@@ -115,6 +115,21 @@ impl AssetSource for ToolbarAssets {
             "toolbar/propStroke.svg" => Some(Cow::Borrowed(include_bytes!(
                 "../../../../assets/toolbar/propStroke.svg"
             ))),
+            "toolbar/propTextStyle.svg" => Some(Cow::Borrowed(include_bytes!(
+                "../../../../assets/toolbar/propTextStyle.svg"
+            ))),
+            "toolbar/propTextBold.svg" => Some(Cow::Borrowed(include_bytes!(
+                "../../../../assets/toolbar/propTextBold.svg"
+            ))),
+            "toolbar/propAlignLeft.svg" => Some(Cow::Borrowed(include_bytes!(
+                "../../../../assets/toolbar/propAlignLeft.svg"
+            ))),
+            "toolbar/propAlignCenter.svg" => Some(Cow::Borrowed(include_bytes!(
+                "../../../../assets/toolbar/propAlignCenter.svg"
+            ))),
+            "toolbar/propAlignRight.svg" => Some(Cow::Borrowed(include_bytes!(
+                "../../../../assets/toolbar/propAlignRight.svg"
+            ))),
             "toolbar/propFill.svg" => Some(Cow::Borrowed(include_bytes!(
                 "../../../../assets/toolbar/propFill.svg"
             ))),

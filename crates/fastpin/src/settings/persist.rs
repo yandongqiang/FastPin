@@ -220,6 +220,8 @@ fn settings_persist_merge(
     if force {
         // 全局重置才会动 split：此时必须落默认配置，平时保留切图窗口的最新值。
         screenshot.split = s.split.clone();
+        // 文字默认样式同理：平时由截图 / 贴图编辑器写，本窗口的开窗快照是旧值。
+        screenshot.text_style = s.text_style.clone();
     }
     merged.screenshot = screenshot;
     keep_edited(

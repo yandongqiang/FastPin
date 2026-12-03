@@ -74,6 +74,35 @@ pub const PROP_TEXT_DIAMOND: &str = "propTextDiamond";
 pub const PROP_TEXT_THOUGHT: &str = "propTextThought";
 /// 文字轮廓颜色按钮：弹出第二个色板，只写 `Session.text_outline_color`。
 pub const PROP_TEXT_OUTLINE_COLOR: &str = "propTextOutlineColor";
+/// 文字样式按钮（文字 / 气泡行）：弹出字号、粗体、对齐、文字颜色。
+pub const PROP_TEXT_STYLE: &str = "propTextStyle";
+/// 文字样式弹窗里的按钮。它们不提交正在输入的文字：样式直接作用在草稿上。
+pub const PROP_TEXT_BOLD: &str = "propTextBold";
+pub const PROP_TEXT_ALIGN_LEFT: &str = "propTextAlignLeft";
+pub const PROP_TEXT_ALIGN_CENTER: &str = "propTextAlignCenter";
+pub const PROP_TEXT_ALIGN_RIGHT: &str = "propTextAlignRight";
+/// 「自动」文字颜色：纯文字跟描边色，带填充的框按填充亮度取黑 / 白。
+pub const PROP_TEXT_COLOR_AUTO: &str = "propTextColorAuto";
+/// 字号档位按钮（同 Snow Shot 的 S / M / L / XL）。滑块仍在，档位只是快捷值。
+pub const PROP_TEXT_SIZE_S: &str = "propTextSizeS";
+pub const PROP_TEXT_SIZE_M: &str = "propTextSizeM";
+pub const PROP_TEXT_SIZE_L: &str = "propTextSizeL";
+pub const PROP_TEXT_SIZE_XL: &str = "propTextSizeXl";
+/// 档位按钮：id、按钮上的字、字号（image px）。
+pub const TEXT_SIZE_PRESETS: [(&str, &str, f64); 4] = [
+    (PROP_TEXT_SIZE_S, "S", 24.0),
+    (PROP_TEXT_SIZE_M, "M", 30.0),
+    (PROP_TEXT_SIZE_L, "L", 42.0),
+    (PROP_TEXT_SIZE_XL, "XL", 54.0),
+];
+
+/// 档位按钮对应的字号；不是档位 id 时为 `None`。
+pub fn text_size_preset(id: &str) -> Option<f64> {
+    TEXT_SIZE_PRESETS
+        .iter()
+        .find(|(pid, _, _)| *pid == id)
+        .map(|(_, _, size)| *size)
+}
 
 /// Stroke width range of the draggable slider, in image px.
 pub const STROKE_MIN: f64 = 1.0;
@@ -90,6 +119,11 @@ pub const CORNER_MAX: f64 = 24.0;
 /// Glyph outline width range for text annotations, in image px. 0 disables it.
 pub const TEXT_OUTLINE_MIN: f64 = 0.0;
 pub const TEXT_OUTLINE_MAX: f64 = 6.0;
+
+/// Font size range of the text-style slider, in image px. The old fixed size
+/// (`editor::TEXT_FONT_SIZE` = 20) sits inside it.
+pub const TEXT_FONT_MIN: f64 = 10.0;
+pub const TEXT_FONT_MAX: f64 = 72.0;
 
 pub const CUSTOMIZABLE: &[&str] = &[
     COLOR,
@@ -201,6 +235,38 @@ pub fn swatches_size(n: usize) -> (f64, f64) {
     )
 }
 
+/// Width of the 「自动」 chip at the head of the text-colour swatch row.
+pub const TEXT_AUTO_W: f64 = 36.0;
+/// Width of one font-size preset chip (S / M / L / XL).
+pub const TEXT_PRESET_W: f64 = 30.0;
+/// Gap between the alignment buttons and the preset chips.
+pub const TEXT_PRESET_GAP: f64 = 10.0;
+
+/// Width of the popup's first row: bold + three alignments, then the four
+/// font-size preset chips.
+pub fn text_style_button_row_width() -> f64 {
+    let presets = TEXT_SIZE_PRESETS.len() as f64;
+    4.0 * BTN
+        + 3.0 * ITEM_GAP
+        + TEXT_PRESET_GAP
+        + presets * TEXT_PRESET_W
+        + (presets - 1.0) * ITEM_GAP
+}
+
+/// The text-style popup: a button row (bold + three alignments + font-size
+/// presets), the font size slider row (same geometry as the alpha row, so
+/// `alpha_track_x` maps its track) and the text-colour row (「自动」 + palette).
+pub fn text_style_size(n_swatches: usize) -> (f64, f64) {
+    let n = n_swatches as f64;
+    let buttons = text_style_button_row_width();
+    let colors = TEXT_AUTO_W + n * (SWATCH + SWATCH_GAP);
+    let inner = buttons.max(alpha_row_width()).max(colors);
+    (
+        PAD * 2.0 + inner,
+        PAD * 2.0 + BTN + ROW_GAP + SLIDER_ROW_H + ROW_GAP + SWATCH,
+    )
+}
+
 /// Window-local x of the alpha track's left edge inside its popup.
 pub fn alpha_track_x(popup_x: f64) -> f64 {
     popup_x + BORDER + PAD + ALPHA_LABEL_W + ROW_GAP
@@ -252,6 +318,16 @@ pub fn outline_width_for_fraction(f: f64) -> f64 {
     (TEXT_OUTLINE_MIN + (TEXT_OUTLINE_MAX - TEXT_OUTLINE_MIN) * f.clamp(0.0, 1.0))
         .round()
         .clamp(TEXT_OUTLINE_MIN, TEXT_OUTLINE_MAX)
+}
+
+pub fn font_size_for_fraction(f: f64) -> f64 {
+    (TEXT_FONT_MIN + (TEXT_FONT_MAX - TEXT_FONT_MIN) * f.clamp(0.0, 1.0))
+        .round()
+        .clamp(TEXT_FONT_MIN, TEXT_FONT_MAX)
+}
+
+pub fn fraction_for_font_size(size: f64) -> f64 {
+    (size.clamp(TEXT_FONT_MIN, TEXT_FONT_MAX) - TEXT_FONT_MIN) / (TEXT_FONT_MAX - TEXT_FONT_MIN)
 }
 
 pub fn fraction_for_outline_width(width: f64) -> f64 {
@@ -341,6 +417,11 @@ pub const TOOLBAR_ICONS: &[&str] = &[
     "toolbar/complete.svg",
     "toolbar/cancel.svg",
     "toolbar/propStroke.svg",
+    "toolbar/propTextStyle.svg",
+    "toolbar/propTextBold.svg",
+    "toolbar/propAlignLeft.svg",
+    "toolbar/propAlignCenter.svg",
+    "toolbar/propAlignRight.svg",
     "toolbar/propFill.svg",
     "toolbar/propWidth1.svg",
     "toolbar/propWidth2.svg",
@@ -418,6 +499,11 @@ pub fn icon_path(id: &str) -> Option<&'static str> {
         PROP_TEXT_DIAMOND => "toolbar/diamond.svg",
         PROP_TEXT_THOUGHT => "toolbar/lineCloud.svg",
         PROP_TEXT_OUTLINE_COLOR => "toolbar/propStroke.svg",
+        PROP_TEXT_STYLE => "toolbar/propTextStyle.svg",
+        PROP_TEXT_BOLD => "toolbar/propTextBold.svg",
+        PROP_TEXT_ALIGN_LEFT => "toolbar/propAlignLeft.svg",
+        PROP_TEXT_ALIGN_CENTER => "toolbar/propAlignCenter.svg",
+        PROP_TEXT_ALIGN_RIGHT => "toolbar/propAlignRight.svg",
         _ => return None,
     })
 }
@@ -481,13 +567,26 @@ pub fn label(id: &str) -> &'static str {
         PROP_BADGE_FILLED => "实心圆",
         PROP_BADGE_HOLLOW => "空心圆",
         PROP_BADGE_SQUARE => "方形",
-        // 这些按钮改的是新建标注的默认值，已有标注不会被重新造型。
-        PROP_TEXT_NONE => "无边框（仅新建生效）",
-        PROP_TEXT_RECT => "矩形边框（仅新建生效）",
-        PROP_TEXT_ELLIPSE => "椭圆边框（仅新建生效）",
-        PROP_TEXT_DIAMOND => "菱形边框（仅新建生效）",
-        PROP_TEXT_THOUGHT => "云朵气泡（仅新建生效）",
-        PROP_TEXT_OUTLINE_COLOR => "文字轮廓颜色（仅新建生效）",
+        // 这些按钮改新建标注的默认值，也作用到选中的文字 / 气泡上
+        // （`Session::restyle_selected`）。纯文字不会被加上边框，带框文字
+        // 也不会被「无边框」去掉框。
+        PROP_TEXT_NONE => "无边框（只作用于新建文字）",
+        PROP_TEXT_RECT => "矩形边框（作用于新建和选中的带框文字 / 气泡）",
+        PROP_TEXT_ELLIPSE => "椭圆边框（作用于新建和选中的带框文字 / 气泡）",
+        PROP_TEXT_DIAMOND => "菱形边框（作用于新建和选中的带框文字 / 气泡）",
+        PROP_TEXT_THOUGHT => "云朵气泡（作用于新建和选中的气泡）",
+        PROP_TEXT_OUTLINE_COLOR => "文字轮廓颜色（作用于新建和选中的文字）",
+        // 文字样式作用于正在输入 / 选中的文字，同时是之后新建的默认值。
+        PROP_TEXT_STYLE => "文字样式：字号、粗体、对齐、颜色",
+        PROP_TEXT_BOLD => "粗体",
+        PROP_TEXT_ALIGN_LEFT => "左对齐",
+        PROP_TEXT_ALIGN_CENTER => "居中",
+        PROP_TEXT_ALIGN_RIGHT => "右对齐",
+        PROP_TEXT_COLOR_AUTO => "自动文字颜色（跟描边色，填充时取黑 / 白）",
+        PROP_TEXT_SIZE_S => "小号字 24px",
+        PROP_TEXT_SIZE_M => "中号字 30px",
+        PROP_TEXT_SIZE_L => "大号字 42px",
+        PROP_TEXT_SIZE_XL => "特大号字 54px",
         _ => "",
     }
 }
@@ -1434,5 +1533,67 @@ mod tests {
         assert!(!starts_group(SAVE));
         // Purely painted: the bar width is still the slot formula.
         assert_eq!(bar_size(12), (462.0, 44.0));
+    }
+
+    #[test]
+    fn font_size_slider_round_trips_and_covers_the_old_default() {
+        assert_eq!(font_size_for_fraction(0.0), TEXT_FONT_MIN);
+        assert_eq!(font_size_for_fraction(1.0), TEXT_FONT_MAX);
+        assert_eq!(font_size_for_fraction(-3.0), TEXT_FONT_MIN);
+        for size in [10.0, 20.0, 36.0, 72.0] {
+            assert_eq!(font_size_for_fraction(fraction_for_font_size(size)), size);
+        }
+        assert!((TEXT_FONT_MIN..=TEXT_FONT_MAX).contains(&crate::overlay::editor::TEXT_FONT_SIZE));
+    }
+
+    #[test]
+    fn text_style_popup_fits_its_three_rows() {
+        let (w, h) = text_style_size(8);
+        assert!(w >= PAD * 2.0 + TEXT_AUTO_W + 8.0 * SWATCH);
+        assert!(w >= PAD * 2.0 + alpha_row_width());
+        assert!(w >= PAD * 2.0 + 4.0 * BTN + 4.0 * TEXT_PRESET_W);
+        assert!(w >= PAD * 2.0 + text_style_button_row_width());
+        assert_eq!(
+            h,
+            PAD * 2.0 + BTN + ROW_GAP + SLIDER_ROW_H + ROW_GAP + SWATCH
+        );
+        for id in [
+            PROP_TEXT_STYLE,
+            PROP_TEXT_BOLD,
+            PROP_TEXT_ALIGN_LEFT,
+            PROP_TEXT_ALIGN_CENTER,
+            PROP_TEXT_ALIGN_RIGHT,
+        ] {
+            let icon = icon_path(id).expect("text style icon");
+            assert!(TOOLBAR_ICONS.contains(&icon), "{icon}");
+            assert!(!label(id).is_empty());
+        }
+        assert!(!label(PROP_TEXT_COLOR_AUTO).is_empty());
+    }
+
+    #[test]
+    fn font_size_presets_match_snow_shot_and_sit_inside_the_slider() {
+        let sizes: Vec<f64> = TEXT_SIZE_PRESETS.iter().map(|p| p.2).collect();
+        assert_eq!(sizes, vec![24.0, 30.0, 42.0, 54.0]);
+        for (id, text, size) in TEXT_SIZE_PRESETS {
+            assert_eq!(text_size_preset(id), Some(size));
+            assert!((TEXT_FONT_MIN..=TEXT_FONT_MAX).contains(&size));
+            assert!(!text.is_empty() && !label(id).is_empty());
+        }
+        assert_eq!(text_size_preset(PROP_TEXT_BOLD), None);
+    }
+
+    #[test]
+    fn frame_hints_no_longer_claim_new_elements_only() {
+        for id in [
+            PROP_TEXT_NONE,
+            PROP_TEXT_RECT,
+            PROP_TEXT_ELLIPSE,
+            PROP_TEXT_DIAMOND,
+            PROP_TEXT_THOUGHT,
+            PROP_TEXT_OUTLINE_COLOR,
+        ] {
+            assert!(!label(id).contains("仅新建生效"), "{id}");
+        }
     }
 }

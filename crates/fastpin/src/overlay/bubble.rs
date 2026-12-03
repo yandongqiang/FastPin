@@ -284,8 +284,31 @@ pub struct Measured {
     pub min_width: f64,
 }
 
-/// 测量函数：`(文字, 字号, 换行宽度)`；`None` 表示不自动换行。
-pub type MeasureFn = fn(&str, f64, Option<f64>) -> Measured;
+/// 字体：字号（image px）+ 是否粗体。测量、预览、导出共用。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Font {
+    pub size: f64,
+    pub bold: bool,
+}
+
+impl Font {
+    #[cfg(test)]
+    pub fn regular(size: f64) -> Self {
+        Self { size, bold: false }
+    }
+}
+
+/// 多行文字的水平对齐。带框文字 / 气泡在内容框里对齐，纯文字在外接框里
+/// 对齐（单行纯文字三种对齐落点相同）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// 测量函数：`(文字, 字体, 换行宽度)`；`None` 表示不自动换行。
+pub type MeasureFn = fn(&str, Font, Option<f64>) -> Measured;
 
 /// 存在元素上的排版结果：预览和导出都按这些行逐行绘制，保证换行一致。
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -403,18 +426,18 @@ pub fn fit_text(
     body: &Body,
     stroke_width: f64,
     ink_reserve: f64,
-    font_size: f64,
+    font: Font,
     text: &str,
     natural: bool,
     measure: MeasureFn,
 ) -> Fitted {
-    let single = measure(text, font_size, None);
+    let single = measure(text, font, None);
     let mut g = single.min_width.max(1.0);
     if natural {
         g = g.max(single.width.min(MAX_NATURAL_WIDTH));
     }
     let first = text_constraints(body, stroke_width, g, ink_reserve, single.line_height);
-    let wrapped = measure(text, font_size, Some(first.content_width));
+    let wrapped = measure(text, font, Some(first.content_width));
     let height = if text.is_empty() {
         single.line_height
     } else {
@@ -435,8 +458,8 @@ pub fn fit_text(
 }
 
 /// 无框文字：不换行，外接框就是文字本身。
-pub fn fit_plain_text(origin: Point, font_size: f64, text: &str, measure: MeasureFn) -> Fitted {
-    let m = measure(text, font_size, None);
+pub fn fit_plain_text(origin: Point, font: Font, text: &str, measure: MeasureFn) -> Fitted {
+    let m = measure(text, font, None);
     Fitted {
         bounds: Rect::new(
             origin.x,
@@ -448,49 +471,60 @@ pub fn fit_plain_text(origin: Point, font_size: f64, text: &str, measure: Measur
     }
 }
 
-/// 每一行的落点：`(行, 锚点 x, 顶边 y, 是否以锚点居中)`。
-/// 带框文字在内容框里水平、垂直居中；无框文字从外接框左上角左对齐。
+/// 对齐锚点：`(left, width)` 这一段里，左对齐取左边、居中取中点、右对齐
+/// 取右边。行按锚点摆放（见 `TextAlign`）。
+pub fn align_anchor(left: f64, width: f64, align: TextAlign) -> f64 {
+    match align {
+        TextAlign::Left => left,
+        TextAlign::Center => left + width / 2.0,
+        TextAlign::Right => left + width,
+    }
+}
+
+/// 每一行的落点：`(行, 锚点 x, 顶边 y)`，锚点含义见 `align_anchor`。
+/// 带框文字在内容框里垂直居中、按 `align` 水平对齐；无框文字从外接框顶边
+/// 起排，在外接框宽度里按 `align` 对齐。
 pub fn line_origins<'a>(
     bounds: Rect,
     framed: Option<(&Body, f64, f64)>,
     layout: &'a TextLayout,
-) -> Vec<(&'a str, f64, f64, bool)> {
+    align: TextAlign,
+) -> Vec<(&'a str, f64, f64)> {
     let lh = layout.line_height;
-    match framed {
+    let (x, top) = match framed {
         Some((body, stroke_width, ink)) => {
             let content = content_rect(body, stroke_width, ink);
-            let cx = content.x + content.width / 2.0;
-            let top = content.y + (content.height - layout.block_height()) / 2.0;
-            layout
-                .lines
-                .iter()
-                .enumerate()
-                .map(|(i, l)| (l.as_str(), cx, top + i as f64 * lh, true))
-                .collect()
+            (
+                align_anchor(content.x, content.width, align),
+                content.y + (content.height - layout.block_height()) / 2.0,
+            )
         }
-        None => layout
-            .lines
-            .iter()
-            .enumerate()
-            .map(|(i, l)| (l.as_str(), bounds.x, bounds.y + i as f64 * lh, false))
-            .collect(),
-    }
+        None => (align_anchor(bounds.x, bounds.width, align), bounds.y),
+    };
+    layout
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.as_str(), x, top + i as f64 * lh))
+        .collect()
 }
 
 /// 不依赖平台字体的近似测量：汉字等宽 1em，拉丁字符 0.55em，行高 1.33em。
 /// 测试和 DirectWrite 失败时的兜底都用它。
-pub fn estimate_measure(text: &str, font_size: f64, wrap: Option<f64>) -> Measured {
-    let font_size = if font_size.is_finite() && font_size > 0.0 {
-        font_size
+pub fn estimate_measure(text: &str, font: Font, wrap: Option<f64>) -> Measured {
+    let font_size = if font.size.is_finite() && font.size > 0.0 {
+        font.size
     } else {
         1.0
     };
     let line_height = (font_size * 1.33).max(1.0);
+    // 粗体字形略宽（估算放宽 5%），行高不变。
+    let weight = if font.bold { 1.05 } else { 1.0 };
     let char_w = |c: char| {
         if (c as u32) >= 0x2E80 {
-            font_size
+            font_size * weight
         } else {
-            font_size * 0.55
+            font_size * 0.55 * weight
         }
     };
     let wide = |c: char| (c as u32) >= 0x2E80;
@@ -1473,7 +1507,15 @@ mod tests {
         for shape in SHAPES {
             let b = body(shape, 160.0, 60.0);
             let text = "这是一段比较长的说明文字，需要自动换行才能放进气泡里";
-            let f = fit_text(&b, 2.0, 0.0, 20.0, text, false, estimate_measure);
+            let f = fit_text(
+                &b,
+                2.0,
+                0.0,
+                Font::regular(20.0),
+                text,
+                false,
+                estimate_measure,
+            );
             assert_eq!((f.bounds.x, f.bounds.y), (100.0, 100.0), "{shape:?}");
             assert!(f.bounds.width >= 160.0 && f.bounds.height >= 60.0);
             assert!(f.layout.lines.len() > 1, "{shape:?} did not wrap");
@@ -1484,7 +1526,7 @@ mod tests {
                 "{shape:?}"
             );
             for l in &f.layout.lines {
-                let m = estimate_measure(l, 20.0, None);
+                let m = estimate_measure(l, Font::regular(20.0), None);
                 assert!(
                     m.width <= content.width + 1e-6,
                     "{shape:?} line {l} too wide"
@@ -1492,7 +1534,15 @@ mod tests {
             }
             // 文字变短不会让主体缩回去。
             let again = Body::new(f.bounds, shape, 8.0);
-            let short = fit_text(&again, 2.0, 0.0, 20.0, "短", false, estimate_measure);
+            let short = fit_text(
+                &again,
+                2.0,
+                0.0,
+                Font::regular(20.0),
+                "短",
+                false,
+                estimate_measure,
+            );
             assert_eq!(short.bounds, f.bounds);
         }
     }
@@ -1500,7 +1550,15 @@ mod tests {
     #[test]
     fn natural_framed_text_stays_on_one_line() {
         let b = Body::new(Rect::new(0.0, 0.0, 1.0, 1.0), BodyShape::Rect, 8.0);
-        let f = fit_text(&b, 2.0, 0.0, 20.0, "单行带框文字", true, estimate_measure);
+        let f = fit_text(
+            &b,
+            2.0,
+            0.0,
+            Font::regular(20.0),
+            "单行带框文字",
+            true,
+            estimate_measure,
+        );
         assert_eq!(f.layout.lines.len(), 1);
         assert!(f.bounds.width > 6.0 * 20.0);
     }
@@ -1512,10 +1570,49 @@ mod tests {
             lines: vec!["a".into(), "b".into()],
             line_height: 20.0,
         };
-        let o = line_origins(b.bounds, Some((&b, 2.0, 0.0)), &layout);
+        let o = line_origins(b.bounds, Some((&b, 2.0, 0.0)), &layout, TextAlign::Center);
         assert_eq!(o.len(), 2);
-        assert!((o[0].1 - 200.0).abs() < 1e-9 && o[0].3);
+        assert!((o[0].1 - 200.0).abs() < 1e-9);
         assert!((o[0].2 - 140.0).abs() < 1e-9 && (o[1].2 - 160.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lines_align_left_and_right_in_the_content_box() {
+        let b = body(BodyShape::Rect, 200.0, 120.0);
+        let layout = TextLayout {
+            lines: vec!["a".into(), "bb".into()],
+            line_height: 20.0,
+        };
+        let content = content_rect(&b, 2.0, 0.0);
+        let left = line_origins(b.bounds, Some((&b, 2.0, 0.0)), &layout, TextAlign::Left);
+        let right = line_origins(b.bounds, Some((&b, 2.0, 0.0)), &layout, TextAlign::Right);
+        assert!(left.iter().all(|o| (o.1 - content.x).abs() < 1e-9));
+        assert!(right
+            .iter()
+            .all(|o| (o.1 - (content.x + content.width)).abs() < 1e-9));
+        // 对齐只动水平落点，垂直位置不变。
+        assert_eq!(left[1].2, right[1].2);
+        // 纯文字在外接框里对齐。
+        let bounds = Rect::new(10.0, 20.0, 80.0, 40.0);
+        let plain = line_origins(bounds, None, &layout, TextAlign::Right);
+        assert!((plain[0].1 - 90.0).abs() < 1e-9 && plain[0].2 == 20.0);
+        let plain = line_origins(bounds, None, &layout, TextAlign::Left);
+        assert!((plain[1].1 - 10.0).abs() < 1e-9 && (plain[1].2 - 40.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bold_measures_wider_with_the_same_line_height() {
+        let regular = estimate_measure("Bold 粗体", Font::regular(20.0), None);
+        let bold = estimate_measure(
+            "Bold 粗体",
+            Font {
+                size: 20.0,
+                bold: true,
+            },
+            None,
+        );
+        assert!(bold.width > regular.width);
+        assert_eq!(bold.line_height, regular.line_height);
     }
 
     #[test]
@@ -1536,9 +1633,9 @@ mod tests {
 
     #[test]
     fn estimate_measure_wraps_cjk_per_char_and_latin_per_word() {
-        let m = estimate_measure("你好世界", 20.0, Some(45.0));
+        let m = estimate_measure("你好世界", Font::regular(20.0), Some(45.0));
         assert_eq!(m.lines, vec!["你好", "世界"]);
-        let m = estimate_measure("hello world again", 20.0, Some(70.0));
+        let m = estimate_measure("hello world again", Font::regular(20.0), Some(70.0));
         assert_eq!(m.lines.len(), 3, "{:?}", m.lines);
         assert!((m.min_width - 5.0 * 11.0).abs() < 1e-9);
     }

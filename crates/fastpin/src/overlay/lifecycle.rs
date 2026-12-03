@@ -335,6 +335,7 @@ impl OverlayView {
         self.picker.reset_for_capture(smart_selection);
         self.ann.color_open = false;
         self.ann.outline_color_open = false;
+        self.ann.text_style_open = false;
         self.long = None;
         self.long_seq = self.long_seq.wrapping_add(1);
         // 新一轮截图：上一张图的 OCR / 翻译回执不能再落到这张图上。
@@ -431,6 +432,8 @@ impl OverlayView {
         // 截图会话结束：在途的 OCR / 翻译 / 表格识别回执都必须作废，否则用户
         // 取消后仍可能弹出面板或打开编辑器。
         self.invalidate_pending_result();
+        // 本次用过的文字样式成为下次截图 / 贴图编辑的默认值（没变就不写盘）。
+        self.ann.persist_text_style();
         self.visible = false;
         // Whatever path ends the capture, the click-through and any poll task
         // must not outlive it.

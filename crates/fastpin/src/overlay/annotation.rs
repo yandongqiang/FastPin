@@ -582,9 +582,13 @@ impl AnnotationState {
     /// Writes the text defaults (size, bold, alignment, colour, outline, frame,
     /// bubble body, corner) back to the config when an editing session ends,
     /// so the next capture / pin edit starts with them. Once per session, not
-    /// per slider frame; nothing is written when they did not change.
+    /// per slider frame; nothing is written when they did not change. Only the
+    /// fields this session changed are written, so a value the settings window
+    /// saved while the editor was open is not reverted to the session's start.
     pub(crate) fn persist_text_style(&self) {
-        if let Err(e) = crate::config::save_text_style(&self.session.text_style_setting()) {
+        let current = self.session.text_style_setting();
+        let base = &self.session.text_style_base;
+        if let Err(e) = crate::config::save_text_style_edits(&current, base) {
             crate::perf::log_app(&format!("text style: 保存默认文字样式失败：{e}"));
         }
     }

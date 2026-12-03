@@ -1177,6 +1177,9 @@ pub struct Session {
     /// 气泡工具的主体形态：新建气泡用这个，与 `text_frame` 互不影响；
     /// 选中气泡时改主体也作用到这个气泡上（`styled`）。
     pub bubble_body: TextFrame,
+    /// 会话开始时的文字默认样式（已按编辑器范围规范化）。结束时只把相对它
+    /// 改过的项写回配置，期间设置窗口改的其它项不会被本会话的旧值冲掉。
+    pub text_style_base: crate::config::TextStyle,
     mosaic_block: i32,
     /// Rect or Ellipse cutout for newly drawn spotlights.
     pub spotlight_kind: SpotlightKind,
@@ -1368,6 +1371,7 @@ impl Session {
             text_attrs: TextAttrs::default(),
             text_frame: TextFrame::None,
             bubble_body: TextFrame::Rect,
+            text_style_base: crate::config::TextStyle::default(),
             mosaic_block: ann.clamped_mosaic_block(),
             spotlight_kind: SpotlightKind::default(),
             measure: default_measure(),
@@ -1377,6 +1381,7 @@ impl Session {
             press_settled: false,
         };
         session.apply_text_style(&ts);
+        session.text_style_base = session.text_style_setting();
         session
     }
 
@@ -1473,7 +1478,7 @@ impl Session {
         self.restyle_selected(false);
     }
 
-    /// 当前文字默认样式，写回配置用（`config::save_text_style`）。
+    /// 当前文字默认样式，写回配置用（`config::save_text_style_edits`）。
     pub fn text_style_setting(&self) -> crate::config::TextStyle {
         crate::config::TextStyle {
             font_size: self.text_font_size,
@@ -4601,6 +4606,26 @@ mod tests {
         assert_eq!(d.corner_radius, DEFAULT_CORNER_RADIUS);
         assert_eq!(d.text_attrs.color, None);
         assert_eq!(d.text_outline_color, 0xFF00_0000);
+    }
+
+    /// 会话开始时记下的基准就是规范化后的当前样式：什么都不改，结束时不会把
+    /// 任何一项当成「本会话改过」写回配置。
+    #[test]
+    fn session_text_style_base_matches_its_starting_style() {
+        let mut s = Session::new();
+        assert_eq!(s.text_style_base, s.text_style_setting());
+        s.toggle_text_bold();
+        let mut latest = crate::config::TextStyle {
+            font_size: 54.0,
+            ..s.text_style_base.clone()
+        };
+        crate::config::merge_text_style_edits(
+            &mut latest,
+            &s.text_style_setting(),
+            &s.text_style_base,
+        );
+        assert_eq!(latest.font_size, 54.0, "没改字号就不碰别处写入的字号");
+        assert_eq!(latest.bold, !s.text_style_base.bold);
     }
 
     #[test]

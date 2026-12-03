@@ -266,8 +266,8 @@ pub struct Screenshot {
     pub save_dir: Option<PathBuf>,
     pub annotation: Annotation,
     /// 文字 / 气泡工具的默认样式（字号、粗体、对齐、文字颜色、轮廓、边框、
-    /// 主体、圆角）。由截图 / 贴图编辑器在会话结束时写回，设置页不编辑它，
-    /// 只在重置「截图」页或全部重置时回到默认值。
+    /// 主体、圆角）。截图 / 贴图编辑器在会话结束时写回；设置「截图」页的
+    /// 「文字样式」各行也能改，落盘时逐字段合并，谁最后改的哪一项就留谁的。
     pub text_style: TextStyle,
     /// Exported-image watermark (text and/or image). Empty by default — the
     /// export composite only touches the image when this is visible.
@@ -1543,6 +1543,70 @@ pub enum BubbleBodySetting {
     Thought,
 }
 
+impl TextAlignSetting {
+    pub const ALL: [Self; 3] = [Self::Left, Self::Center, Self::Right];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "左对齐",
+            Self::Center => "居中",
+            Self::Right => "右对齐",
+        }
+    }
+}
+
+impl TextFrameSetting {
+    pub const ALL: [Self; 4] = [Self::None, Self::Rect, Self::Ellipse, Self::Diamond];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Rect => "rect",
+            Self::Ellipse => "ellipse",
+            Self::Diamond => "diamond",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "无边框",
+            Self::Rect => "矩形",
+            Self::Ellipse => "椭圆",
+            Self::Diamond => "菱形",
+        }
+    }
+}
+
+impl BubbleBodySetting {
+    pub const ALL: [Self; 4] = [Self::Rect, Self::Ellipse, Self::Diamond, Self::Thought];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Rect => "rect",
+            Self::Ellipse => "ellipse",
+            Self::Diamond => "diamond",
+            Self::Thought => "thought",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rect => "矩形",
+            Self::Ellipse => "椭圆",
+            Self::Diamond => "菱形",
+            Self::Thought => "思考（云朵）",
+        }
+    }
+}
+
 /// 文字 / 气泡工具的默认样式。颜色用十六进制字符串，文件可以手改，理由同
 /// `Annotation`；越界数值在套用到编辑器时再夹到滑块范围内。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1604,15 +1668,53 @@ pub fn text_color_string(rgb: Option<u32>) -> String {
         .unwrap_or_default()
 }
 
-/// 编辑器会话结束时写回文字默认样式：从最新配置出发，只改 `text_style`；
-/// 和磁盘上一样就不写，避免每次截图都落盘。
-pub fn save_text_style(style: &TextStyle) -> Result<()> {
+/// 编辑器会话结束时写回文字默认样式：从最新配置出发，只改 `text_style` 里
+/// 本会话相对 `base`（会话开始时的值）改过的项；和磁盘上一样就不写，避免每次
+/// 截图都落盘。
+pub fn save_text_style_edits(current: &TextStyle, base: &TextStyle) -> Result<()> {
     let mut latest = get();
-    if latest.screenshot.text_style == *style {
+    let mut merged = latest.screenshot.text_style.clone();
+    merge_text_style_edits(&mut merged, current, base);
+    if latest.screenshot.text_style == merged {
         return Ok(());
     }
-    latest.screenshot.text_style = style.clone();
+    latest.screenshot.text_style = merged;
     save(&latest)
+}
+
+/// 逐字段合并：`current` 相对会话开始时的 `base` 改过的项写进 `latest`，
+/// 没改的项保留 `latest`（可能是设置窗口在会话期间保存的新值）。
+pub fn merge_text_style_edits(latest: &mut TextStyle, current: &TextStyle, base: &TextStyle) {
+    fn take<T: Clone + PartialEq>(dst: &mut T, cur: &T, base: &T) {
+        if cur != base {
+            *dst = cur.clone();
+        }
+    }
+    take(&mut latest.font_size, &current.font_size, &base.font_size);
+    take(&mut latest.bold, &current.bold, &base.bold);
+    take(&mut latest.align, &current.align, &base.align);
+    take(&mut latest.color, &current.color, &base.color);
+    take(
+        &mut latest.outline_width,
+        &current.outline_width,
+        &base.outline_width,
+    );
+    take(
+        &mut latest.outline_color,
+        &current.outline_color,
+        &base.outline_color,
+    );
+    take(&mut latest.frame, &current.frame, &base.frame);
+    take(
+        &mut latest.bubble_body,
+        &current.bubble_body,
+        &base.bubble_body,
+    );
+    take(
+        &mut latest.corner_radius,
+        &current.corner_radius,
+        &base.corner_radius,
+    );
 }
 
 /// Where a watermark sits on the exported image (9-grid).
@@ -3522,6 +3624,55 @@ mod tests {
         let s = parse(r##"{ "runAsAdmin": true, "screenshot": { "textStyle": 7 } }"##);
         assert!(s.run_as_admin);
         assert_eq!(s.screenshot.text_style, TextStyle::default());
+    }
+
+    /// 设置页下拉用的 id 必须和 serde 落盘的字符串一致，否则下拉显示的选项
+    /// 和文件里的值对不上。
+    /// 编辑器只写自己改过的项：会话期间设置窗口保存的字号不被会话开始时的
+    /// 旧字号冲掉；两边都改的同一项以编辑器（后结束的一方）为准。
+    #[test]
+    fn editor_text_style_writes_only_fields_the_session_changed() {
+        let base = TextStyle::default();
+        let mut current = base.clone();
+        current.bold = true;
+        current.color = "#FF0000".into();
+
+        let mut latest = base.clone();
+        latest.font_size = 42.0; // 设置窗口在会话期间改的
+        latest.color = "#3B82F6".into();
+        merge_text_style_edits(&mut latest, &current, &base);
+        assert_eq!(latest.font_size, 42.0);
+        assert!(latest.bold);
+        assert_eq!(latest.color, "#FF0000");
+        assert_eq!(latest.align, base.align);
+
+        // 什么都没改：latest 原样保留。
+        let mut untouched = latest.clone();
+        merge_text_style_edits(&mut untouched, &base, &base);
+        assert_eq!(untouched, latest);
+    }
+
+    #[test]
+    fn text_style_enum_ids_match_their_serde_names() {
+        fn serde_name<T: Serialize>(v: T) -> String {
+            serde_json::to_value(v)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+        for a in TextAlignSetting::ALL {
+            assert_eq!(a.id(), serde_name(a));
+            assert!(!a.label().is_empty());
+        }
+        for f in TextFrameSetting::ALL {
+            assert_eq!(f.id(), serde_name(f));
+            assert!(!f.label().is_empty());
+        }
+        for b in BubbleBodySetting::ALL {
+            assert_eq!(b.id(), serde_name(b));
+            assert!(!b.label().is_empty());
+        }
     }
 
     /// 给一个叶子值找几个可能被严格反序列化接受、且和原值不同的替换值。

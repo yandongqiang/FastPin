@@ -220,8 +220,41 @@ fn settings_persist_merge(
     if force {
         // 全局重置才会动 split：此时必须落默认配置，平时保留切图窗口的最新值。
         screenshot.split = s.split.clone();
-        // 文字默认样式同理：平时由截图 / 贴图编辑器写，本窗口的开窗快照是旧值。
-        screenshot.text_style = s.text_style.clone();
+    }
+    // 文字默认样式由本页「文字样式」分组和截图 / 贴图编辑器两处写：逐字段
+    // 合并，本页改过的项用快照，没改过的项保留编辑器写入的最新值；全局重置
+    // 整份取快照（默认值）。单页重置由下面的 force_page 覆盖。
+    {
+        let (dst, ts, tb) = (&mut screenshot.text_style, &s.text_style, &b.text_style);
+        keep_edited(&mut dst.font_size, &ts.font_size, &tb.font_size, force);
+        keep_edited(&mut dst.bold, &ts.bold, &tb.bold, force);
+        keep_edited(&mut dst.align, &ts.align, &tb.align, force);
+        keep_edited(&mut dst.color, &ts.color, &tb.color, force);
+        keep_edited(
+            &mut dst.outline_width,
+            &ts.outline_width,
+            &tb.outline_width,
+            force,
+        );
+        keep_edited(
+            &mut dst.outline_color,
+            &ts.outline_color,
+            &tb.outline_color,
+            force,
+        );
+        keep_edited(&mut dst.frame, &ts.frame, &tb.frame, force);
+        keep_edited(
+            &mut dst.bubble_body,
+            &ts.bubble_body,
+            &tb.bubble_body,
+            force,
+        );
+        keep_edited(
+            &mut dst.corner_radius,
+            &ts.corner_radius,
+            &tb.corner_radius,
+            force,
+        );
     }
     merged.screenshot = screenshot;
     keep_edited(
@@ -261,6 +294,12 @@ impl SettingsView {
         );
         let saved = match crate::config::save(&merged) {
             Ok(()) => {
+                // 文字样式里本页没改的项取的是编辑器写入的最新值：同步回快照与
+                // 输入框，页面显示的就是刚落盘的值，下次比较也以它为基线。
+                if self.settings.screenshot.text_style != merged.screenshot.text_style {
+                    self.settings.screenshot.text_style = merged.screenshot.text_style.clone();
+                    self.sync_text_style_inputs(cx);
+                }
                 // 保存成功才前移基线并撤销重置强制：失败时保留现场，下次
                 // 重试仍应把重置的默认值写下去。force_page 同样只在成功时清除。
                 self.baseline = self.settings.clone();
@@ -376,6 +415,7 @@ impl SettingsView {
             .update(cx, |input, cx| {
                 input.set_text(border.selection_border_color.clone(), cx)
             });
+        self.sync_text_style_inputs(cx);
         self.translate.http_warn_confirm = false;
     }
 
@@ -813,5 +853,57 @@ mod tests {
         latest.screenshot.collage.spacing = 5;
         let second = settings_persist_merge(&latest, &snapshot2, &advanced, false, None);
         assert_eq!(second.screenshot.collage.spacing, 0);
+    }
+
+    /// 文字样式两处写：编辑器在开窗期间写回的项，本页没改就保留编辑器的值；
+    /// 本页改过的项用本页的值，哪怕编辑器写过同一项。
+    #[test]
+    fn persist_merge_text_style_keeps_editor_values_per_field() {
+        let baseline = Settings::default();
+        let mut latest = baseline.clone();
+        // 编辑器结束一次截图：字号、对齐、颜色写回。
+        latest.screenshot.text_style.font_size = 42.0;
+        latest.screenshot.text_style.align = crate::config::TextAlignSetting::Right;
+        latest.screenshot.text_style.color = "#3B82F6".into();
+        // 设置页随后只改了粗体和颜色。
+        let mut snapshot = baseline.clone();
+        snapshot.screenshot.text_style.bold = true;
+        snapshot.screenshot.text_style.color = "#FF0000".into();
+
+        let merged = settings_persist_merge(&latest, &snapshot, &baseline, false, None);
+        let ts = &merged.screenshot.text_style;
+        assert_eq!(ts.font_size, 42.0, "编辑器写的字号不能被开窗快照冲掉");
+        assert_eq!(ts.align, crate::config::TextAlignSetting::Right);
+        assert!(ts.bold, "本页改的粗体要落盘");
+        assert_eq!(ts.color, "#FF0000", "同一项两边都改时以本页这次修改为准");
+        assert_eq!(
+            ts.corner_radius,
+            crate::config::TextStyle::default().corner_radius
+        );
+    }
+
+    /// 全局重置与「截图」页重置都把文字样式整份带回默认，编辑器写过的值也不留。
+    #[test]
+    fn resets_bring_text_style_back_to_defaults_over_editor_values() {
+        let defaults = Settings::default();
+        let mut latest = defaults.clone();
+        latest.screenshot.text_style.font_size = 54.0;
+        latest.screenshot.text_style.bold = true;
+        latest.screenshot.text_style.frame = crate::config::TextFrameSetting::Ellipse;
+
+        let all = settings_persist_merge(&latest, &defaults, &defaults, true, None);
+        assert_eq!(all.screenshot.text_style, defaults.screenshot.text_style);
+
+        // 单页重置：开窗快照恰好就是默认值，差异判断看不出来，靠 force_page。
+        let mut snapshot = defaults.clone();
+        assert!(model::reset_page(&mut snapshot, Page::Screenshot));
+        let page =
+            settings_persist_merge(&latest, &snapshot, &defaults, false, Some(Page::Screenshot));
+        assert_eq!(page.screenshot.text_style, defaults.screenshot.text_style);
+
+        // 别的页重置不碰文字样式。
+        let other =
+            settings_persist_merge(&latest, &defaults, &defaults, false, Some(Page::Output));
+        assert_eq!(other.screenshot.text_style, latest.screenshot.text_style);
     }
 }

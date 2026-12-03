@@ -1,5 +1,6 @@
 //! 截屏页：开关、工具栏自定义、线宽/马赛克/自动滚动选项、记录来源，以及页面渲染。从 settings/mod.rs 原样搬出（S6）。
 
+use super::text_style::TextStyleState;
 use super::*;
 
 /// Screenshot page state: selection-border inputs and the toolbar customise panel.
@@ -9,6 +10,8 @@ pub(super) struct ScreenshotState {
     pub(super) selection_border_color: Entity<TextInput>,
     /// 「自定义工具栏」按钮是否展开下方的勾选面板。
     pub(super) customize_panel_open: bool,
+    /// 「文字样式」分组的输入框。
+    pub(super) text: TextStyleState,
 }
 
 impl ScreenshotState {
@@ -51,10 +54,13 @@ impl ScreenshotState {
                 }
             });
 
+        let text = TextStyleState::new(settings, cx, subscriptions);
+
         Self {
             selection_border_width,
             selection_border_color,
             customize_panel_open: false,
+            text,
         }
     }
 }
@@ -686,8 +692,10 @@ impl SettingsView {
                 show_info_bar,
                 show_shortcut_hints,
             ]))
+            .child(widgets::group_header("文字样式"))
+            .child(widgets::rows(self.text_style_rows(cx)))
             .child(widgets::hint(
-                "工具栏与标注默认值在下一次截图时生效；自动滚动的间隔与步长在下一次长截图时生效。",
+                "工具栏与标注默认值在下一次截图时生效；文字样式在下一次截图或贴图编辑时生效，编辑器里改过的样式也会记到这里；自动滚动的间隔与步长在下一次长截图时生效。",
             ))
     }
 

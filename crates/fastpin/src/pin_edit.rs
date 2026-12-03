@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::geom::Rect;
 use crate::overlay::annotate::{
-    self, MaskCache, MosaicCache, SwatchesModel, TextDraft, ToolbarModel,
+    self, MaskCache, MosaicCache, SpotlightDimCache, SwatchesModel, TextDraft, ToolbarModel,
 };
 use crate::overlay::composite::apply_annotations;
 use crate::overlay::editor::{Element, Session, TextFrame, Tool};
@@ -32,15 +32,21 @@ use crate::overlay::{theme, toolbar};
 use crate::pin::{self, TileSnapshot};
 use crate::pin_snap::{compose, crop, layout, tile_dest, IRect, TileImage};
 
-/// The pin toolbar: the overlay's drawing tools without export, OCR or
-/// translation. Hidden items from settings apply here too.
+/// The pin toolbar: every annotation tool of the capture overlay
+/// (`toolbar::PHASE1_ITEMS`, same order), without the capture-only actions
+/// (`PIN_EXCLUDED`). Hidden items from settings apply here too.
 const ITEMS: &[&str] = &[
     toolbar::SELECT,
     toolbar::SHAPE,
     toolbar::ARROW_GROUP,
+    toolbar::LINE,
     toolbar::PEN,
+    toolbar::HIGHLIGHTER,
     toolbar::MOSAIC,
+    toolbar::SPOTLIGHT,
+    toolbar::ERASER,
     toolbar::TEXT,
+    toolbar::SPEECH_BUBBLE,
     toolbar::NUMBER,
     toolbar::COLOR,
     toolbar::LINE_SOLID,
@@ -51,6 +57,20 @@ const ITEMS: &[&str] = &[
     toolbar::CLEAR,
     toolbar::COMPLETE,
     toolbar::CANCEL,
+];
+
+/// Overlay toolbar items deliberately absent from the pin toolbar: they act on
+/// a live capture (recognize / translate / scan the selection, long capture,
+/// pin it, save it), not on annotations. A pin already offers copy / save /
+/// recognize from its own context menu.
+#[cfg(test)]
+const PIN_EXCLUDED: &[&str] = &[
+    toolbar::OCR,
+    toolbar::TRANSLATE,
+    toolbar::BARCODE,
+    toolbar::LONG_CAPTURE,
+    toolbar::PIN,
+    toolbar::SAVE,
 ];
 
 /// One open annotation session over a group.
@@ -75,6 +95,8 @@ pub struct GroupEdit {
     epoch: u64,
     pub mask_cache: MaskCache,
     pub mosaic_cache: MosaicCache,
+    /// Whole-group spotlight dim layer, edit space (`0,0,extent`).
+    pub spotlight_cache: SpotlightDimCache,
     toolbar: Option<WindowHandle<PinToolbar>>,
 }
 
@@ -156,6 +178,7 @@ pub(crate) fn start(cx: &mut App, group: u64, tiles: &[TileSnapshot]) {
         epoch,
         mask_cache: RefCell::new(None),
         mosaic_cache: RefCell::new(None),
+        spotlight_cache: RefCell::new(None),
         toolbar: None,
     }));
     EDITS.with(|slot| slot.borrow_mut().insert(group, edit.clone()));
@@ -368,13 +391,17 @@ pub struct PinToolbar {
 
 fn visible_items(_tool: Tool) -> Vec<&'static str> {
     let hidden = crate::config::get().screenshot.hidden_toolbar_items;
-    ITEMS
+    visible_items_from(ITEMS, &hidden)
+}
+
+fn visible_items_from(items: &[&'static str], hidden: &[String]) -> Vec<&'static str> {
+    items
         .iter()
         .copied()
         // Line style moved to the second (properties) row, same as the capture
         // overlay: it is a property of the shape, not a tool.
         .filter(|id| !toolbar::is_line_style(id))
-        .filter(|id| toolbar::is_visible(id, &hidden))
+        .filter(|id| toolbar::is_visible(id, hidden))
         .collect()
 }
 
@@ -889,6 +916,114 @@ mod tests {
         }
     }
 
+    /// The pin toolbar offers every annotation tool of the capture overlay,
+    /// in the same order; only the capture-only actions stay out.
+    #[test]
+    fn pin_toolbar_carries_every_overlay_annotation_tool() {
+        let expected: Vec<&str> = toolbar::PHASE1_ITEMS
+            .iter()
+            .copied()
+            .filter(|id| !PIN_EXCLUDED.contains(id))
+            .collect();
+        assert_eq!(ITEMS, expected.as_slice());
+        for id in [
+            toolbar::SPEECH_BUBBLE,
+            toolbar::HIGHLIGHTER,
+            toolbar::SPOTLIGHT,
+            toolbar::ERASER,
+            toolbar::LINE,
+        ] {
+            assert!(visible_items_from(ITEMS, &[]).contains(&id), "{id} missing");
+        }
+        for id in PIN_EXCLUDED {
+            assert!(
+                toolbar::PHASE1_ITEMS.contains(id),
+                "{id} is not an overlay item"
+            );
+        }
+    }
+
+    /// Every tool button on the pin toolbar actually switches the shared
+    /// session to its tool (same dispatcher as the capture overlay).
+    #[test]
+    fn every_pin_tool_button_selects_its_tool() {
+        for &id in ITEMS {
+            let mut session = Session::new();
+            let mut text = None;
+            let mut color_open = false;
+            let handled =
+                annotate::handle_common_toolbar(&mut session, &mut text, &mut color_open, id);
+            if id == toolbar::COMPLETE || id == toolbar::CANCEL {
+                assert!(!handled, "{id} is the pin's own action");
+                continue;
+            }
+            assert!(handled, "{id} not handled");
+            match id {
+                toolbar::SHAPE => assert!(session.tool.is_shape()),
+                toolbar::ARROW_GROUP => assert!(session.tool.is_arrow()),
+                toolbar::SPOTLIGHT => assert_eq!(session.tool, Tool::Spotlight),
+                _ => {
+                    if let Some(tool) = Tool::from_id(id) {
+                        assert_eq!(session.tool, tool, "{id}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A spotlight drawn on one tile dims the whole group on 完成, including
+    /// the other tile of the seam, and leaves its cutout clear.
+    #[test]
+    fn flatten_dims_the_whole_group_around_a_spotlight() {
+        let a = tile(1, 0, 200, 200, 1.0);
+        let b = tile(2, 200, 200, 200, 1.0);
+        let mut s = Session::new();
+        s.tool = Tool::Spotlight;
+        // Default cutout is a 96 px disc: entirely inside tile a.
+        s.pointer_pressed(crate::geom::Point { x: 60.0, y: 100.0 });
+        s.pointer_released();
+        assert_eq!(s.elements.len(), 1);
+        let out = flatten(&s.elements, &[a, b]);
+        assert_eq!(out.len(), 2);
+        let px = |tile: &(u64, Vec<u8>, u32, u32, f32), x: u32, y: u32| {
+            let i = ((y * tile.2 + x) * 4) as usize;
+            [tile.1[i], tile.1[i + 1], tile.1[i + 2]]
+        };
+        let (ta, tb) = if out[0].0 == 1 {
+            (&out[0], &out[1])
+        } else {
+            (&out[1], &out[0])
+        };
+        assert_eq!(px(ta, 60, 100), [255, 255, 255], "cutout stays clear");
+        assert!(px(tb, 100, 100)[0] < 255, "the other tile is dimmed too");
+        assert!(px(ta, 190, 10)[0] < 255, "outside the cutout is dimmed");
+    }
+
+    /// Eraser on a pin: one press removes one element, and the following
+    /// moves of the same press (`pin::edit_drag`) remove nothing else.
+    #[test]
+    fn eraser_press_with_moves_removes_one_element_only() {
+        let mut s = Session::new();
+        for _ in 0..2 {
+            s.tool = Tool::Rect;
+            s.pointer_pressed(crate::geom::Point { x: 4.0, y: 4.0 });
+            s.pointer_moved(crate::geom::Point { x: 40.0, y: 40.0 });
+            s.pointer_released();
+        }
+        s.tool = Tool::Eraser;
+        let down = crate::geom::Point { x: 20.0, y: 20.0 };
+        s.pointer_pressed(down);
+        for dx in [1.0, 2.0, 3.0] {
+            s.resume_press(down);
+            s.pointer_moved(crate::geom::Point {
+                x: 20.0 + dx,
+                y: 20.0,
+            });
+        }
+        s.pointer_released();
+        assert_eq!(s.elements.len(), 1);
+    }
+
     #[test]
     fn flatten_lands_one_rect_on_both_tiles_of_a_seam() {
         let a = tile(1, 0, 20, 20, 1.0);
@@ -954,6 +1089,7 @@ mod tests {
             epoch: 0,
             mask_cache: RefCell::new(None),
             mosaic_cache: RefCell::new(None),
+            spotlight_cache: RefCell::new(None),
             toolbar: None,
         };
         edit.session.tool = crate::overlay::editor::Tool::Rect;

@@ -1104,6 +1104,9 @@ pub struct Session {
     moving: bool,
     /// 按下的是已经选中的文字元素：松开时没拖动就重新编辑它。
     reedit: Option<u64>,
+    /// 按住鼠标期间手势已被撤销 / 重做 / 清空 / 切工具收尾：直到真正松开
+    /// 前，宿主不得用 `resume_press` 在按下点重新开始一次手势。
+    press_settled: bool,
 }
 
 /// 一次文字输入：目标元素 + 开始前的快照（新建的文字没有快照）。
@@ -1270,6 +1273,7 @@ impl Session {
             editing: None,
             moving: false,
             reedit: None,
+            press_settled: false,
         }
     }
 
@@ -1459,9 +1463,19 @@ impl Session {
         id
     }
 
+    /// 宿主在拖动中发现会话没有处于按住状态时调用（例如按下发生在别的
+    /// 阶段）：在按下点补一次按下。手势已被撤销 / 切工具等收尾时什么都不做，
+    /// 否则会在按下点凭空开始新的移动、草稿或擦除。
+    pub fn resume_press(&mut self, down: Point) {
+        if !self.dragging && !self.press_settled {
+            let _ = self.pointer_pressed(down);
+        }
+    }
+
     pub fn pointer_pressed(&mut self, pt: Point) -> PressKind {
         self.press = pt;
         self.dragging = true;
+        self.press_settled = false;
         self.move_dx = 0.0;
         self.move_dy = 0.0;
         self.moving = false;
@@ -1522,21 +1536,10 @@ impl Session {
             return PressKind::RequestText;
         }
         if self.tool == Tool::Eraser {
-            self.dragging = false;
-            // Remove the topmost element under the pointer, matching the
-            // select tool's hit order. No hit is a no-op click.
-            if let Some((id, el)) = self
-                .elements
-                .iter()
-                .rev()
-                .find(|e| e.hit_test(pt))
-                .map(|e| (e.id, e.clone()))
-            {
-                crate::perf::log_diag(&format!("erase element id={id}"));
-                self.selected_id = None;
-                self.history
-                    .execute(&mut self.elements, Command::Remove { id, el });
-            }
+            // 按住期间保持 dragging，直到松开。以前这里立即结束手势，宿主的
+            // 拖动路径每收到一次移动就在按下点「补按」一次，把按下点下面
+            // 叠着的元素一个接一个全擦掉（截图与贴图两个宿主都会）。
+            self.erase_at(pt);
             return PressKind::Capture;
         }
         self.selected_id = None;
@@ -1551,8 +1554,29 @@ impl Session {
         PressKind::Capture
     }
 
+    /// Removes the topmost element under `pt`, matching the select tool's hit
+    /// order. No hit is a no-op.
+    fn erase_at(&mut self, pt: Point) {
+        if let Some((id, el)) = self
+            .elements
+            .iter()
+            .rev()
+            .find(|e| e.hit_test(pt))
+            .map(|e| (e.id, e.clone()))
+        {
+            crate::perf::log_diag(&format!("erase element id={id}"));
+            self.selected_id = None;
+            self.history
+                .execute(&mut self.elements, Command::Remove { id, el });
+        }
+    }
+
     pub fn pointer_moved(&mut self, pt: Point) {
         if !self.dragging {
+            return;
+        }
+        // 橡皮擦是单击擦除：按住拖动不再擦别的（也不会落到下面的分支）。
+        if self.tool == Tool::Eraser && self.draft.is_none() && !self.moving {
             return;
         }
         if let Some(drag) = self.bubble_drag {
@@ -1599,6 +1623,7 @@ impl Session {
     pub fn pointer_released(&mut self) -> PressKind {
         if !self.dragging {
             crate::perf::log_diag("pointer_released: ignored, not dragging");
+            self.press_settled = false;
             return PressKind::Capture;
         }
         self.dragging = false;
@@ -1909,10 +1934,19 @@ impl Session {
             // 收尾不是一次「单击」：不要因此进入文字再编辑。
             self.reedit = None;
             self.pointer_released();
+            self.press_settled = true;
+        } else if self.dragging && self.tool == Tool::Eraser && self.draft.is_none() {
+            // 擦除拖动：已擦掉的各自有撤销记录，这里只停止继续擦。
+            self.dragging = false;
+            self.press_settled = true;
         }
     }
 
     pub fn cancel_draft(&mut self) {
+        if self.dragging {
+            // 按住鼠标时切工具：在真正松开前不要用新工具在按下点补按。
+            self.press_settled = true;
+        }
         self.settle_pointer_gesture();
         self.draft = None;
         self.dragging = false;
@@ -3786,6 +3820,101 @@ mod tests {
         assert!(s.undo());
         assert_eq!(s.elements[0].bounds, original);
         assert_eq!(s.elements[0].id, id);
+    }
+
+    /// What both hosts do on every move while the button is held (see
+    /// `overlay::on_move` / `pin::edit_drag`).
+    fn host_drag(s: &mut Session, down: Point, to: Point) {
+        if s.tool != Tool::Select && s.tool != Tool::Text {
+            s.resume_press(down);
+            s.pointer_moved(to);
+        } else if s.is_dragging() && s.selected_id.is_some() {
+            s.pointer_moved(to);
+        }
+    }
+
+    #[test]
+    fn eraser_held_while_moving_removes_only_the_topmost_element() {
+        let mut s = Session::new();
+        drag_rect(&mut s);
+        drag_rect(&mut s);
+        drag_rect(&mut s);
+        assert_eq!(s.elements.len(), 3);
+        s.tool = Tool::Eraser;
+        let down = pt(30.0, 30.0);
+        s.pointer_pressed(down);
+        // 手抖几下再松开：以前每次移动都会在按下点补按，把叠着的三个全擦掉。
+        for dx in [1.0, 2.0, 1.0, 3.0] {
+            host_drag(&mut s, down, pt(30.0 + dx, 30.0));
+        }
+        s.pointer_released();
+        assert_eq!(s.elements.len(), 2);
+        assert!(s.undo());
+        assert_eq!(s.elements.len(), 3);
+    }
+
+    #[test]
+    fn tool_switch_mid_move_does_not_start_a_new_draft_on_the_next_move() {
+        let mut s = Session::new();
+        drag_rect(&mut s);
+        let original = s.elements[0].bounds;
+        s.tool = Tool::Select;
+        let down = pt(10.0, 30.0);
+        s.pointer_pressed(down);
+        host_drag(&mut s, down, pt(40.0, 30.0));
+        // 按住时从工具栏 / 快捷键切到矩形工具，鼠标继续拖。
+        s.cancel_draft();
+        s.tool = Tool::Rect;
+        host_drag(&mut s, down, pt(90.0, 90.0));
+        s.pointer_released();
+        assert_eq!(
+            s.elements.len(),
+            1,
+            "no rect drawn from the old press point"
+        );
+        assert_eq!(s.elements[0].bounds.x, original.x + 30.0);
+        // 下一次真正的按下照常画矩形。
+        s.pointer_pressed(pt(100.0, 100.0));
+        host_drag(&mut s, pt(100.0, 100.0), pt(150.0, 150.0));
+        s.pointer_released();
+        assert_eq!(s.elements.len(), 2);
+    }
+
+    #[test]
+    fn undo_mid_bubble_tool_move_does_not_restart_the_move_from_the_press() {
+        let mut s = Session::new();
+        drag_bubble(&mut s, pt(10.0, 10.0), pt(110.0, 60.0));
+        let original = s.elements[0].bounds;
+        // 气泡工具按在已有气泡上：整体移动。
+        let down = pt(original.x + 20.0, original.y + 15.0);
+        s.pointer_pressed(down);
+        host_drag(&mut s, down, pt(down.x + 30.0, down.y));
+        assert!(s.undo());
+        assert_eq!(s.elements[0].bounds, original);
+        // 撤销后鼠标还按着继续拖：不能从按下点重新开始一次移动。
+        host_drag(&mut s, down, pt(down.x + 60.0, down.y + 10.0));
+        s.pointer_released();
+        assert_eq!(s.elements[0].bounds, original);
+    }
+
+    #[test]
+    fn undo_while_eraser_held_stops_erasing() {
+        let mut s = Session::new();
+        drag_rect(&mut s);
+        drag_rect(&mut s);
+        s.tool = Tool::Eraser;
+        let down = pt(30.0, 30.0);
+        s.pointer_pressed(down);
+        assert_eq!(s.elements.len(), 1);
+        assert!(s.undo());
+        assert_eq!(s.elements.len(), 2);
+        host_drag(&mut s, down, pt(31.0, 30.0));
+        s.pointer_released();
+        assert_eq!(
+            s.elements.len(),
+            2,
+            "the undone erase is not redone by the held press"
+        );
     }
 
     #[test]

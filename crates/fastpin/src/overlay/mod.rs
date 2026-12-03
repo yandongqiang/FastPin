@@ -2329,9 +2329,7 @@ impl OverlayView {
             }
         } else if self.down && self.phase == Phase::Active {
             if self.editor.tool != Tool::Select && self.editor.tool != Tool::Text {
-                if !self.editor.is_dragging() {
-                    let _ = self.editor.pointer_pressed(self.down_pt);
-                }
+                self.editor.resume_press(self.down_pt);
                 self.editor.pointer_moved(self.mouse);
                 return;
             }

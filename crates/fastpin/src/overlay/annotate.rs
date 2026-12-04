@@ -22,9 +22,9 @@ use gpui::{
 use crate::geom::{Point, Rect};
 use crate::overlay::composite::{element_coverage, spotlight_dim_mask, CoverageRun, ElementRuns};
 use crate::overlay::editor::{
-    badge_font_size, element_text_argb, spotlight_dim_argb, tail_handles, text_placement,
-    ArrowEnds, ArrowHead, BadgeStyle, Element, LineStyle, PressKind, Session, Shape, SpotlightKind,
-    TextAlign, TextFrame, Tool, TEXT_FONT_SIZE,
+    add_tail_handle, badge_font_size, element_text_argb, spotlight_dim_argb, tail_handles,
+    text_placement, ArrowEnds, ArrowHead, BadgeStyle, Element, LineStyle, PressKind, Session,
+    Shape, SpotlightKind, TextAlign, TextFrame, Tool, TEXT_FONT_SIZE,
 };
 use crate::overlay::{text_raster, theme, toolbar};
 
@@ -566,7 +566,7 @@ pub fn prop_cells(tool: Tool, frame: TextFrame) -> Vec<toolbar::PropCell> {
         );
         cells.extend(TextFrame::TEXT.map(|f| Btn(f.id())));
     } else if tool == Tool::SpeechBubble {
-        // 对话气泡：描边/填充/线宽/线型 + 四种主体（矩形/椭圆/菱形/思考），尾巴可拖。
+        // 对话气泡：描边/填充/线宽/线型 + 四种主体（矩形/椭圆/菱形/思考），尾巴可拖、可加、可删。
         // 只影响之后新建的气泡，已有气泡的形状不变。
         cells.push(Btn(toolbar::PROP_TEXT_STYLE));
         cells.push(Btn(toolbar::PROP_STROKE));
@@ -1228,6 +1228,8 @@ pub fn spotlight_dim_runs(
 
 /// Paints the mosaic tiles and every non-text element. Text is a GPUI div in
 /// the host's element tree (`text_layer`); the CPU composite handles export.
+/// The last argument is the selected element (only bubbles get handles) and
+/// the host's visible area that places the bubble's "+" handle.
 pub fn paint_marks(
     window: &mut Window,
     marks: &[Element],
@@ -1235,7 +1237,7 @@ pub fn paint_marks(
     mosaic: &MosaicTiles,
     offset: Point,
     scale: f32,
-    selected: Option<u64>,
+    (selected, view): (Option<u64>, Option<Rect>),
 ) {
     for (r, color) in &mosaic.tiles {
         window.paint_quad(fill(rect_to_bounds_at(*r, offset, scale), rgb(*color)));
@@ -1269,13 +1271,20 @@ pub fn paint_marks(
         }
     }
     if let Some(el) = selected.and_then(|id| marks.iter().find(|e| e.id == id)) {
-        paint_selection(window, el, offset, scale);
+        paint_selection(window, el, offset, scale, view);
     }
 }
 
-/// 选中元素的指示：外接框细线 + （气泡）尾巴尖端 / 基部控制点。
+/// 选中元素的指示：外接框细线 + （气泡）每条尾巴的尖端 / 基部控制点和
+/// 「加尾巴」控制点（位置由 `view` 决定，见 `bubble::add_tail_anchor`）。
 /// 和 Snow Shot 一样，控制点只在选中单个气泡时出现。
-fn paint_selection(window: &mut Window, el: &Element, offset: Point, scale: f32) {
+fn paint_selection(
+    window: &mut Window,
+    el: &Element,
+    offset: Point,
+    scale: f32,
+    view: Option<Rect>,
+) {
     let line = 1.0_f32;
     let b = rect_to_bounds_at(el.bounds, offset, scale);
     let pad = px(2.0);
@@ -1323,6 +1332,67 @@ fn paint_selection(window: &mut Window, el: &Element, offset: Point, scale: f32)
             },
             theme::accent(),
         ));
+    }
+    // 「加尾巴」控制点：默认在主体底边中点下方，下方放不下时在顶边上方；
+    // 一条细引线连到主体最近的那条边，圆点里一个「+」。
+    if let Some(p) = add_tail_handle(el, view) {
+        let c = point(
+            px((p.x - offset.x) as f32 / scale),
+            px((p.y - offset.y) as f32 / scale),
+        );
+        if super::bubble::add_tail_above(el.bounds, p) {
+            let bottom = b.origin.y - pad;
+            if c.y + px(6.0) < bottom {
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(c.x - px(0.5), c.y + px(6.0)),
+                        size: size(px(1.0), bottom - c.y - px(6.0)),
+                    },
+                    accent,
+                ));
+            }
+        } else {
+            let top = b.origin.y + b.size.height + pad;
+            if c.y - px(6.0) > top {
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(c.x - px(0.5), top),
+                        size: size(px(1.0), c.y - px(6.0) - top),
+                    },
+                    accent,
+                ));
+            }
+        }
+        let r = 6.0_f32;
+        window.paint_quad(
+            fill(
+                Bounds {
+                    origin: point(c.x - px(r + 1.0), c.y - px(r + 1.0)),
+                    size: size(px(r * 2.0 + 2.0), px(r * 2.0 + 2.0)),
+                },
+                white(),
+            )
+            .corner_radii(px(r + 1.0)),
+        );
+        window.paint_quad(
+            fill(
+                Bounds {
+                    origin: point(c.x - px(r), c.y - px(r)),
+                    size: size(px(r * 2.0), px(r * 2.0)),
+                },
+                theme::accent(),
+            )
+            .corner_radii(px(r)),
+        );
+        for (w, h) in [(7.0_f32, 1.5_f32), (1.5, 7.0)] {
+            window.paint_quad(fill(
+                Bounds {
+                    origin: point(c.x - px(w / 2.0), c.y - px(h / 2.0)),
+                    size: size(px(w), px(h)),
+                },
+                white(),
+            ));
+        }
     }
 }
 

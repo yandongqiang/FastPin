@@ -81,7 +81,13 @@ pub fn apply_annotations(
                 // The body moves with `bounds`, but text_frame_coverage reads
                 // tail points directly. Translate them too or the exported
                 // tail stays in full-screen coordinates (usually clipped).
-                Shape::Text { tail: Some(t), .. } => t.move_by(-origin_x, -origin_y),
+                Shape::Text {
+                    tails: Some(tails), ..
+                } => {
+                    for t in tails {
+                        t.move_by(-origin_x, -origin_y);
+                    }
+                }
                 _ => {}
             }
             local
@@ -2242,7 +2248,7 @@ mod tests {
                 text: "FastPin".to_string(),
                 font_size: 20.0,
                 frame: TextFrame::None,
-                tail: None,
+                tails: None,
                 corner_radius: crate::overlay::editor::DEFAULT_CORNER_RADIUS,
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
@@ -2370,7 +2376,7 @@ mod tests {
                 text: "diamond".to_string(),
                 font_size: 20.0,
                 frame: TextFrame::Diamond,
-                tail: None,
+                tails: None,
                 corner_radius: crate::overlay::editor::DEFAULT_CORNER_RADIUS,
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
@@ -2387,8 +2393,10 @@ mod tests {
 
         // 菱形主体的气泡同样画三角尾巴：尾巴尖端在主体外，覆盖像素应增加。
         let mut bubble = el.clone();
-        if let Shape::Text { tail, .. } = &mut bubble.shape {
-            *tail = Some(crate::overlay::editor::BubbleTail::default_for(el.bounds));
+        if let Shape::Text { tails, .. } = &mut bubble.shape {
+            *tails = Some(vec![crate::overlay::editor::BubbleTail::default_for(
+                el.bounds,
+            )]);
         }
         let with_tail = element_mask(&bubble).expect("diamond bubble coverage");
         assert!(
@@ -2434,7 +2442,7 @@ mod tests {
                 text: "rounded".to_string(),
                 font_size: 20.0,
                 frame: TextFrame::Rect,
-                tail: None,
+                tails: None,
                 corner_radius: 10.0,
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
@@ -2698,7 +2706,7 @@ mod tests {
                 text: String::new(),
                 font_size: 16.0,
                 frame: TextFrame::Rect,
-                tail: Some(tail),
+                tails: Some(vec![tail]),
                 corner_radius: 0.0,
                 outline_width: 0.0,
                 outline_color: 0,
@@ -2751,8 +2759,8 @@ mod tests {
         for shape in [BodyShape::Rect, BodyShape::Ellipse, BodyShape::Diamond] {
             let body = Body::new(bounds, shape, 0.0);
             let t = BubbleTail::default_for(bounds);
-            let g = geometry(&body, Some(&t), 2.0);
-            let [b1, b2] = g.bases.expect("visible tail");
+            let g = geometry(&body, &[t], 2.0);
+            let [b1, b2] = g.bases[0].expect("visible tail");
             let outline = body.outline();
             let n = outline.len();
             let near = |p: Point| {

@@ -184,11 +184,11 @@ impl BadgeStyle {
 /// 文字标注的主体形状，复用元素的 `stroke` / `stroke_width` / `line_style` /
 /// `stroke_enabled` / `fill`，与图形工具的样式保持一致。
 ///
-/// 「是不是气泡」不由这里决定，而由 `Shape::Text::tail` 是否为 `Some` 决定
+/// 「是不是气泡」不由这里决定，而由 `Shape::Text::tails` 是否为 `Some` 决定
 /// （见 `text_is_bubble`）：
-/// - 文字工具：`None` / `Rect` / `Ellipse` / `Diamond`，`tail` 恒为 `None`；
-/// - 气泡工具：`Rect` / `Ellipse` / `Diamond` / `ThoughtBubble`，`tail` 恒为
-///   `Some`。`ThoughtBubble`（云朵主体）配圆点尾巴，其余主体配三角尾巴。
+/// - 文字工具：`None` / `Rect` / `Ellipse` / `Diamond`，`tails` 恒为 `None`；
+/// - 气泡工具：`Rect` / `Ellipse` / `Diamond` / `ThoughtBubble`，`tails` 恒为
+///   `Some`（可以有 0 到多条尾巴）。`ThoughtBubble`（云朵主体）配圆点尾巴，其余主体配三角尾巴。
 ///
 /// 以前还有一个 `SpeechBubble` 变体，和「`Rect` + 尾巴」是同一种东西的两种
 /// 存法，判断逻辑因此散落各处；现已删除，矩形对话气泡只有一种表示。
@@ -265,10 +265,11 @@ impl TextFrame {
     }
 }
 
-/// 文字元素是不是气泡：带尾巴且有主体。`frame == None` 却带尾巴的数据不该
-/// 出现；万一出现也按纯文字处理，不画尾巴、不露手柄。
-pub fn text_is_bubble(frame: TextFrame, tail: Option<&BubbleTail>) -> bool {
-    tail.is_some() && frame != TextFrame::None
+/// 文字元素是不是气泡：是气泡工具画的（`tails` 为 `Some`，尾巴可以全删光）
+/// 且有主体。`frame == None` 却是气泡的数据不该出现；万一出现也按纯文字
+/// 处理，不画尾巴、不露手柄。
+pub fn text_is_bubble(frame: TextFrame, tails: Option<&Vec<BubbleTail>>) -> bool {
+    tails.is_some() && frame != TextFrame::None
 }
 
 /// 文字的实际绘制颜色。带框且开了填充时，填充色和描边色是同一个颜色
@@ -422,11 +423,26 @@ pub fn text_body(el: &Element) -> Option<Body> {
     }
 }
 
-/// 元素上真正参与绘制的尾巴：只有气泡（有主体）才有。
+/// 第一条可见尾巴（测试用）。
+#[cfg(test)]
 pub fn visible_tail(el: &Element) -> Option<&BubbleTail> {
+    visible_tails(el).first()
+}
+
+/// 元素是不是气泡（选中时有尾巴控制点和「加尾巴」控制点）。
+pub fn is_bubble(el: &Element) -> bool {
+    matches!(&el.shape, Shape::Text { frame, tails, .. } if text_is_bubble(*frame, tails.as_ref()))
+}
+
+/// 元素上真正参与绘制的尾巴：只有气泡（有主体）才有，非气泡为空。
+pub fn visible_tails(el: &Element) -> &[BubbleTail] {
     match &el.shape {
-        Shape::Text { frame, tail, .. } if text_is_bubble(*frame, tail.as_ref()) => tail.as_ref(),
-        _ => None,
+        Shape::Text {
+            frame,
+            tails: Some(tails),
+            ..
+        } if *frame != TextFrame::None => tails,
+        _ => &[],
     }
 }
 
@@ -438,7 +454,7 @@ pub fn text_geometry(el: &Element) -> Option<bubble::Geometry> {
     } else {
         0.0
     };
-    Some(bubble::geometry(&body, visible_tail(el), width))
+    Some(bubble::geometry(&body, visible_tails(el), width))
 }
 
 /// 文字的一行：内容、锚点 x、顶边 y。x 的含义随 `align`：左对齐是行左边，
@@ -561,8 +577,9 @@ pub enum Shape {
         font_size: f64,
         /// 文字框边框：纯文字 / 矩形 / 椭圆 / 菱形 / 对话 / 思考。样式见 `Element` 字段。
         frame: TextFrame,
-        /// 气泡尾巴；带尾巴的矩形/椭圆/菱形气泡形状也走这里，其他边框为 None。
-        tail: Option<BubbleTail>,
+        /// 气泡尾巴：气泡为 `Some`（0 到多条，后加的画在上面），文字工具的
+        /// 纯文字 / 带框文字为 `None`。
+        tails: Option<Vec<BubbleTail>>,
         /// 矩形/对话气泡主体的圆角半径，image px；0 为直角。
         corner_radius: f64,
         /// 文字轮廓宽度，image px；0 表示不画轮廓。
@@ -631,7 +648,13 @@ impl Element {
                 center.y += dy;
             }
             // 气泡尾巴随主体一起移动。
-            Shape::Text { tail: Some(t), .. } => t.move_by(dx, dy),
+            Shape::Text {
+                tails: Some(tails), ..
+            } => {
+                for t in tails {
+                    t.move_by(dx, dy);
+                }
+            }
             _ => {}
         }
     }
@@ -703,7 +726,7 @@ impl Element {
             }
             Shape::Text {
                 font_size,
-                tail,
+                tails,
                 corner_radius,
                 outline_width,
                 layout,
@@ -713,7 +736,7 @@ impl Element {
                 *corner_radius *= k;
                 *outline_width *= k;
                 layout.scaled(k);
-                if let Some(t) = tail {
+                for t in tails.iter_mut().flatten() {
                     t.scaled(k);
                 }
             }
@@ -751,10 +774,10 @@ impl Element {
                 hit_path(p, points, mosaic_brush_radius(*block_size))
             }
             // 带框文字 / 气泡：主体、尾巴、思考圆点都能抓；纯文字只看外接框。
-            // frame=None 的陈旧尾巴不参与（`visible_tail` 已过滤）。
+            // frame=None 的陈旧尾巴不参与（`visible_tails` 已过滤）。
             Shape::Text { .. } => match text_body(self) {
                 Some(body) => {
-                    self.bounds.contains(p) || bubble::hit(&body, visible_tail(self), p, 4.0)
+                    self.bounds.contains(p) || bubble::hit(&body, visible_tails(self), p, 4.0)
                 }
                 None => self.bounds.contains(p),
             },
@@ -763,39 +786,60 @@ impl Element {
     }
 }
 
-/// 尾巴控制点（尖端 / 基部）命中；返回 `None` 表示不在任何控制点上。
-/// 基部控制点取两个基部里离指针近的那个，拖动时都改同一个宽度。
-pub fn tail_drag_at(el: &Element, p: Point, tol: f64) -> Option<BubbleDrag> {
-    let t = *visible_tail(el)?;
-    let near = |q: Point| (p.x - q.x).hypot(p.y - q.y) <= tol;
-    let kind = if near(t.tip) {
-        BubbleDragKind::TailTip
-    } else if text_geometry(el)
-        .and_then(|g| g.bases)
-        .is_some_and(|[b1, b2]| near(b1) || near(b2))
-    {
-        BubbleDragKind::TailBase
-    } else {
+/// 尾巴控制点命中；返回 `None` 表示不在任何控制点上。顺序：尖端（后加的
+/// 尾巴优先）→ 基部（两个基部都改同一个宽度）→「加尾巴」控制点。
+/// 「加尾巴」时返回的 `index` 是新尾巴将要占的位置（`tails.len()`）。
+/// `view` 是宿主的可见区域（见 `bubble::add_tail_anchor`），与绘制用的同一个。
+pub fn tail_drag_at(el: &Element, p: Point, tol: f64, view: Option<Rect>) -> Option<BubbleDrag> {
+    if !is_bubble(el) {
         return None;
+    }
+    let tails = visible_tails(el);
+    let near = |q: Point| (p.x - q.x).hypot(p.y - q.y) <= tol;
+    let drag = |kind, index| {
+        Some(BubbleDrag {
+            id: el.id,
+            kind,
+            index,
+            original: tails.to_vec(),
+            deleted: false,
+        })
     };
-    Some(BubbleDrag {
-        id: el.id,
-        kind,
-        original: t,
-    })
+    if let Some(i) = tails.iter().rposition(|t| near(t.tip)) {
+        return drag(BubbleDragKind::TailTip, i);
+    }
+    let bases = text_geometry(el).map(|g| g.bases).unwrap_or_default();
+    if let Some(i) = bases
+        .iter()
+        .rposition(|b| b.is_some_and(|[b1, b2]| near(b1) || near(b2)))
+    {
+        return drag(BubbleDragKind::TailBase, i);
+    }
+    if near(bubble::add_tail_anchor(el.bounds, view)) {
+        return drag(BubbleDragKind::AddTail, tails.len());
+    }
+    None
 }
 
-/// 选中元素的控制点位置（尖端 + 两个基部，基部在尾巴藏进主体时没有）。
+/// 选中气泡的尾巴控制点位置（每条尾巴的尖端 + 两个基部；尾巴藏进主体时
+/// 没有基部）。
 pub fn tail_handles(el: &Element) -> Vec<Point> {
-    let Some(t) = visible_tail(el) else {
-        return Vec::new();
-    };
-    let mut pts = vec![t.tip];
-    if let Some([b1, b2]) = text_geometry(el).and_then(|g| g.bases) {
-        pts.push(b1);
-        pts.push(b2);
+    let tails = visible_tails(el);
+    let bases = text_geometry(el).map(|g| g.bases).unwrap_or_default();
+    let mut pts = Vec::with_capacity(tails.len() * 3);
+    for (t, b) in tails.iter().zip(bases) {
+        pts.push(t.tip);
+        if let Some([b1, b2]) = b {
+            pts.push(b1);
+            pts.push(b2);
+        }
     }
     pts
+}
+
+/// 选中气泡的「加尾巴」控制点；非气泡为 `None`。`view` 同 `tail_drag_at`。
+pub fn add_tail_handle(el: &Element, view: Option<Rect>) -> Option<Point> {
+    is_bubble(el).then(|| bubble::add_tail_anchor(el.bounds, view))
 }
 
 fn hit_path(p: Point, points: &[Point], tolerance: f64) -> bool {
@@ -859,8 +903,8 @@ enum Command {
     /// 气泡尾巴拖动：撤销/重做恢复前后两帧。
     Tail {
         id: u64,
-        before: BubbleTail,
-        after: BubbleTail,
+        before: Vec<BubbleTail>,
+        after: Vec<BubbleTail>,
     },
     /// 整个元素替换（文字提交、改已选元素的样式）。同一次滑块拖动
     /// （`gesture` 相同）里的连续替换合并成一条撤销记录；`None` 不合并。
@@ -1001,8 +1045,8 @@ fn apply(doc: &mut Vec<Element>, cmd: &Command, undo: bool) {
         Command::Tail { id, before, after } => {
             let target = if undo { before } else { after };
             if let Some(el) = doc.iter_mut().find(|e| e.id == *id) {
-                if let Shape::Text { tail: Some(t), .. } = &mut el.shape {
-                    *t = *target;
+                if let Shape::Text { tails: Some(t), .. } = &mut el.shape {
+                    t.clone_from(target);
                 }
             }
         }
@@ -1114,14 +1158,20 @@ pub enum BubbleDragKind {
     TailTip,
     /// 拖基部：改尾巴根部宽度。
     TailBase,
+    /// 按下「加尾巴」控制点：在控制点处加一条尾巴并接着拖它的尖端。
+    AddTail,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BubbleDrag {
     pub id: u64,
     pub kind: BubbleDragKind,
-    /// 拖动开始时的尾巴，用于撤销/重做。
-    pub original: BubbleTail,
+    /// 拖的是第几条尾巴（`AddTail` 时是新尾巴的位置）。
+    pub index: usize,
+    /// 拖动开始时的全部尾巴，用于撤销/重做。
+    pub original: Vec<BubbleTail>,
+    /// 这次拖动里尖端被拖进主体、尾巴已删掉：之后的移动不再生效。
+    pub deleted: bool,
 }
 
 #[derive(Debug)]
@@ -1138,6 +1188,10 @@ pub struct Session {
     move_dy: f64,
     /// 当前正在拖动的气泡尾巴控制点（与整体移动互斥）。
     pub bubble_drag: Option<BubbleDrag>,
+    /// 宿主里标注实际可见的区域（edit 坐标）：截图是选区，贴图是整组画布；
+    /// `None` 不限制。宿主每帧渲染时写入，「加尾巴」控制点据此决定放在
+    /// 主体下方还是上方，绘制和按下命中读的是同一个值。
+    pub view: Option<Rect>,
     /// Defaults for new elements, snapshotted from settings when the session
     /// starts so a mid-capture settings edit cannot change the tool under the
     /// user's hand.
@@ -1218,7 +1272,7 @@ fn default_measure() -> MeasureFn {
 /// 文字元素按当前文字重新排版：带框文字 / 气泡按 Snow Shot 的约束换行并
 /// 让主体从左上角长大（只长不缩，起点是 `base_bounds`）；纯文字外接框就是
 /// 文字本身。尖端是绝对坐标，主体长大时尾巴尖不动——除非它会被长大的主体
-/// 吞掉（见 `keep_tail_outside`）。
+/// 吞掉（见 `keep_tails_outside`）。
 pub fn refit_text(el: &mut Element, base_bounds: Rect, measure: MeasureFn) {
     let stroke = if el.stroke_enabled {
         el.stroke_width
@@ -1229,7 +1283,7 @@ pub fn refit_text(el: &mut Element, base_bounds: Rect, measure: MeasureFn) {
         text,
         font_size,
         frame,
-        tail,
+        tails,
         corner_radius,
         outline_width,
         layout,
@@ -1239,6 +1293,7 @@ pub fn refit_text(el: &mut Element, base_bounds: Rect, measure: MeasureFn) {
     else {
         return;
     };
+    let tailless = tails.is_none();
     let font = Font {
         size: *font_size,
         bold: attrs.bold,
@@ -1246,7 +1301,7 @@ pub fn refit_text(el: &mut Element, base_bounds: Rect, measure: MeasureFn) {
     // 没有尾巴的文字（纯文字、文字工具放的带框文字）外接框完全由文字决定：
     // 从左上角的 1×1 起排，字号调小 / 取消粗体 / 删字后框也跟着缩回去。
     // 拖出的气泡保持用户拖出的主体，只长不缩。
-    let base_bounds = if tail.is_none() {
+    let base_bounds = if tailless {
         Rect::new(base_bounds.x, base_bounds.y, 1.0, 1.0)
     } else {
         base_bounds
@@ -1260,7 +1315,7 @@ pub fn refit_text(el: &mut Element, base_bounds: Rect, measure: MeasureFn) {
             text,
             // 文字工具放的带框文字没有尾巴，宽度跟着文字走；拖出的气泡保持
             // 用户拖出的宽度，在里面换行。
-            tail.is_none(),
+            tailless,
             measure,
         ),
         None => bubble::fit_plain_text(
@@ -1276,53 +1331,50 @@ pub fn refit_text(el: &mut Element, base_bounds: Rect, measure: MeasureFn) {
     *layout = fitted.layout;
     let before = el.bounds;
     el.bounds = fitted.bounds;
-    keep_tail_outside(el, before);
+    keep_tails_outside(el, before);
 }
 
 /// 主体长大后尖端落进了主体（外接框或主体轮廓内）：尾巴被吞掉、画不出来。
-/// 菱形 / 云朵的内容区小，多打几行字就长得很高；此前只在新建时重放了默认
-/// 尾巴，输入和改样式时仍会吞。
+/// 菱形 / 云朵的内容区小，多打几行字就长得很高。
 ///
-/// Snow Shot 遇到这种情况直接删掉尾巴（它支持多条尾巴，还能再加）；
-/// FastPin 只有一条尾巴、也没有「加尾巴」入口，所以改为把尖端跟着主体的
-/// 增长按比例推出去：主体从左上角长大，尖端在原外接框里的相对位置决定它
-/// 分到多少增量（在右下方外侧的尖端整份平移，左上方的不动）。推出去仍被
-/// 吞（尖端原本就在主体内部）时退回默认尾巴。没被吞的尖端一律不动。
-fn keep_tail_outside(el: &mut Element, before: Rect) {
+/// 打字 / 改样式引起的长大不是用户的手势，所以不像 Snow Shot 那样直接删：
+/// 把尖端跟着主体的增长按比例推出去——主体从左上角长大，尖端在原外接框里
+/// 的相对位置决定它分到多少增量（在右下方外侧的尖端整份平移，左上方的
+/// 不动）。没被吞的尖端一律不动。推完仍落在主体轮廓里（或者改主体形状 /
+/// 圆角让尖端落进了主体）的尾巴才删掉（Snow Shot `remove_swallowed_tails`）；
+/// 用户可以再从「加尾巴」控制点加回来。
+fn keep_tails_outside(el: &mut Element, before: Rect) {
     let after = el.bounds;
-    if after == before {
-        return;
-    }
     let Some(body) = text_body(el) else {
         return;
     };
-    let Shape::Text { tail: Some(t), .. } = &mut el.shape else {
+    let Shape::Text {
+        tails: Some(tails), ..
+    } = &mut el.shape
+    else {
         return;
     };
-    let swallowed = |p: Point| rect_contains_open(after, p) || body.contains(p);
-    if !swallowed(t.tip) {
-        return;
-    }
-    let share = |p: f64, start: f64, len: f64| {
-        if len > 0.0 {
-            ((p - start) / len).clamp(0.0, 1.0)
-        } else {
-            1.0
+    if after != before {
+        let swallowed = |p: Point| rect_contains_open(after, p) || body.contains(p);
+        let share = |p: f64, start: f64, len: f64| {
+            if len > 0.0 {
+                ((p - start) / len).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        };
+        for t in tails.iter_mut().filter(|t| swallowed(t.tip)) {
+            t.tip = Point {
+                x: t.tip.x
+                    + (after.x - before.x)
+                    + (after.width - before.width) * share(t.tip.x, before.x, before.width),
+                y: t.tip.y
+                    + (after.y - before.y)
+                    + (after.height - before.height) * share(t.tip.y, before.y, before.height),
+            };
         }
-    };
-    let tip = Point {
-        x: t.tip.x
-            + (after.x - before.x)
-            + (after.width - before.width) * share(t.tip.x, before.x, before.width),
-        y: t.tip.y
-            + (after.y - before.y)
-            + (after.height - before.height) * share(t.tip.y, before.y, before.height),
-    };
-    *t = if swallowed(tip) {
-        BubbleTail::default_for(after)
-    } else {
-        BubbleTail { tip, ..*t }
-    };
+    }
+    tails.retain(|t| !bubble::swallows(&body, t.tip));
 }
 
 /// 点严格在矩形内部（边上不算）。
@@ -1353,6 +1405,7 @@ impl Session {
             move_dx: 0.0,
             move_dy: 0.0,
             bubble_drag: None,
+            view: None,
             stroke: ann.stroke_argb(),
             line_style: LineStyle::Solid,
             shape_open: false,
@@ -1566,7 +1619,7 @@ impl Session {
         after.fill = self.fill_argb();
         if let Shape::Text {
             frame,
-            tail,
+            tails,
             corner_radius,
             outline_width,
             outline_color,
@@ -1577,7 +1630,7 @@ impl Session {
         {
             *font_size = self.text_font_size;
             *attrs = self.text_attrs;
-            if tail.is_some() {
+            if tails.is_some() {
                 if self.bubble_body.is_bubble_body() {
                     *frame = self.bubble_body;
                 }
@@ -1603,7 +1656,7 @@ impl Session {
         };
         let Shape::Text {
             frame,
-            tail,
+            tails,
             corner_radius,
             outline_width,
             outline_color,
@@ -1625,7 +1678,7 @@ impl Session {
         self.corner_radius = *corner_radius;
         self.text_outline_width = *outline_width;
         self.text_outline_color = *outline_color;
-        if tail.is_some() && frame.is_bubble_body() {
+        if tails.is_some() && frame.is_bubble_body() {
             self.bubble_body = *frame;
         } else if frame.is_text_frame() {
             self.text_frame = *frame;
@@ -1666,13 +1719,34 @@ impl Session {
         self.bubble_drag = None;
         if matches!(self.tool, Tool::Select | Tool::SpeechBubble) {
             // 尾巴控制点只在选中的气泡上出现，优先于整体移动。
+            let view = self.view;
             if let Some(drag) = self
                 .selected_id
                 .and_then(|id| self.elements.iter().find(|e| e.id == id))
-                .and_then(|e| tail_drag_at(e, pt, 8.0))
+                .and_then(|e| tail_drag_at(e, pt, 8.0, view))
             {
+                crate::perf::log_diag(&format!(
+                    "pointer_pressed bubble tail {:?} #{}",
+                    drag.kind, drag.index
+                ));
+                if drag.kind == BubbleDragKind::AddTail {
+                    // 像 Snow Shot 一样：按下就在控制点处加一条尾巴，接着拖它的
+                    // 尖端；只单击不拖也会留下这条尾巴（控制点在下方时朝下，被挪到上方
+                    // 时朝上；一条撤销）。
+                    if let Some(el) = self.elements.iter_mut().find(|e| e.id == drag.id) {
+                        let bounds = el.bounds;
+                        if let Shape::Text {
+                            tails: Some(tails), ..
+                        } = &mut el.shape
+                        {
+                            tails.push(bubble::new_tail_at(
+                                bounds,
+                                bubble::add_tail_anchor(bounds, view),
+                            ));
+                        }
+                    }
+                }
                 self.bubble_drag = Some(drag);
-                crate::perf::log_diag(&format!("pointer_pressed bubble tail {:?}", drag.kind));
                 return PressKind::Capture;
             }
             // 气泡工具只抓气泡（点空白处照常拖出新气泡）；选择工具抓任何元素。
@@ -1681,7 +1755,7 @@ impl Session {
                 .elements
                 .iter()
                 .rev()
-                .find(|e| e.hit_test(pt) && (!bubble_tool || visible_tail(e).is_some()))
+                .find(|e| e.hit_test(pt) && (!bubble_tool || is_bubble(e)))
                 .map(|e| (e.id, matches!(e.shape, Shape::Text { .. })));
             if let Some((id, is_text)) = hit {
                 if is_text && self.selected_id == Some(id) {
@@ -1762,20 +1836,35 @@ impl Session {
         if self.tool == Tool::Eraser && self.draft.is_none() && !self.moving {
             return;
         }
-        if let Some(drag) = self.bubble_drag {
+        if let Some(drag) = self.bubble_drag.as_mut() {
+            if drag.deleted {
+                return;
+            }
             if let Some(el) = self.elements.iter_mut().find(|e| e.id == drag.id) {
                 let body = text_body(el);
-                if let (Some(body), Shape::Text { tail: Some(t), .. }) = (body, &mut el.shape) {
-                    match drag.kind {
-                        // 尖端拖进主体里就不跟（Snow Shot 会把被吞掉的尾巴删掉，
-                        // 这里保留上一个有效位置，避免尾巴“消失”）。
-                        BubbleDragKind::TailTip => {
-                            if !body.contains(pt) {
-                                t.tip = pt;
+                if let (
+                    Some(body),
+                    Shape::Text {
+                        tails: Some(tails), ..
+                    },
+                ) = (body, &mut el.shape)
+                {
+                    if drag.index < tails.len() {
+                        match drag.kind {
+                            // 尖端拖进主体：删掉这条尾巴（Snow Shot 同款），这次
+                            // 拖动剩下的移动不再生效；松开时记一条撤销。
+                            BubbleDragKind::TailTip | BubbleDragKind::AddTail => {
+                                if bubble::swallows(&body, pt) {
+                                    tails.remove(drag.index);
+                                    drag.deleted = true;
+                                } else {
+                                    tails[drag.index].tip = pt;
+                                }
                             }
-                        }
-                        BubbleDragKind::TailBase => {
-                            t.base_width = bubble::base_width_from_point(&body, t, pt);
+                            BubbleDragKind::TailBase => {
+                                let t = &mut tails[drag.index];
+                                t.base_width = bubble::base_width_from_point(&body, t, pt);
+                            }
                         }
                     }
                 }
@@ -1810,21 +1899,22 @@ impl Session {
             return PressKind::Capture;
         }
         self.dragging = false;
-        // 气泡尾巴拖动不进入整体移动撤销，只记录尾巴前后两帧。
+        // 气泡尾巴拖动（加 / 拖 / 删）不进入整体移动撤销，只记录全部尾巴的
+        // 前后两帧：一次手势一条撤销。
         if let Some(drag) = self.bubble_drag.take() {
             let current = self
                 .elements
                 .iter()
                 .find(|e| e.id == drag.id)
                 .and_then(|e| match &e.shape {
-                    Shape::Text { tail: Some(t), .. } => Some(*t),
+                    Shape::Text { tails: Some(t), .. } => Some(t.clone()),
                     _ => None,
                 });
             if let Some(after) = current {
                 if after != drag.original {
                     if let Some(el) = self.elements.iter_mut().find(|e| e.id == drag.id) {
-                        if let Shape::Text { tail: Some(t), .. } = &mut el.shape {
-                            *t = drag.original;
+                        if let Shape::Text { tails: Some(t), .. } = &mut el.shape {
+                            t.clone_from(&drag.original);
                         }
                     }
                     self.history.execute(
@@ -1879,8 +1969,8 @@ impl Session {
                     // 区小的主体会把尖端吞进主体里。
                     let base = draft.bounds;
                     refit_text(&mut draft, base, self.measure);
-                    if let Shape::Text { tail: Some(t), .. } = &mut draft.shape {
-                        *t = BubbleTail::default_for(draft.bounds);
+                    if let Shape::Text { tails: Some(t), .. } = &mut draft.shape {
+                        *t = vec![BubbleTail::default_for(draft.bounds)];
                     }
                 }
                 let id = draft.id;
@@ -1948,7 +2038,7 @@ impl Session {
                 text: String::new(),
                 font_size: self.text_font_size,
                 frame,
-                tail: None,
+                tails: None,
                 corner_radius: self.corner_radius,
                 outline_width: self.text_outline_width,
                 outline_color: self.text_outline_color,
@@ -2204,7 +2294,7 @@ impl Session {
                 text: String::new(),
                 font_size: self.text_font_size,
                 frame: self.bubble_body,
-                tail: Some(BubbleTail::default_for(bounds)),
+                tails: Some(vec![BubbleTail::default_for(bounds)]),
                 corner_radius: self.corner_radius,
                 outline_width: self.text_outline_width,
                 outline_color: self.text_outline_color,
@@ -2334,8 +2424,8 @@ fn update_draft(draft: &mut Element, start: Point, current: Point) {
     }
     // 主体范围变化时重算尾巴默认落点；气泡都带尾巴，不依赖 frame 是不是
     // 传统的对话/思考两种。已手动拖动的尾巴在 pointer_released 后再调。
-    if let Shape::Text { tail: Some(t), .. } = &mut draft.shape {
-        *t = BubbleTail::default_for(draft.bounds);
+    if let Shape::Text { tails: Some(t), .. } = &mut draft.shape {
+        *t = vec![BubbleTail::default_for(draft.bounds)];
     }
 }
 
@@ -2804,7 +2894,7 @@ mod tests {
                 text: "hi".to_string(),
                 font_size: 20.0,
                 frame: TextFrame::Rect,
-                tail: Some(tail),
+                tails: Some(vec![tail]),
                 corner_radius: DEFAULT_CORNER_RADIUS,
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
@@ -2817,18 +2907,18 @@ mod tests {
             arrow_head: ArrowHead::Filled,
         };
         assert_eq!(
-            tail_drag_at(&el, tail.tip, 4.0).unwrap().kind,
+            tail_drag_at(&el, tail.tip, 4.0, None).unwrap().kind,
             BubbleDragKind::TailTip
         );
         let handles = tail_handles(&el);
         assert_eq!(handles.len(), 3, "tip + two bases");
         for base in &handles[1..] {
             assert_eq!(
-                tail_drag_at(&el, *base, 4.0).unwrap().kind,
+                tail_drag_at(&el, *base, 4.0, None).unwrap().kind,
                 BubbleDragKind::TailBase
             );
         }
-        assert!(tail_drag_at(&el, pt(500.0, 500.0), 4.0).is_none());
+        assert!(tail_drag_at(&el, pt(500.0, 500.0), 4.0, None).is_none());
     }
 
     #[test]
@@ -2847,7 +2937,7 @@ mod tests {
                 text: "hi".to_string(),
                 font_size: 20.0,
                 frame: TextFrame::Rect,
-                tail: Some(tail),
+                tails: Some(vec![tail]),
                 corner_radius: DEFAULT_CORNER_RADIUS,
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
@@ -2865,14 +2955,18 @@ mod tests {
         s.pointer_moved(pt(tail.tip.x + 50.0, tail.tip.y + 20.0));
         s.pointer_released();
         let moved = match &s.elements[0].shape {
-            Shape::Text { tail: Some(t), .. } => t.tip,
+            Shape::Text {
+                tails: Some(ts), ..
+            } if ts.len() == 1 => ts[0].tip,
             _ => pt(0.0, 0.0),
         };
         assert_eq!(moved, pt(tail.tip.x + 50.0, tail.tip.y + 20.0));
 
         assert!(s.undo());
         let restored = match &s.elements[0].shape {
-            Shape::Text { tail: Some(t), .. } => t.tip,
+            Shape::Text {
+                tails: Some(ts), ..
+            } if ts.len() == 1 => ts[0].tip,
             _ => pt(0.0, 0.0),
         };
         assert_eq!(restored, tail.tip);
@@ -3569,9 +3663,10 @@ mod tests {
         match &el.shape {
             Shape::Text {
                 frame,
-                tail: Some(t),
+                tails: Some(ts),
                 ..
-            } => {
+            } if ts.len() == 1 => {
+                let t = &ts[0];
                 assert_eq!(*frame, TextFrame::Diamond);
                 // 默认尾巴从主体下方伸出，尖端在主体外。
                 assert!(t.tip.y > el.bounds.y + el.bounds.height);
@@ -3589,9 +3684,10 @@ mod tests {
         match &thought.shape {
             Shape::Text {
                 frame,
-                tail: Some(t),
+                tails: Some(ts),
                 ..
-            } => {
+            } if ts.len() == 1 => {
+                let t = &ts[0];
                 assert_eq!(*frame, TextFrame::ThoughtBubble);
                 assert!(t.tip.y > thought.bounds.y + thought.bounds.height);
                 // 思考气泡画圆点轨迹，不画三角。
@@ -3623,7 +3719,7 @@ mod tests {
                 text: "hi".to_string(),
                 font_size: TEXT_FONT_SIZE,
                 frame: TextFrame::Diamond,
-                tail: Some(tail),
+                tails: Some(vec![tail]),
                 corner_radius: DEFAULT_CORNER_RADIUS,
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
@@ -3635,15 +3731,15 @@ mod tests {
             arrow_ends: ArrowEnds::End,
             arrow_head: ArrowHead::Filled,
         };
-        let drag = tail_drag_at(&el, tail.tip, 8.0).expect("tip handle");
+        let drag = tail_drag_at(&el, tail.tip, 8.0, None).expect("tip handle");
         assert_eq!(drag.id, el.id);
         assert_eq!(drag.kind, BubbleDragKind::TailTip);
-        assert_eq!(drag.original, tail);
+        assert_eq!(drag.original, vec![tail]);
         let handles = tail_handles(&el);
         assert_eq!(handles.len(), 3);
         for base in &handles[1..] {
             assert_eq!(
-                tail_drag_at(&el, *base, 8.0).map(|d| d.kind),
+                tail_drag_at(&el, *base, 8.0, None).map(|d| d.kind),
                 Some(BubbleDragKind::TailBase)
             );
         }
@@ -3663,7 +3759,7 @@ mod tests {
                 text: "hi".to_string(),
                 font_size: TEXT_FONT_SIZE,
                 frame,
-                tail: Some(tail),
+                tails: Some(vec![tail]),
                 corner_radius: DEFAULT_CORNER_RADIUS,
                 outline_width: 0.0,
                 outline_color: 0xFF00_0000,
@@ -3676,13 +3772,13 @@ mod tests {
             arrow_head: ArrowHead::Filled,
         };
         let stale = make(TextFrame::None);
-        assert!(tail_drag_at(&stale, tail.tip, 8.0).is_none());
+        assert!(tail_drag_at(&stale, tail.tip, 8.0, None).is_none());
         assert!(tail_handles(&stale).is_empty());
         assert!(!stale.hit_test(tail.tip));
         // Rect/Ellipse/Diamond bubble bodies legitimately carry tails.
         let framed = make(TextFrame::Diamond);
         assert_eq!(
-            tail_drag_at(&framed, tail.tip, 8.0).map(|d| d.kind),
+            tail_drag_at(&framed, tail.tip, 8.0, None).map(|d| d.kind),
             Some(BubbleDragKind::TailTip)
         );
         assert!(framed.hit_test(tail.tip));
@@ -3728,7 +3824,7 @@ mod tests {
                 text: "hi".to_string(),
                 font_size: TEXT_FONT_SIZE,
                 frame: TextFrame::Rect,
-                tail: None,
+                tails: None,
                 corner_radius: 8.0,
                 outline_width: 3.0,
                 outline_color: 0xFF00_0000,
@@ -3778,8 +3874,10 @@ mod tests {
             s.text_frame = frame;
             s.add_text(pt(10.0, 10.0), "hi");
             match &s.elements.last().expect("text added").shape {
-                Shape::Text { frame: f, tail, .. } => {
-                    assert!(tail.is_none(), "{frame:?}");
+                Shape::Text {
+                    frame: f, tails, ..
+                } => {
+                    assert!(tails.is_none(), "{frame:?}");
                     assert!(f.is_text_frame(), "{frame:?} -> {f:?}");
                 }
                 other => panic!("expected text, got {other:?}"),
@@ -3942,7 +4040,10 @@ mod tests {
         s.pointer_released();
         s.selected_id = Some(id);
         s.pointer_pressed(tip);
-        assert_eq!(s.bubble_drag.map(|d| d.kind), Some(BubbleDragKind::TailTip));
+        assert_eq!(
+            s.bubble_drag.as_ref().map(|d| d.kind),
+            Some(BubbleDragKind::TailTip)
+        );
         s.pointer_released();
     }
 
@@ -3954,7 +4055,7 @@ mod tests {
         s.selected_id = Some(id);
         let el = s.elements[0].clone();
         let before = *visible_tail(&el).unwrap();
-        let [b1, b2] = text_geometry(&el).unwrap().bases.unwrap();
+        let [b1, b2] = text_geometry(&el).unwrap().bases[0].unwrap();
         // 把基部沿底边往外拉：宽度变大。
         let outward = if b1.x < b2.x {
             pt(b1.x - 20.0, b1.y)
@@ -3963,7 +4064,7 @@ mod tests {
         };
         s.pointer_pressed(b1);
         assert_eq!(
-            s.bubble_drag.map(|d| d.kind),
+            s.bubble_drag.as_ref().map(|d| d.kind),
             Some(BubbleDragKind::TailBase)
         );
         s.pointer_moved(outward);
@@ -4143,17 +4244,266 @@ mod tests {
         assert_eq!(s.elements.len(), 1);
     }
 
+    fn tails_of(el: &Element) -> Vec<BubbleTail> {
+        visible_tails(el).to_vec()
+    }
+
     #[test]
-    fn tip_dragged_into_the_body_is_ignored() {
+    fn tip_dragged_into_the_body_deletes_the_tail_and_undo_restores_it() {
         let mut s = Session::new();
         let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(110.0, 60.0));
         s.tool = Tool::Select;
         s.selected_id = Some(id);
-        let tip = visible_tail(&s.elements[0]).unwrap().tip;
+        let before = tails_of(&s.elements[0]);
+        let undo_depth = s.history.undo.len();
+        let tip = before[0].tip;
+        s.pointer_pressed(tip);
+        s.pointer_moved(pt(60.0, 35.0));
+        // 删掉之后同一次拖动再拖出主体也不会复活。
+        s.pointer_moved(pt(200.0, 200.0));
+        s.pointer_released();
+        assert!(tails_of(&s.elements[0]).is_empty());
+        assert!(
+            is_bubble(&s.elements[0]),
+            "a tailless bubble is still a bubble"
+        );
+        assert_eq!(s.history.undo.len(), undo_depth + 1, "one undo step");
+        assert!(s.undo());
+        assert_eq!(tails_of(&s.elements[0]), before);
+        assert!(s.redo());
+        assert!(tails_of(&s.elements[0]).is_empty());
+    }
+
+    #[test]
+    fn add_tail_handle_adds_and_drags_a_new_tail_in_one_undo_step() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(170.0, 90.0));
+        s.tool = Tool::Select;
+        s.selected_id = Some(id);
+        let before = tails_of(&s.elements[0]);
+        let undo_depth = s.history.undo.len();
+        let add = add_tail_handle(&s.elements[0], None).expect("bubble shows the add handle");
+        assert_eq!(add, bubble::add_tail_anchor(s.elements[0].bounds, None));
+        s.pointer_pressed(add);
+        assert_eq!(
+            s.bubble_drag.as_ref().map(|d| (d.kind, d.index)),
+            Some((BubbleDragKind::AddTail, 1))
+        );
+        s.pointer_moved(pt(260.0, 140.0));
+        s.pointer_released();
+        let after = tails_of(&s.elements[0]);
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0], before[0], "existing tail untouched");
+        assert_eq!(after[1].tip, pt(260.0, 140.0));
+        assert_eq!(s.history.undo.len(), undo_depth + 1);
+        assert!(s.undo());
+        assert_eq!(tails_of(&s.elements[0]), before);
+        // 两条尾巴都画出来：两个基部对都在。
+        assert!(s.redo());
+        let g = text_geometry(&s.elements[0]).unwrap();
+        assert_eq!(g.bases.len(), 2);
+        assert!(g.bases.iter().all(|b| b.is_some()));
+        assert_eq!(tail_handles(&s.elements[0]).len(), 6);
+    }
+
+    #[test]
+    fn clicking_add_tail_without_dragging_leaves_a_downward_tail() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(170.0, 90.0));
+        s.tool = Tool::SpeechBubble;
+        s.selected_id = Some(id);
+        let add = add_tail_handle(&s.elements[0], None).unwrap();
+        s.pointer_pressed(add);
+        s.pointer_released();
+        let tails = tails_of(&s.elements[0]);
+        assert_eq!(tails.len(), 2);
+        assert_eq!(tails[1].tip, add);
+        assert!(tails[1].tip.y > s.elements[0].bounds.y + s.elements[0].bounds.height);
+    }
+
+    #[test]
+    fn clicking_add_tail_placed_above_leaves_an_upward_tail() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 60.0), pt(170.0, 140.0));
+        s.tool = Tool::SpeechBubble;
+        s.selected_id = Some(id);
+        // The visible area ends just below the body: no room for "+" below.
+        let b = s.elements[0].bounds;
+        let view = Rect::new(0.0, 0.0, 400.0, b.y + b.height + 12.0);
+        s.view = Some(view);
+        let add = add_tail_handle(&s.elements[0], s.view).unwrap();
+        assert_eq!(add, bubble::add_tail_anchor(b, Some(view)));
+        assert!(add.y < b.y, "placed above the body");
+        // Hit-testing uses the same position: the old below spot is not "+".
+        let below = bubble::add_tail_anchor(b, None);
+        assert_ne!(
+            tail_drag_at(&s.elements[0], below, 8.0, s.view).map(|d| d.kind),
+            Some(BubbleDragKind::AddTail)
+        );
+        assert_eq!(
+            tail_drag_at(&s.elements[0], add, 8.0, s.view).map(|d| d.kind),
+            Some(BubbleDragKind::AddTail)
+        );
+        let undo_depth = s.history.undo.len();
+        s.pointer_pressed(add);
+        s.pointer_released();
+        let tails = tails_of(&s.elements[0]);
+        assert_eq!(tails.len(), 2);
+        assert_eq!(tails[1].tip, add);
+        assert!(
+            tails[1].tip.y < s.elements[0].bounds.y,
+            "new tail points up"
+        );
+        assert_eq!(s.history.undo.len(), undo_depth + 1);
+    }
+
+    #[test]
+    fn add_tail_handle_above_can_be_dragged() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 60.0), pt(170.0, 140.0));
+        s.tool = Tool::Select;
+        s.selected_id = Some(id);
+        let b = s.elements[0].bounds;
+        s.view = Some(Rect::new(0.0, 0.0, 400.0, b.y + b.height + 12.0));
+        let add = add_tail_handle(&s.elements[0], s.view).unwrap();
+        s.pointer_pressed(add);
+        s.pointer_moved(pt(300.0, 10.0));
+        s.pointer_released();
+        let tails = tails_of(&s.elements[0]);
+        assert_eq!(tails.len(), 2);
+        assert_eq!(tails[1].tip, pt(300.0, 10.0));
+    }
+
+    #[test]
+    fn a_tailless_bubble_can_get_a_tail_back() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(110.0, 60.0));
+        s.tool = Tool::Select;
+        s.selected_id = Some(id);
+        let tip = tails_of(&s.elements[0])[0].tip;
         s.pointer_pressed(tip);
         s.pointer_moved(pt(60.0, 35.0));
         s.pointer_released();
-        assert_eq!(visible_tail(&s.elements[0]).unwrap().tip, tip);
+        assert!(tails_of(&s.elements[0]).is_empty());
+        let add = add_tail_handle(&s.elements[0], None).unwrap();
+        s.pointer_pressed(add);
+        s.pointer_moved(pt(150.0, 120.0));
+        s.pointer_released();
+        assert_eq!(tails_of(&s.elements[0]).len(), 1);
+        // 拖进主体的新尾巴同样被删，且这次手势什么都不留下。
+        let depth = s.history.undo.len();
+        let add = add_tail_handle(&s.elements[0], None).unwrap();
+        s.pointer_pressed(add);
+        s.pointer_moved(pt(60.0, 35.0));
+        s.pointer_released();
+        assert_eq!(tails_of(&s.elements[0]).len(), 1);
+        assert_eq!(s.history.undo.len(), depth, "add + delete is a no-op");
+    }
+
+    #[test]
+    fn tail_handles_prefer_tips_then_bases_then_add() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(170.0, 90.0));
+        s.tool = Tool::Select;
+        s.selected_id = Some(id);
+        // 第二条尾巴的尖端正好放在「加尾巴」控制点上：按下抓尖端，不再加。
+        let add = add_tail_handle(&s.elements[0], None).unwrap();
+        s.pointer_pressed(add);
+        s.pointer_released();
+        let el = s.elements[0].clone();
+        let drag = tail_drag_at(&el, add, 8.0, None).unwrap();
+        assert_eq!((drag.kind, drag.index), (BubbleDragKind::TailTip, 1));
+        let g = text_geometry(&el).unwrap();
+        let [b1, _] = g.bases[0].unwrap();
+        let drag = tail_drag_at(&el, b1, 8.0, None).unwrap();
+        assert_eq!((drag.kind, drag.index), (BubbleDragKind::TailBase, 0));
+        // 纯文字没有任何尾巴控制点。
+        s.tool = Tool::Text;
+        s.add_text(pt(300.0, 300.0), "hi");
+        let text = s.elements.last().unwrap();
+        assert!(add_tail_handle(text, None).is_none());
+        assert!(
+            tail_drag_at(text, bubble::add_tail_anchor(text.bounds, None), 8.0, None).is_none()
+        );
+    }
+
+    #[test]
+    fn growth_pushes_every_swallowed_tail_out() {
+        let mut s = Session::new();
+        s.bubble_body = TextFrame::Diamond;
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(90.0, 50.0));
+        s.tool = Tool::Select;
+        s.selected_id = Some(id);
+        let add = add_tail_handle(&s.elements[0], None).unwrap();
+        s.pointer_pressed(add);
+        s.pointer_moved(pt(add.x + 30.0, add.y + 4.0));
+        s.pointer_released();
+        assert_eq!(tails_of(&s.elements[0]).len(), 2);
+        assert!(s.start_text_edit(id));
+        s.update_text(id, "a\nb\nc\nd\ne\nf");
+        assert_eq!(tails_of(&s.elements[0]).len(), 2, "growth keeps both tails");
+        assert_tail_outside(&s.elements[0]);
+        let body = text_body(&s.elements[0]).unwrap();
+        for t in tails_of(&s.elements[0]) {
+            assert!(!body.contains(t.tip));
+        }
+    }
+
+    #[test]
+    fn shape_change_that_swallows_a_tip_removes_only_that_tail() {
+        let bounds = Rect::new(0.0, 0.0, 120.0, 80.0);
+        let mut el = Element {
+            id: 1,
+            bounds,
+            stroke: 0xFF00_0000,
+            stroke_width: 2.0,
+            line_style: LineStyle::Solid,
+            shape: Shape::Text {
+                text: String::new(),
+                font_size: TEXT_FONT_SIZE,
+                frame: TextFrame::Rect,
+                tails: Some(vec![
+                    BubbleTail::default_for(bounds),
+                    // 落在外接框角上、矩形主体里：改成矩形主体时被吞。
+                    BubbleTail {
+                        tip: pt(4.0, 4.0),
+                        base_width: 16.0,
+                    },
+                ]),
+                corner_radius: 0.0,
+                outline_width: 0.0,
+                outline_color: 0xFF00_0000,
+                layout: Default::default(),
+                attrs: Default::default(),
+            },
+            stroke_enabled: true,
+            fill: None,
+            arrow_ends: ArrowEnds::End,
+            arrow_head: ArrowHead::Filled,
+        };
+        refit_text(&mut el, bounds, default_measure());
+        let tails = tails_of(&el);
+        assert_eq!(tails.len(), 1);
+        assert_eq!(tails[0], BubbleTail::default_for(bounds));
+    }
+
+    #[test]
+    fn pin_scaling_keeps_every_tail() {
+        let mut s = Session::new();
+        let id = drag_bubble(&mut s, pt(10.0, 10.0), pt(170.0, 90.0));
+        s.tool = Tool::Select;
+        s.selected_id = Some(id);
+        let add = add_tail_handle(&s.elements[0], None).unwrap();
+        s.pointer_pressed(add);
+        s.pointer_released();
+        let el = &s.elements[0];
+        let scaled = el.scaled(2.0);
+        let a = tails_of(el);
+        let b = tails_of(&scaled);
+        assert_eq!(b.len(), 2);
+        for (a, b) in a.iter().zip(&b) {
+            assert_eq!(b.tip, pt(a.tip.x * 2.0, a.tip.y * 2.0));
+        }
     }
 
     #[test]

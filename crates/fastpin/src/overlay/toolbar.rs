@@ -30,7 +30,8 @@ pub const LINE_DASHED: &str = "lineDashed";
 pub const LINE_CLOUD: &str = "lineCloud";
 pub const PEN: &str = "pen";
 pub const TEXT: &str = "text";
-/// SnowShot 对话气泡：拖出主体 → 输入文字 → 尾巴可拖。
+/// SnowShot 对话气泡：拖出主体 → 输入文字 → 尾巴可拖、可加（选中后底部的 +）、
+/// 尖端拖进主体即删。
 pub const SPEECH_BUBBLE: &str = "speechBubble";
 pub const MOSAIC: &str = "mosaic";
 pub const NUMBER: &str = "number";
@@ -537,7 +538,7 @@ pub fn label(id: &str) -> &'static str {
         SPOTLIGHT_CIRCLE => "圆形",
         ERASER => "橡皮擦",
         TEXT => "文字",
-        SPEECH_BUBBLE => "对话气泡",
+        SPEECH_BUBBLE => "对话气泡（选中后拖底部的 + 加尾巴，尾巴尖拖进气泡删除）",
         NUMBER => "序号",
         COLOR => "颜色",
         LINE_SOLID => "实线",

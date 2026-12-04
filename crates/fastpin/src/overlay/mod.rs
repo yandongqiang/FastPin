@@ -170,6 +170,10 @@ impl Render for OverlayView {
         let phase = self.phase;
         let start = self.start;
         let has_sel = self.has_sel;
+        // Annotations are clipped to the selection, so that is where the
+        // bubble "+" handle must stay visible (`bubble::add_tail_anchor`); the
+        // next press hit-tests against the same rect.
+        self.ann.session.view = shown;
         // The shared preview pipeline (`AnnotationState::preview`): spotlight
         // dims the shown selection, mosaic reads back the frozen capture.
         let cap = self.cap.as_ref();

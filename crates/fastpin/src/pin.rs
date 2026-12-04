@@ -1972,6 +1972,10 @@ impl PinView {
         self.magnifier_pos = None;
         if self.editing() {
             if let Some(pt) = self.edit_point(window, event.position) {
+                // 旋转时按住 Shift 吸附 15°（会话在移动时读）。
+                if let Some(edit) = pin_edit::edit_for_group(self.group()) {
+                    edit.borrow_mut().ann.session.shift = event.modifiers.shift;
+                }
                 self.edit_drag(pt, cx);
             }
             return;

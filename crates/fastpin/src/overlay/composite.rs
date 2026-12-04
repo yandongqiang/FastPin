@@ -337,6 +337,9 @@ pub fn element_coverage(el: &Element) -> ElementCoverage {
     // stroke is forced solid, so a stale dash/cloud choice from a previous
     // shape can never leak into a pen stroke or an arrow.
     match &el.shape {
+        // 旋转过的矩形 / 椭圆：把同一条轮廓绕外框中心转过去再光栅化，填充
+        // 用转过的多边形扇形三角剖分。角度为 0 走下面原来的分支，逐字节不变。
+        Shape::Rect | Shape::Ellipse if el.rotation != 0.0 => rotated_box_coverage(el),
         Shape::Rect => ElementCoverage {
             fill: el.fill.and_then(|_| rect_fill_mask(el.bounds)),
             stroke: el
@@ -409,6 +412,33 @@ pub fn element_coverage(el: &Element) -> ElementCoverage {
         // Mosaic smudges pixels, and a badge is a disc + numeral drawn directly.
         Shape::Mosaic { .. } | Shape::Badge { .. } => ElementCoverage::default(),
     }
+}
+
+/// 有角度的矩形 / 椭圆：轮廓点（与不旋转时同一组：矩形 4 角闭合、椭圆
+/// 96 段）绕外框中心转 `el.rotation`，描边照常走 `styled_mask`（虚线 /
+/// 云朵线跟着轮廓走），填充是转过的凸多边形从中心扇形剖分。
+fn rotated_box_coverage(el: &Element) -> ElementCoverage {
+    let c = crate::overlay::editor::rotation_center(el);
+    let ring: Vec<Point> = match el.shape {
+        Shape::Ellipse => ellipse_ring(el.bounds, 96),
+        _ => rect_outline_points(el.bounds).to_vec(),
+    }
+    .into_iter()
+    .map(|p| crate::overlay::editor::rotate_point(p, c, el.rotation))
+    .collect();
+    let fill = el.fill.and_then(|_| {
+        // 环首尾相同（闭合）：扇形剖分时去掉重复的最后一个点。
+        let open = match (ring.first(), ring.last()) {
+            (Some(a), Some(b)) if ring.len() > 1 && a == b => &ring[..ring.len() - 1],
+            _ => &ring[..],
+        };
+        star_fill_mask(open, c)
+    });
+    let stroke = el
+        .stroke_enabled
+        .then(|| styled_mask(&ring, el.stroke_width, el.line_style, true))
+        .flatten();
+    ElementCoverage { fill, stroke }
 }
 
 /// 文字框 / 气泡的边框与填充 coverage。几何来自 `bubble::geometry`（端口自
@@ -1668,6 +1698,36 @@ mod tests {
             stroke_width: 3.0,
             line_style: Default::default(),
             shape: Shape::Rect,
+            rotation: 0.0,
+        }
+    }
+
+    #[test]
+    fn rotated_rect_coverage_follows_the_rotated_box() {
+        let mut el = rect_el(Rect::new(50.0, 90.0, 100.0, 20.0));
+        el.fill = Some(0xFF00_FF00);
+        let flat = element_coverage(&el).fill.unwrap();
+        el.rotation = std::f64::consts::FRAC_PI_2;
+        let c = element_coverage(&el);
+        let f = c.fill.unwrap();
+        // 转 90° 变成约 20 x 100 的竖条，中心不动。
+        assert!((f.width as i32 - 20).abs() <= 3, "w {}", f.width);
+        assert!((f.height as i32 - 100).abs() <= 3, "h {}", f.height);
+        assert!(((f.x0 + f.width as i32 / 2) - 100).abs() <= 2);
+        assert!(c.stroke.is_some());
+        let sum = |m: &CoverageMask| m.data.iter().map(|&v| v as u64).sum::<u64>();
+        let (a, b) = (sum(&f) as f64, sum(&flat) as f64);
+        assert!((a - b).abs() / b < 0.05, "{a} vs {b}");
+        // 椭圆 / 虚线 / 云线同样跟着转。
+        for (shape, style) in [
+            (Shape::Ellipse, LineStyle::Dashed),
+            (Shape::Rect, LineStyle::Cloud),
+        ] {
+            el.shape = shape;
+            el.line_style = style;
+            el.rotation = 0.6;
+            let c = element_coverage(&el);
+            assert!(c.fill.is_some() && c.stroke.is_some());
         }
     }
 
@@ -1789,6 +1849,7 @@ mod tests {
                 ],
                 block_size: DEFAULT_MOSAIC_BLOCK,
             },
+            rotation: 0.0,
         }
     }
 
@@ -1813,6 +1874,7 @@ mod tests {
                 points: vec![crate::geom::Point { x: 32.0, y: 32.0 }],
                 block_size: 16,
             },
+            rotation: 0.0,
         };
         apply_annotations(&mut px, 64, 64, stride, 0.0, 0.0, &[el]);
         let at = |buf: &[u8], x: u32, y: u32| {
@@ -1869,6 +1931,7 @@ mod tests {
                     ],
                     block_size: 16,
                 },
+                rotation: 0.0,
             };
             apply_annotations(&mut px, 96, 64, stride, 0.0, 0.0, &[el]);
             let at = |buf: &[u8], x: u32, y: u32| {
@@ -1968,6 +2031,7 @@ mod tests {
                 points: vec![crate::geom::Point { x: -8.0, y: 16.0 }],
                 block_size: 16,
             },
+            rotation: 0.0,
         };
         apply_annotations(&mut px, 32, 32, stride, 0.0, 0.0, &[el]);
         for y in 0..32u32 {
@@ -2037,6 +2101,7 @@ mod tests {
                     },
                     head: 12.0,
                 },
+                rotation: 0.0,
             };
             let mask = element_mask(&el).expect("arrow mask");
             let partial = mask.data.iter().filter(|&&m| m > 0 && m < 255).count();
@@ -2076,6 +2141,7 @@ mod tests {
                     crate::geom::Point { x: 20.0, y: 56.0 },
                 ],
             },
+            rotation: 0.0,
         };
         let (mut px, stride) = solid(64, 64, [0, 0, 0, 255]);
         apply_annotations(&mut px, 64, 64, stride, 0.0, 0.0, std::slice::from_ref(&el));
@@ -2111,6 +2177,7 @@ mod tests {
                     crate::geom::Point { x: 20.0, y: 56.0 },
                 ],
             },
+            rotation: 0.0,
         };
         apply_annotations(&mut px, 64, 64, stride, 0.0, 0.0, &[el]);
         let partial = px
@@ -2143,6 +2210,7 @@ mod tests {
                 end: crate::geom::Point { x: 60.0, y: 28.0 },
                 head: 12.0,
             },
+            rotation: 0.0,
         };
         apply_annotations(&mut px, 64, 32, stride, 0.0, 0.0, &[el]);
         let partial = px
@@ -2172,6 +2240,7 @@ mod tests {
                 end: crate::geom::Point { x: 60.0, y: 16.0 },
                 head: 12.0,
             },
+            rotation: 0.0,
         };
         apply_annotations(&mut px, 64, 32, stride, 0.0, 0.0, &[el]);
         let col = |x: u32| {
@@ -2255,6 +2324,7 @@ mod tests {
                 layout: Default::default(),
                 attrs: Default::default(),
             },
+            rotation: 0.0,
         };
         apply_annotations(&mut px, 200, 64, stride, 0.0, 0.0, &[el]);
         let at = |buf: &[u8], x: u32, y: u32| {
@@ -2383,6 +2453,7 @@ mod tests {
                 layout: Default::default(),
                 attrs: Default::default(),
             },
+            rotation: 0.0,
         };
         let cov = element_coverage(&el);
         let fill = cov.fill.expect("diamond fill");
@@ -2449,6 +2520,7 @@ mod tests {
                 layout: Default::default(),
                 attrs: Default::default(),
             },
+            rotation: 0.0,
         };
         let cov = text_frame_coverage(&base, TextFrame::Rect);
         let fill = cov.fill.expect("rounded fill");
@@ -2486,6 +2558,7 @@ mod tests {
             stroke_width: 3.0,
             line_style: LineStyle::Solid,
             shape: Shape::Ellipse,
+            rotation: 0.0,
         };
         let solid = element_mask(&base).expect("solid ellipse");
         let mut dashed = base.clone();
@@ -2533,6 +2606,7 @@ mod tests {
                 stroke_width: 3.0,
                 line_style: LineStyle::Solid,
                 shape,
+                rotation: 0.0,
             };
             let mask = element_mask(&el).expect("path arrow mask");
             assert!(
@@ -2560,6 +2634,7 @@ mod tests {
                 style: Default::default(),
                 radius: 12.0,
             },
+            rotation: 0.0,
         };
         assert!(element_mask(&el).is_none());
     }
@@ -2582,6 +2657,7 @@ mod tests {
             shape: Shape::Pen {
                 points: points.clone(),
             },
+            rotation: 0.0,
         };
         let solid = element_mask(&pen(LineStyle::Solid)).expect("pen mask");
         assert_eq!(
@@ -2608,6 +2684,7 @@ mod tests {
                 end: Point { x: 60.0, y: 30.0 },
                 head: 12.0,
             },
+            rotation: 0.0,
         };
         let solid = element_mask(&arrow(LineStyle::Solid)).expect("arrow mask");
         assert_eq!(
@@ -2631,6 +2708,7 @@ mod tests {
             stroke_width: 3.0,
             line_style: style,
             shape: Shape::Ellipse,
+            rotation: 0.0,
         };
         assert_ne!(
             element_mask(&ellipse(LineStyle::Solid)).unwrap().data,
@@ -2660,6 +2738,7 @@ mod tests {
                 start: Point { x: sx, y: sy },
                 end: Point { x: ex, y: ey },
             },
+            rotation: 0.0,
         };
         // Full-image geometry with the crop starting at (80, 40). In crop space
         // the same stroke runs (10, 10) -> (50, 10).
@@ -2713,6 +2792,7 @@ mod tests {
                 layout: Default::default(),
                 attrs: Default::default(),
             },
+            rotation: 0.0,
         };
         // Full-screen geometry; the crop starts at (200, 100). After the
         // translation the body sits at (10,20,30,20) and the tail triangle
@@ -2774,6 +2854,7 @@ mod tests {
                 layout: Default::default(),
                 attrs: Default::default(),
             },
+            rotation: 0.0,
         };
         let sharp = covered(&element_coverage(&make(0.0)).fill.expect("sharp fill"));
         let round = covered(&element_coverage(&make(24.0)).fill.expect("round fill"));
@@ -3262,6 +3343,7 @@ mod tests {
                 fill: None,
                 arrow_ends: ArrowEnds::End,
                 arrow_head: ArrowHead::Filled,
+                rotation: 0.0,
             };
             el.arrow_ends = ends;
             let mask = element_coverage(&el).stroke.expect("arrow mask");
@@ -3289,6 +3371,7 @@ mod tests {
             fill: None,
             arrow_ends: ArrowEnds::Neither,
             arrow_head: ArrowHead::Filled,
+            rotation: 0.0,
         };
         let mask = element_coverage(&el).stroke.expect("shaft mask");
         assert!(mask_at(&mask, 30, 32) > 0, "shaft disappeared");
@@ -3316,6 +3399,7 @@ mod tests {
                 fill: None,
                 arrow_ends: ArrowEnds::End,
                 arrow_head: ArrowHead::Filled,
+                rotation: 0.0,
             };
             el.arrow_head = head;
             let mask = element_coverage(&el).stroke.expect("head mask");
@@ -3355,6 +3439,7 @@ mod tests {
                 fill: None,
                 arrow_ends: ArrowEnds::End,
                 arrow_head: ArrowHead::Filled,
+                rotation: 0.0,
             };
             let mut px = vec![0u8; 64 * 64 * 4];
             for b in px.chunks_mut(4) {
@@ -3433,6 +3518,7 @@ mod tests {
             fill: None,
             arrow_ends: ArrowEnds::End,
             arrow_head: ArrowHead::Filled,
+            rotation: 0.0,
         }
     }
 
@@ -3625,6 +3711,7 @@ mod tests {
                 kind: SpotlightKind::Ellipse,
             },
             id: 1,
+            rotation: 0.0,
         };
         let bounds = Rect::new(0.0, 0.0, 200.0, 100.0);
         let mask = spotlight_dim_mask(bounds, &[disc(50.0, 50.0)]).expect("dim mask");

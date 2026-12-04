@@ -921,6 +921,7 @@ mod tests {
             stroke_width: 2.0,
             line_style: Default::default(),
             shape: Shape::Rect,
+            rotation: 0.0,
         };
         let out = flatten(&[el], &[a, b]);
         assert_eq!(out.len(), 2);
@@ -946,6 +947,7 @@ mod tests {
             stroke_width: 2.0,
             line_style: Default::default(),
             shape: Shape::Rect,
+            rotation: 0.0,
         };
         let out = flatten(&[el], &[a, b]);
         for (_, px, w, h, zoom) in &out {
@@ -1011,6 +1013,7 @@ mod tests {
             stroke_width: 2.0,
             line_style: Default::default(),
             shape: Shape::Rect,
+            rotation: 0.0,
         };
         let out = flatten(&[el], &[t]);
         assert_eq!((out[0].2, out[0].3), (100, 100));

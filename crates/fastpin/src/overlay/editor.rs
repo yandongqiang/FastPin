@@ -620,6 +620,11 @@ pub struct Element {
     pub arrow_ends: ArrowEnds,
     /// Shape of the arrow head.
     pub arrow_head: ArrowHead,
+    /// 旋转角（弧度，顺时针为正，绕 `bounds` 中心）。只有矩形 / 椭圆存这个
+    /// 角度，`bounds` 仍是未旋转的本地框（Snow Shot 的 center + size +
+    /// rotation 模型）；箭头、直线、画笔、马赛克旋转时直接转点，角度保持 0。
+    /// 0 时所有几何、命中和导出与没有旋转前逐字节相同。
+    pub rotation: f64,
 }
 
 impl Element {
@@ -782,6 +787,10 @@ impl Element {
                 }
                 None => self.bounds.contains(p),
             },
+            // 存了角度的矩形 / 椭圆：把点转回本地框再判断。
+            Shape::Rect | Shape::Ellipse if self.rotation != 0.0 => self
+                .bounds
+                .contains(rotate_point(p, rect_center(self.bounds), -self.rotation)),
             _ => self.bounds.contains(p),
         }
     }
@@ -841,6 +850,190 @@ pub fn tail_handles(el: &Element) -> Vec<Point> {
 /// 选中气泡的「加尾巴」控制点；非气泡为 `None`。`view` 同 `tail_drag_at`。
 pub fn add_tail_handle(el: &Element, view: Option<Rect>) -> Option<Point> {
     is_bubble(el).then(|| bubble::add_tail_anchor(el.bounds, view))
+}
+
+// ---- rotation ---------------------------------------------------------------
+
+/// 旋转控制点离元素外框（未旋转的本地框）顶边的距离，image px。和「加尾巴」
+/// 控制点的 22px 同一量级（Snow Shot：选择框 padding + 20px）。
+pub const ROTATE_HANDLE_GAP: f64 = 24.0;
+/// 按住 Shift 旋转时吸附的角度步长（Snow Shot `SHIFT_LOCKING_ANGLE` = π/12）。
+pub const ROTATE_SNAP: f64 = std::f64::consts::PI / 12.0;
+
+/// 把角度规范到 (-π, π]，避免一直转下去角度无限增长。
+pub fn normalize_rotation(a: f64) -> f64 {
+    let tau = std::f64::consts::TAU;
+    let r = a.rem_euclid(tau);
+    if r > std::f64::consts::PI {
+        r - tau
+    } else {
+        r
+    }
+}
+
+/// 绕 `c` 旋转 `angle` 弧度（屏幕坐标 y 向下，正角度顺时针）。
+pub fn rotate_point(p: Point, c: Point, angle: f64) -> Point {
+    let (sin, cos) = angle.sin_cos();
+    let (dx, dy) = (p.x - c.x, p.y - c.y);
+    Point {
+        x: c.x + dx * cos - dy * sin,
+        y: c.y + dx * sin + dy * cos,
+    }
+}
+
+fn rect_center(r: Rect) -> Point {
+    Point {
+        x: r.x + r.width / 2.0,
+        y: r.y + r.height / 2.0,
+    }
+}
+
+/// 元素旋转时绕的中心：外框中心。
+pub fn rotation_center(el: &Element) -> Point {
+    rect_center(el.bounds)
+}
+
+/// 本 v1 能旋转的元素：矩形 / 椭圆存角度；箭头、直线、画笔（含荧光笔）、
+/// 马赛克直接转点。文字 / 气泡 / 序号 / 聚光灯不旋转（预览文字是 GPUI div，
+/// 不能旋转；见 phase3-rotation-plan.md）。
+pub fn is_rotatable(el: &Element) -> bool {
+    matches!(
+        el.shape,
+        Shape::Rect
+            | Shape::Ellipse
+            | Shape::Arrow { .. }
+            | Shape::Line { .. }
+            | Shape::Pen { .. }
+            | Shape::PolylineArrow { .. }
+            | Shape::CurveArrow { .. }
+            | Shape::Mosaic { .. }
+    )
+}
+
+/// 存了角度的元素（矩形 / 椭圆，角度非 0）的四个角（顺时针，从左上开始），
+/// 已转到画布坐标。用于命中、选中框和导出轮廓。
+pub fn rotated_corners(bounds: Rect, angle: f64) -> [Point; 4] {
+    let c = rect_center(bounds);
+    [
+        Point {
+            x: bounds.x,
+            y: bounds.y,
+        },
+        Point {
+            x: bounds.x + bounds.width,
+            y: bounds.y,
+        },
+        Point {
+            x: bounds.x + bounds.width,
+            y: bounds.y + bounds.height,
+        },
+        Point {
+            x: bounds.x,
+            y: bounds.y + bounds.height,
+        },
+    ]
+    .map(|p| rotate_point(p, c, angle))
+}
+
+/// `base` 整体转 `delta` 弧度后的元素。矩形 / 椭圆只改角度（外框不变）；
+/// 点构成的元素把点绕 `base` 外框中心转过去，再按点重算外框，角度不变。
+/// `delta == 0` 时原样返回。
+pub fn rotated(base: &Element, delta: f64) -> Element {
+    let mut el = base.clone();
+    if delta == 0.0 {
+        return el;
+    }
+    let c = rotation_center(base);
+    match &mut el.shape {
+        Shape::Rect | Shape::Ellipse => {
+            el.rotation = normalize_rotation(base.rotation + delta);
+            if el.rotation.abs() < 1e-9 {
+                el.rotation = 0.0;
+            }
+        }
+        Shape::Arrow { start, end, .. } | Shape::Line { start, end } => {
+            *start = rotate_point(*start, c, delta);
+            *end = rotate_point(*end, c, delta);
+            el.bounds = rect_from_points(*start, *end);
+        }
+        Shape::Pen { points }
+        | Shape::Mosaic { points, .. }
+        | Shape::PolylineArrow { points, .. }
+        | Shape::CurveArrow { points, .. } => {
+            for p in points.iter_mut() {
+                *p = rotate_point(*p, c, delta);
+            }
+            recalc_path_bounds(&mut el);
+        }
+        _ => {}
+    }
+    el
+}
+
+/// 旋转控制点：外框顶边中点上方 `ROTATE_HANDLE_GAP`，随元素角度一起转。
+/// 上方超出宿主可见区（`view`，留 10px 边距）而下方放得下时放到底边下方，
+/// 和「加尾巴」控制点一样；两边都放不下仍放上方。不能旋转的元素为 `None`。
+pub fn rotate_handle(el: &Element, view: Option<Rect>) -> Option<Point> {
+    if !is_rotatable(el) {
+        return None;
+    }
+    let c = rotation_center(el);
+    let reach = el.bounds.height / 2.0 + ROTATE_HANDLE_GAP;
+    let above = rotate_point(
+        Point {
+            x: c.x,
+            y: c.y - reach,
+        },
+        c,
+        el.rotation,
+    );
+    let Some(v) = view else {
+        return Some(above);
+    };
+    let inside = |p: Point| {
+        const MARGIN: f64 = 10.0;
+        p.x >= v.x + MARGIN
+            && p.x <= v.x + v.width - MARGIN
+            && p.y >= v.y + MARGIN
+            && p.y <= v.y + v.height - MARGIN
+    };
+    if inside(above) {
+        return Some(above);
+    }
+    let below = rotate_point(
+        Point {
+            x: c.x,
+            y: c.y + reach,
+        },
+        c,
+        el.rotation,
+    );
+    Some(if inside(below) { below } else { above })
+}
+
+/// 拖动旋转控制点时，指针相对中心转过的角度（弧度）。
+fn pointer_angle(c: Point, p: Point) -> f64 {
+    (p.y - c.y).atan2(p.x - c.x)
+}
+
+/// 一次旋转手势：按下控制点时的元素快照、中心和指针角度。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RotateDrag {
+    pub id: u64,
+    pub original: Element,
+    center: Point,
+    start_angle: f64,
+}
+
+/// 手势里的旋转增量：Shift 时把元素的**最终角度**吸附到 15° 的整数倍
+/// （Snow Shot `lock_rotation_to_discrete_angle`，作用在原角度 + 增量上）。
+/// 点构成的元素没有存角度（原角度视为 0），吸附的就是转过的角度。
+pub fn rotation_delta(original: f64, raw_delta: f64, snap: bool) -> f64 {
+    if !snap {
+        return raw_delta;
+    }
+    let total = original + raw_delta;
+    (total / ROTATE_SNAP).round() * ROTATE_SNAP - original
 }
 
 fn hit_path(p: Point, points: &[Point], tolerance: f64) -> bool {
@@ -1189,6 +1382,10 @@ pub struct Session {
     move_dy: f64,
     /// 当前正在拖动的气泡尾巴控制点（与整体移动互斥）。
     pub bubble_drag: Option<BubbleDrag>,
+    /// 当前正在拖动的旋转控制点（与整体移动、尾巴拖动互斥）。
+    pub rotate: Option<RotateDrag>,
+    /// 宿主在每次指针移动前写入的 Shift 状态：旋转时按住 Shift 吸附 15°。
+    pub shift: bool,
     /// 宿主里标注实际可见的区域（edit 坐标）：截图是选区，贴图是整组画布；
     /// `None` 不限制。宿主每帧渲染时写入，「加尾巴」控制点据此决定放在
     /// 主体下方还是上方，绘制和按下命中读的是同一个值。
@@ -1406,6 +1603,8 @@ impl Session {
             move_dx: 0.0,
             move_dy: 0.0,
             bubble_drag: None,
+            rotate: None,
+            shift: false,
             view: None,
             stroke: ann.stroke_argb(),
             line_style: LineStyle::Solid,
@@ -1718,9 +1917,28 @@ impl Session {
         self.moving = false;
         self.reedit = None;
         self.bubble_drag = None;
+        self.rotate = None;
         if matches!(self.tool, Tool::Select | Tool::SpeechBubble) {
-            // 尾巴控制点只在选中的气泡上出现，优先于整体移动。
             let view = self.view;
+            // 旋转控制点（选中可旋转元素时出现在它上方）优先于一切。
+            if let Some(el) = self
+                .selected_id
+                .and_then(|id| self.elements.iter().find(|e| e.id == id))
+                .filter(|e| {
+                    rotate_handle(e, view).is_some_and(|h| (pt.x - h.x).hypot(pt.y - h.y) <= 8.0)
+                })
+            {
+                let center = rotation_center(el);
+                crate::perf::log_diag(&format!("pointer_pressed rotate id={}", el.id));
+                self.rotate = Some(RotateDrag {
+                    id: el.id,
+                    original: el.clone(),
+                    center,
+                    start_angle: pointer_angle(center, pt),
+                });
+                return PressKind::Capture;
+            }
+            // 尾巴控制点只在选中的气泡上出现，优先于整体移动。
             if let Some(drag) = self
                 .selected_id
                 .and_then(|id| self.elements.iter().find(|e| e.id == id))
@@ -1862,6 +2080,13 @@ impl Session {
         if self.tool == Tool::Eraser && self.draft.is_none() && !self.moving {
             return;
         }
+        if let Some(rot) = self.rotate.as_ref() {
+            let raw = pointer_angle(rot.center, pt) - rot.start_angle;
+            let delta = rotation_delta(rot.original.rotation, normalize_rotation(raw), self.shift);
+            let next = rotated(&rot.original, delta);
+            put_element(&mut self.elements, next);
+            return;
+        }
         if let Some(drag) = self.bubble_drag.as_mut() {
             if drag.deleted {
                 return;
@@ -1925,6 +2150,22 @@ impl Session {
             return PressKind::Capture;
         }
         self.dragging = false;
+        // 旋转：手势中直接改元素，松开时换回快照、记一条整元素替换（一条撤销）。
+        if let Some(rot) = self.rotate.take() {
+            if let Some(after) = self.elements.iter().find(|e| e.id == rot.id).cloned() {
+                if after != rot.original {
+                    let id = rot.id;
+                    self.history.execute_replace(
+                        &mut self.elements,
+                        id,
+                        rot.original,
+                        after,
+                        false,
+                    );
+                }
+            }
+            return PressKind::Capture;
+        }
         // 气泡尾巴拖动（加 / 拖 / 删）不进入整体移动撤销，只记录全部尾巴的
         // 前后两帧：一次手势一条撤销。
         if let Some(drag) = self.bubble_drag.take() {
@@ -2071,6 +2312,7 @@ impl Session {
                 layout: TextLayout::default(),
                 attrs: self.text_attrs,
             },
+            rotation: 0.0,
         };
         refit_text(&mut el, base_bounds, self.measure);
         let id = el.id;
@@ -2231,7 +2473,7 @@ impl Session {
     /// 收尾之后随后的真实松开因 `dragging == false` 被忽略。新建中的草稿
     /// 不在这里处理，由调用方决定丢弃还是保留。
     fn settle_pointer_gesture(&mut self) {
-        if self.dragging && (self.bubble_drag.is_some() || self.moving) {
+        if self.dragging && (self.bubble_drag.is_some() || self.rotate.is_some() || self.moving) {
             // 收尾不是一次「单击」：不要因此进入文字再编辑。
             self.reedit = None;
             self.pointer_released();
@@ -2252,6 +2494,7 @@ impl Session {
         self.draft = None;
         self.dragging = false;
         self.bubble_drag = None;
+        self.rotate = None;
         self.moving = false;
         self.reedit = None;
     }
@@ -2358,6 +2601,7 @@ impl Session {
             fill,
             arrow_ends: self.arrow_ends,
             arrow_head: self.arrow_head,
+            rotation: 0.0,
         };
         if el.has_path() {
             recalc_path_bounds(&mut el);
@@ -2931,6 +3175,7 @@ mod tests {
             fill: None,
             arrow_ends: ArrowEnds::End,
             arrow_head: ArrowHead::Filled,
+            rotation: 0.0,
         };
         assert_eq!(
             tail_drag_at(&el, tail.tip, 4.0, None).unwrap().kind,
@@ -2974,6 +3219,7 @@ mod tests {
             fill: None,
             arrow_ends: ArrowEnds::End,
             arrow_head: ArrowHead::Filled,
+            rotation: 0.0,
         });
         // 控制点只在选中的气泡上可拖。
         s.selected_id = Some(1);
@@ -3191,6 +3437,7 @@ mod tests {
                 points: vec![Point { x: 10.0, y: 20.0 }],
                 block_size: 16,
             },
+            rotation: 0.0,
         };
         let s = el.scaled(0.5);
         assert_eq!(s.bounds, Rect::new(5.0, 10.0, 15.0, 20.0));
@@ -3756,6 +4003,7 @@ mod tests {
             fill: None,
             arrow_ends: ArrowEnds::End,
             arrow_head: ArrowHead::Filled,
+            rotation: 0.0,
         };
         let drag = tail_drag_at(&el, tail.tip, 8.0, None).expect("tip handle");
         assert_eq!(drag.id, el.id);
@@ -3796,6 +4044,7 @@ mod tests {
             fill: None,
             arrow_ends: ArrowEnds::End,
             arrow_head: ArrowHead::Filled,
+            rotation: 0.0,
         };
         let stale = make(TextFrame::None);
         assert!(tail_drag_at(&stale, tail.tip, 8.0, None).is_none());
@@ -3861,6 +4110,7 @@ mod tests {
             fill: None,
             arrow_ends: ArrowEnds::End,
             arrow_head: ArrowHead::Filled,
+            rotation: 0.0,
         };
         let scaled = el.scaled(2.0);
         match &scaled.shape {
@@ -4506,6 +4756,7 @@ mod tests {
             fill: None,
             arrow_ends: ArrowEnds::End,
             arrow_head: ArrowHead::Filled,
+            rotation: 0.0,
         };
         refit_text(&mut el, bounds, default_measure());
         let tails = tails_of(&el);
@@ -5098,5 +5349,175 @@ mod tests {
             }
             _ => unreachable!(),
         }
+    }
+
+    // ---- rotation ----------------------------------------------------------
+
+    fn select_rect(s: &mut Session, bounds: Rect) -> u64 {
+        s.tool = Tool::Rect;
+        s.pointer_pressed(pt(bounds.x, bounds.y));
+        s.pointer_moved(pt(bounds.x + bounds.width, bounds.y + bounds.height));
+        s.pointer_released();
+        let id = s.elements.last().unwrap().id;
+        s.tool = Tool::Select;
+        s.selected_id = Some(id);
+        id
+    }
+
+    #[test]
+    fn rotate_handle_drag_rotates_rect_and_is_one_undo() {
+        let mut s = Session::new();
+        let id = select_rect(&mut s, Rect::new(100.0, 100.0, 100.0, 40.0));
+        let before = s.elements[0].clone();
+        let h = rotate_handle(&before, None).unwrap();
+        // 顶边中点正上方 ROTATE_HANDLE_GAP。
+        assert!((h.x - 150.0).abs() < 1e-9);
+        assert!((h.y - (100.0 - ROTATE_HANDLE_GAP)).abs() < 1e-9);
+        s.pointer_pressed(h);
+        // 拖到中心正右边：顺时针 90°。中途多次移动只按最终位置算。
+        s.pointer_moved(pt(170.0, 80.0));
+        s.pointer_moved(pt(260.0, 120.0));
+        s.pointer_released();
+        let el = &s.elements[0];
+        assert_eq!(el.id, id);
+        assert!((el.rotation - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        assert_eq!(el.bounds, before.bounds, "矩形旋转不改本地框");
+        // 一次手势一条撤销。
+        assert!(s.undo());
+        assert_eq!(s.elements[0], before);
+        // 再撤销撤掉的是画矩形；重做两次回到旋转后。
+        assert!(s.undo());
+        assert!(s.elements.is_empty());
+        assert!(s.redo() && s.redo());
+        assert!((s.elements[0].rotation - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rotation_without_net_change_leaves_no_history() {
+        let mut s = Session::new();
+        select_rect(&mut s, Rect::new(0.0, 0.0, 50.0, 50.0));
+        let before = s.elements.clone();
+        let h = rotate_handle(&s.elements[0], None).unwrap();
+        s.pointer_pressed(h);
+        s.pointer_moved(pt(60.0, 25.0));
+        s.pointer_moved(h);
+        s.pointer_released();
+        assert_eq!(s.elements, before);
+        // 撤销撤掉的是画矩形，而不是一次空旋转。
+        assert!(s.undo());
+        assert!(s.elements.is_empty());
+    }
+
+    #[test]
+    fn shift_snaps_absolute_angle_to_fifteen_degrees() {
+        let deg = std::f64::consts::PI / 180.0;
+        // 原角 10°，再转 27° -> 37°，吸附到 30°。
+        let d = rotation_delta(10.0 * deg, 27.0 * deg, true);
+        assert!(((10.0 * deg + d) - 30.0 * deg).abs() < 1e-9);
+        assert_eq!(rotation_delta(10.0 * deg, 27.0 * deg, false), 27.0 * deg);
+
+        let mut s = Session::new();
+        select_rect(&mut s, Rect::new(100.0, 100.0, 100.0, 100.0));
+        let h = rotate_handle(&s.elements[0], None).unwrap();
+        s.pointer_pressed(h);
+        s.shift = true;
+        // 中心 (150,150)；指向右上约 50°（从正上方顺时针）。
+        let a = 50.0 * deg;
+        s.pointer_moved(pt(150.0 + 80.0 * a.sin(), 150.0 - 80.0 * a.cos()));
+        s.pointer_released();
+        assert!((s.elements[0].rotation - 45.0 * deg).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rotated_rect_hit_test_uses_local_space() {
+        let mut el = Element {
+            id: 1,
+            bounds: Rect::new(0.0, 45.0, 100.0, 10.0),
+            stroke: 0xFFFF_0000,
+            stroke_width: 2.0,
+            line_style: LineStyle::Solid,
+            shape: Shape::Rect,
+            stroke_enabled: true,
+            fill: Some(0xFFFF_0000),
+            arrow_ends: ArrowEnds::End,
+            arrow_head: ArrowHead::default(),
+            rotation: 0.0,
+        };
+        // 不旋转：横条，(50,10) 在外，(90,50) 在内。
+        assert!(!el.hit_test(pt(50.0, 10.0)));
+        assert!(el.hit_test(pt(90.0, 50.0)));
+        el.rotation = std::f64::consts::FRAC_PI_2;
+        // 转 90° 变竖条。
+        assert!(el.hit_test(pt(50.0, 10.0)));
+        assert!(!el.hit_test(pt(90.0, 50.0)));
+    }
+
+    #[test]
+    fn point_shapes_rotate_their_points_and_keep_zero_angle() {
+        let el = Element {
+            id: 1,
+            bounds: Rect::new(0.0, 0.0, 100.0, 0.0),
+            stroke: 0xFFFF_0000,
+            stroke_width: 4.0,
+            line_style: LineStyle::Solid,
+            shape: Shape::Line {
+                start: pt(0.0, 0.0),
+                end: pt(100.0, 0.0),
+            },
+            stroke_enabled: true,
+            fill: None,
+            arrow_ends: ArrowEnds::End,
+            arrow_head: ArrowHead::default(),
+            rotation: 0.0,
+        };
+        let r = rotated(&el, std::f64::consts::FRAC_PI_2);
+        assert_eq!(r.rotation, 0.0);
+        let Shape::Line { start, end } = r.shape else {
+            unreachable!()
+        };
+        assert!((start.x - 50.0).abs() < 1e-9 && (start.y + 50.0).abs() < 1e-9);
+        assert!((end.x - 50.0).abs() < 1e-9 && (end.y - 50.0).abs() < 1e-9);
+        assert!((r.bounds.height - 100.0).abs() < 1e-9);
+        // 0 度：原样。
+        assert_eq!(rotated(&el, 0.0), el);
+    }
+
+    #[test]
+    fn text_badge_and_spotlight_have_no_rotate_handle() {
+        let mut s = Session::new();
+        s.tool = Tool::Number;
+        s.pointer_pressed(pt(50.0, 50.0));
+        s.pointer_released();
+        let badge = s.elements.last().unwrap().clone();
+        assert!(rotate_handle(&badge, None).is_none());
+        assert!(!is_rotatable(&badge));
+    }
+
+    #[test]
+    fn rotate_handle_flips_below_when_no_room_above() {
+        let el = Element {
+            id: 1,
+            bounds: Rect::new(50.0, 5.0, 40.0, 40.0),
+            stroke: 0xFFFF_0000,
+            stroke_width: 2.0,
+            line_style: LineStyle::Solid,
+            shape: Shape::Ellipse,
+            stroke_enabled: true,
+            fill: None,
+            arrow_ends: ArrowEnds::End,
+            arrow_head: ArrowHead::default(),
+            rotation: 0.0,
+        };
+        let view = Rect::new(0.0, 0.0, 200.0, 200.0);
+        let h = rotate_handle(&el, Some(view)).unwrap();
+        assert!((h.y - (45.0 + ROTATE_HANDLE_GAP)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn normalize_rotation_wraps_to_half_open_pi() {
+        use std::f64::consts::PI;
+        assert!((normalize_rotation(3.0 * PI) - PI).abs() < 1e-9);
+        assert!((normalize_rotation(-PI / 2.0) + PI / 2.0).abs() < 1e-9);
+        assert!((normalize_rotation(2.5 * PI) - PI / 2.0).abs() < 1e-9);
     }
 }

@@ -428,6 +428,8 @@ impl OverlayView {
                 self.has_sel = true;
             }
         } else if self.press.down && self.phase == Phase::Active {
+            // 旋转时按住 Shift 吸附 15°（会话在移动时读）。
+            self.ann.session.shift = window.modifiers().shift;
             if self.ann.drag(self.press.down_pt, self.mouse) {
                 return;
             }

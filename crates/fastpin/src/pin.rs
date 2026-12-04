@@ -2664,9 +2664,19 @@ impl Render for PinView {
                     .w(px(w))
                     .h(px(h)),
             )
+            // Pinned at (0,0): an inset-auto abspos box sits at its static
+            // flow slot, which here is below the in-flow image (y = h). The
+            // canvas paints in window coordinates and never noticed, but the
+            // badge / text divs are placed relative to this box and ended up
+            // a whole image height down, clipped by `overflow_hidden`: live
+            // text, caret and number badges were invisible in pin edit and
+            // only showed once flattened (same reason `preview_layers` pins
+            // its own box).
             .child(
                 div()
                     .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
                     .size_full()
                     .child(mouse_layer)
                     .children(text_layer),

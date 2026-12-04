@@ -7,9 +7,9 @@ itself depends on `gpui-kit = "=0.11.0"` (which depends on `gpui-pre 0.3.14` and
 `gpui-pre-windows 0.3.14` indirectly), so the patched crates are what the app
 actually compiles against.
 
-The old `third_party/gpui` (gpui 0.2.2 + its patch, `gpui-0.2.2-fastpin-overlay.patch`)
-is kept untouched for reference only; nothing consumes it after the gpui-kit
-migration.
+The old vendored `third_party/gpui` (gpui 0.2.2) and its
+`gpui-0.2.2-fastpin-overlay.patch` were removed once nothing consumed them after
+the gpui-kit migration; both remain in git history for reference.
 
 ## What the patches add
 
@@ -47,7 +47,7 @@ UI visual, capture shares GPUI's `ID3D11Device` (borrowed through
 `crate::platform::WM_APP_READY_SENTINEL` must stay equal to the value in
 `events.rs`.
 
-Two deliberate omissions relative to the 0.2.2 patch:
+Deliberate omissions relative to the old gpui 0.2.2 patch:
 
 - `WindowOptions.topmost` no longer exists; gpui-pre creates every
   `WindowKind::PopUp` with `WS_EX_TOPMOST` unconditionally, which covers all

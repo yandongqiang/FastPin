@@ -20,8 +20,8 @@ use super::annotate::{
     SpotlightDimCache, SwatchesModel, TextDraft, TextLayer, TextStyleModel, ToolbarModel,
 };
 use super::composite::{CoverageRun, ElementRuns};
-use super::editor::{Element, Session, TextFrame, Tool};
-use super::toolbar;
+use super::editor::{text_placement, Element, Session, Shape, TextAlign, TextFrame, Tool};
+use super::{bubble, text_edit, toolbar};
 use crate::geom::{Point, Rect};
 
 pub(crate) struct AnnotationState {
@@ -406,6 +406,11 @@ impl AnnotationState {
     /// the press if it was lost and extend the stroke; select / text only drag
     /// a selected element. True when the annotation consumed the move.
     pub(crate) fn drag(&mut self, down: Point, pt: Point) -> bool {
+        // 在草稿文字里按下后拖动：拖选（`text_press`）。
+        if self.text.as_ref().is_some_and(|t| t.selecting) {
+            self.text_select_to(pt);
+            return true;
+        }
         if self.session.tool != Tool::Select && self.session.tool != Tool::Text {
             self.session.resume_press(down);
             self.session.pointer_moved(pt);
@@ -421,6 +426,11 @@ impl AnnotationState {
     /// Button released at `pt`. A bubble dragged out opens its text input
     /// (targeting the new bubble). True when a text input opened.
     pub(crate) fn release(&mut self, pt: Point) -> bool {
+        // 拖选结束：这次按下没交给会话，也就不让会话处理松开。
+        if let Some(t) = self.text.as_mut().filter(|t| t.selecting) {
+            t.selecting = false;
+            return false;
+        }
         let press = self.session.pointer_released();
         match TextDraft::for_press(&mut self.session, press, pt) {
             Some(draft) => {
@@ -455,6 +465,274 @@ impl AnnotationState {
         }
         went
     }
+
+    /// Enter（以及 Shift+Enter）在草稿里插入换行（Snow Shot：Enter 换行，
+    /// Ctrl+Enter / Esc 结束输入）。没有草稿或正在组合输入时返回 false。
+    pub(crate) fn newline(&mut self) -> bool {
+        self.insert_text("\n")
+    }
+
+    /// 在插入点插入文字（粘贴），实时写进元素。返回是否插入了东西。
+    pub(crate) fn insert_text(&mut self, text: &str) -> bool {
+        let went = self.text.as_mut().is_some_and(|t| t.insert(text));
+        if went {
+            annotate::sync_text_draft(&mut self.session, &mut self.text);
+        }
+        went
+    }
+
+    /// 草稿在排版后的视觉行（字节区间）。排版来自正在输入的元素；没有
+    /// 目标元素时只按换行符拆。
+    fn draft_spans(&self) -> Vec<(usize, usize)> {
+        let Some(t) = self.text.as_ref() else {
+            return Vec::new();
+        };
+        let lines = t
+            .target
+            .and_then(|id| self.session.elements.iter().find(|e| e.id == id))
+            .and_then(|el| match &el.shape {
+                Shape::Text { layout, .. } => Some(layout.lines.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[]);
+        text_edit::line_spans(&t.buf, lines)
+    }
+
+    /// 草稿打开时的编辑键（在草稿里总是吞掉，即使已在开头 / 末尾没动，
+    /// 免得落到别的快捷键上）。`key` 是 gpui 的键名；`paste` 只在 Ctrl+V 时
+    /// 调用（读剪贴板）。返回 `Handled` 时宿主重绘；`Commit` 表示 Ctrl+Enter
+    /// 已经提交了草稿。组合输入中（未上屏）方向键 / 删除交给输入法。
+    pub(crate) fn text_key(
+        &mut self,
+        key: &str,
+        mods: TextKeyMods,
+        paste: impl FnOnce() -> Option<String>,
+    ) -> TextKey {
+        if self.text.is_none() {
+            return TextKey::Ignored;
+        }
+        let TextKeyMods { ctrl, shift, alt } = mods;
+        if alt {
+            return TextKey::Ignored;
+        }
+        match key {
+            "a" if ctrl => {
+                if let Some(t) = self.text.as_mut() {
+                    t.select_all();
+                }
+                return TextKey::Handled;
+            }
+            // 输入中 Ctrl+C / Ctrl+X 归文字（同 Snow Shot 的
+            // snow_canvas_text_editor_input.cpp：有选区才复制 / 剪切，没选区
+            // 什么也不做但照样吞掉按键）。贴图的「复制整张贴图」在有草稿时
+            // 让出 Ctrl+C（`PinView::copy`），yan 2026-12-04 定的。
+            "c" if ctrl => {
+                return match self.text.as_ref().and_then(|t| t.selected_text()) {
+                    Some(text) => TextKey::Copy(text),
+                    None => TextKey::Handled,
+                };
+            }
+            "x" if ctrl => {
+                let Some(text) = self.text.as_mut().and_then(|t| t.cut()) else {
+                    return TextKey::Handled;
+                };
+                annotate::sync_text_draft(&mut self.session, &mut self.text);
+                return TextKey::Copy(text);
+            }
+            "enter" if ctrl => {
+                self.commit_text();
+                return TextKey::Commit;
+            }
+            "enter" => {
+                self.newline();
+                return TextKey::Handled;
+            }
+            "v" if ctrl => {
+                if let Some(text) = paste() {
+                    self.insert_text(&text);
+                }
+                return TextKey::Handled;
+            }
+            "backspace" if !ctrl => {
+                self.backspace();
+                return TextKey::Handled;
+            }
+            "delete" if !ctrl => {
+                let went = self.text.as_mut().is_some_and(|t| t.delete_forward());
+                if went {
+                    annotate::sync_text_draft(&mut self.session, &mut self.text);
+                }
+                return TextKey::Handled;
+            }
+            _ => {}
+        }
+        let spans = self.draft_spans();
+        let Some(t) = self.text.as_mut() else {
+            return TextKey::Ignored;
+        };
+        let at = t.caret_index();
+        let sel = t.selection();
+        let to = match key {
+            // 有选区时不带 Shift 的左 / 右：收到选区的开头 / 结尾。
+            "left" if !shift && sel.is_some() => sel.map_or(at, |r| r.start),
+            "right" if !shift && sel.is_some() => sel.map_or(at, |r| r.end),
+            "left" => text_edit::prev_boundary(&t.buf, at),
+            "right" => text_edit::next_boundary(&t.buf, at),
+            "up" => text_edit::vertical(&t.buf, &spans, at, false),
+            "down" => text_edit::vertical(&t.buf, &spans, at, true),
+            "home" if ctrl => 0,
+            "end" if ctrl => t.buf.len(),
+            "home" => text_edit::line_edge(&spans, at, false),
+            "end" => text_edit::line_edge(&spans, at, true),
+            _ => return TextKey::Ignored,
+        };
+        if t.marked.is_some() {
+            return TextKey::Ignored;
+        }
+        if t.set_caret(to, shift) {
+            annotate::sync_text_draft(&mut self.session, &mut self.text);
+        }
+        // 方向键在草稿里总是吞掉（不让它落到别的快捷键），即使已在边上。
+        TextKey::Handled
+    }
+
+    /// 按在正在输入的草稿文字上：把插入点放到点中的字符边界，并开始拖选
+    /// （之后的 `drag` 扩展选区，`release` 结束）。返回 true 时宿主不提交
+    /// 草稿、不把这次按下交给会话；按在草稿外面返回 false，宿主照旧提交。
+    /// 组合输入中按在草稿上：吞掉，不动插入点（输入法拥有那段文字）。
+    pub(crate) fn text_press(&mut self, pt: Point) -> bool {
+        let Some(bounds) = self.draft_element().map(|el| el.bounds) else {
+            return false;
+        };
+        // 留一点余量，点在文字边上也算。
+        let slop = 4.0;
+        let hit = pt.x >= bounds.x - slop
+            && pt.x <= bounds.x + bounds.width + slop
+            && pt.y >= bounds.y - slop
+            && pt.y <= bounds.y + bounds.height + slop;
+        if !hit {
+            return false;
+        }
+        let at = self.caret_for_point(pt);
+        let Some(t) = self.text.as_mut() else {
+            return false;
+        };
+        if t.marked.is_some() {
+            return true;
+        }
+        if let Some(at) = at {
+            t.set_caret(at, false);
+        }
+        t.selecting = true;
+        annotate::sync_text_draft(&mut self.session, &mut self.text);
+        true
+    }
+
+    /// 拖选：插入点跟着指针，选区另一端留在按下处。
+    fn text_select_to(&mut self, pt: Point) {
+        let at = self.caret_for_point(pt);
+        let changed = match (self.text.as_mut(), at) {
+            (Some(t), Some(at)) => t.set_caret(at, true),
+            _ => false,
+        };
+        if changed {
+            annotate::sync_text_draft(&mut self.session, &mut self.text);
+        }
+    }
+
+    /// 草稿正在写入的元素。
+    fn draft_element(&self) -> Option<&Element> {
+        let id = self.text.as_ref()?.target?;
+        self.session.elements.iter().find(|e| e.id == id)
+    }
+
+    /// 编辑坐标 `pt` 对应的草稿插入点：按排版找行，再用会话的测量函数
+    /// （Windows 上是 DirectWrite，和排版同一套）在行内找最近的字符边界。
+    /// 草稿和元素文字对不上（不该发生）时返回 `None`。
+    fn caret_for_point(&self, pt: Point) -> Option<usize> {
+        let t = self.text.as_ref()?;
+        let el = self.draft_element()?;
+        let Shape::Text {
+            text,
+            font_size,
+            attrs,
+            ..
+        } = &el.shape
+        else {
+            return None;
+        };
+        if *text != t.buf {
+            return None;
+        }
+        let placement = text_placement(el)?;
+        if placement.lines.is_empty() || text.is_empty() {
+            return Some(0);
+        }
+        let rows: Vec<String> = placement.lines.iter().map(|(l, _, _)| l.clone()).collect();
+        let spans = text_edit::line_spans(text, &rows);
+        let n = spans.len().min(placement.lines.len());
+        let row = text_edit::row_at_y(placement.lines[0].2, placement.line_height, n, pt.y);
+        let (start, end) = spans[row];
+        let line = &text[start..end];
+        let font = bubble::Font {
+            size: *font_size,
+            bold: attrs.bold,
+        };
+        let measure = self.session.measure;
+        let width_of = |s: &str| {
+            if s.is_empty() {
+                0.0
+            } else {
+                measure(s, font, None).width
+            }
+        };
+        let anchor = placement.lines[row].1;
+        let left = match placement.align {
+            TextAlign::Left => anchor,
+            TextAlign::Center => anchor - width_of(line) / 2.0,
+            TextAlign::Right => anchor - width_of(line),
+        };
+        Some(start + text_edit::caret_at_x(line, pt.x - left, width_of))
+    }
+
+    /// 没有草稿时的 Delete / Backspace：删除选中的元素（Snow Shot 同），
+    /// 记一条可撤销的删除。返回是否删了。
+    pub(crate) fn delete_selected(&mut self) -> bool {
+        self.text.is_none() && self.session.delete_selected()
+    }
+}
+
+/// `AnnotationState::text_key` 关心的修饰键。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TextKeyMods {
+    pub(crate) ctrl: bool,
+    /// Shift：方向键 / Home / End 扩展选区。Shift+Enter 同样换行。
+    pub(crate) shift: bool,
+    pub(crate) alt: bool,
+}
+
+impl From<&gpui::Modifiers> for TextKeyMods {
+    fn from(m: &gpui::Modifiers) -> Self {
+        Self {
+            ctrl: m.control,
+            shift: m.shift,
+            alt: m.alt,
+        }
+    }
+}
+
+/// `AnnotationState::text_key` 的结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TextKey {
+    /// 不是编辑键（或没有草稿）：宿主照常处理。
+    Ignored,
+    /// 吞掉了；文字或插入点可能变了，宿主重绘。
+    Handled,
+    /// Ctrl+Enter：草稿已提交，宿主重绘（贴图还要刷新整组）。
+    Commit,
+    /// Ctrl+C / Ctrl+X：把这段文字写进剪贴板（剪切时已从草稿删掉），
+    /// 宿主重绘。
+    Copy(String),
 }
 
 // ---- IME ---------------------------------------------------------------------
@@ -878,6 +1156,163 @@ mod tests {
         assert!(!a.backspace(), "draft is empty");
     }
 
+    const NO_MODS: TextKeyMods = TextKeyMods {
+        ctrl: false,
+        shift: false,
+        alt: false,
+    };
+    const CTRL: TextKeyMods = TextKeyMods {
+        ctrl: true,
+        shift: false,
+        alt: false,
+    };
+    const SHIFT: TextKeyMods = TextKeyMods {
+        ctrl: false,
+        shift: true,
+        alt: false,
+    };
+
+    fn key(a: &mut AnnotationState, k: &str) -> TextKey {
+        a.text_key(k, NO_MODS, || None)
+    }
+
+    /// A text-tool click: the draft targets a live element, so typing is
+    /// laid out (and the caret keys see the real lines) as on screen.
+    fn text_tool_draft(a: &mut AnnotationState) -> u64 {
+        a.session.tool = Tool::Text;
+        assert!(a.press(Point { x: 10.0, y: 10.0 }));
+        a.text
+            .as_ref()
+            .and_then(|t| t.target)
+            .expect("draft targets an element")
+    }
+
+    fn element_text(a: &AnnotationState, id: u64) -> String {
+        match &a
+            .session
+            .elements
+            .iter()
+            .find(|e| e.id == id)
+            .unwrap()
+            .shape
+        {
+            Shape::Text { text, .. } => text.clone(),
+            _ => panic!("not text"),
+        }
+    }
+
+    #[test]
+    fn enter_inserts_a_newline_and_ctrl_enter_commits() {
+        let mut a = AnnotationState::new();
+        let id = text_tool_draft(&mut a);
+        assert!(a.ime_replace(None, "ab"));
+        assert_eq!(key(&mut a, "enter"), TextKey::Handled);
+        assert!(a.ime_replace(None, "cd"));
+        assert_eq!(
+            element_text(&a, id),
+            "ab\ncd",
+            "typed live into the element"
+        );
+        assert_eq!(a.text_key("enter", CTRL, || None), TextKey::Commit);
+        assert!(a.text.is_none());
+        assert_eq!(element_text(&a, id), "ab\ncd");
+        assert!(a.session.undo(), "one undo entry for the whole draft");
+        assert!(a.session.elements.is_empty());
+    }
+
+    #[test]
+    fn caret_keys_edit_in_the_middle() {
+        let mut a = AnnotationState::new();
+        let id = text_tool_draft(&mut a);
+        assert!(a.ime_replace(None, "abc"));
+        key(&mut a, "left");
+        key(&mut a, "left");
+        assert!(a.ime_replace(None, "X"));
+        assert_eq!(element_text(&a, id), "aXbc");
+        key(&mut a, "delete");
+        assert_eq!(element_text(&a, id), "aXc");
+        key(&mut a, "backspace");
+        assert_eq!(element_text(&a, id), "ac");
+        key(&mut a, "home");
+        assert!(a.ime_replace(None, "0"));
+        key(&mut a, "end");
+        assert!(a.ime_replace(None, "9"));
+        assert_eq!(element_text(&a, id), "0ac9");
+        // 两行：上下移动保持列。
+        key(&mut a, "enter");
+        assert!(a.ime_replace(None, "xy"));
+        key(&mut a, "up");
+        assert!(a.ime_replace(None, "|"));
+        assert_eq!(element_text(&a, id), "0a|c9\nxy");
+        key(&mut a, "down");
+        key(&mut a, "down");
+        assert!(a.ime_replace(None, "!"));
+        assert_eq!(
+            element_text(&a, id),
+            "0a|c9\nxy!",
+            "down past the last line -> end"
+        );
+        assert_eq!(a.text_key("home", CTRL, || None), TextKey::Handled);
+        assert!(a.ime_replace(None, "^"));
+        assert_eq!(element_text(&a, id), "^0a|c9\nxy!");
+    }
+
+    #[test]
+    fn ime_selection_reports_the_caret_not_the_end() {
+        let mut a = AnnotationState::new();
+        text_tool_draft(&mut a);
+        assert!(a.ime_replace(None, "中文"));
+        key(&mut a, "left");
+        assert_eq!(a.ime_selected_range().unwrap().range, 1..1);
+        // 组合输入插在插入点，方向键交给输入法。
+        assert!(a.ime_replace_and_mark(None, "zh"));
+        assert_eq!(a.text.as_ref().unwrap().buf, "中zh文");
+        let caret = a.text.as_ref().unwrap().caret;
+        key(&mut a, "left");
+        assert_eq!(a.text.as_ref().unwrap().caret, caret, "IME owns the arrows");
+        assert!(a.ime_replace(None, "字"));
+        assert_eq!(a.text.as_ref().unwrap().buf, "中字文");
+    }
+
+    #[test]
+    fn paste_goes_in_at_the_caret_normalized() {
+        let mut a = AnnotationState::new();
+        let id = text_tool_draft(&mut a);
+        assert!(a.ime_replace(None, "ab"));
+        key(&mut a, "left");
+        let r = a.text_key("v", CTRL, || Some("1\r\n2\t3".to_string()));
+        assert_eq!(r, TextKey::Handled);
+        assert_eq!(element_text(&a, id), "a1\n2 3b");
+        // 空剪贴板也吞掉 Ctrl+V，不会落到别的快捷键。
+        assert_eq!(a.text_key("v", CTRL, || None), TextKey::Handled);
+        // 没有草稿时不处理。
+        a.commit_text();
+        assert_eq!(a.text_key("v", CTRL, || Some("x".into())), TextKey::Ignored);
+    }
+
+    #[test]
+    fn delete_removes_the_selected_element_with_one_undo() {
+        let mut a = AnnotationState::new();
+        a.session.add_text(Point { x: 0.0, y: 0.0 }, "hi");
+        let id = a.session.elements[0].id;
+        a.session.tool = Tool::Select;
+        assert!(!a.delete_selected(), "nothing selected");
+        a.session.selected_id = Some(id);
+        a.session.tool = Tool::Pen;
+        assert!(!a.delete_selected(), "selection is not shown under the pen");
+        a.session.tool = Tool::Select;
+        assert!(a.delete_selected());
+        assert!(a.session.elements.is_empty());
+        assert_eq!(a.session.selected_id, None);
+        assert!(a.session.undo());
+        assert_eq!(a.session.elements.len(), 1);
+        // 输入中 Delete 删字，不删元素。
+        a.session.selected_id = Some(id);
+        a.text = Some(TextDraft::new(Point { x: 0.0, y: 0.0 }));
+        assert!(!a.delete_selected());
+        assert_eq!(a.session.elements.len(), 1);
+    }
+
     #[test]
     fn drag_is_consumed_by_drawing_tools_only() {
         let mut a = AnnotationState::new();
@@ -946,5 +1381,168 @@ mod tests {
         a.text_style_open = true;
         a.close_popups();
         assert!(!a.text_style_open);
+    }
+
+    fn draft(a: &AnnotationState) -> &TextDraft {
+        a.text.as_ref().expect("draft open")
+    }
+
+    #[test]
+    fn shift_arrows_select_and_typing_replaces_the_selection() {
+        let mut a = AnnotationState::new();
+        let id = text_tool_draft(&mut a);
+        assert!(a.ime_replace(None, "abcd"));
+        key(&mut a, "home");
+        a.text_key("right", SHIFT, || None);
+        a.text_key("right", SHIFT, || None);
+        assert_eq!(draft(&a).selection(), Some(0..2));
+        let ime = a.ime_selected_range().unwrap();
+        assert_eq!(ime.range, 0..2, "IME sees the selection");
+        assert!(!ime.reversed, "caret at the end of the selection");
+        assert!(a.ime_replace(None, "X"));
+        assert_eq!(element_text(&a, id), "Xcd");
+        assert_eq!(draft(&a).selection(), None);
+        // Shift+End 往后选，Shift+Left 收回一格；插入点在前时 reversed。
+        a.text_key("end", SHIFT, || None);
+        assert_eq!(draft(&a).selection(), Some(1..3));
+        key(&mut a, "home");
+        a.text_key("end", SHIFT, || None);
+        a.text_key("home", SHIFT, || None);
+        assert_eq!(draft(&a).selection(), None, "back to the anchor");
+        key(&mut a, "end");
+        a.text_key("left", SHIFT, || None);
+        a.text_key("left", SHIFT, || None);
+        assert!(a.ime_selected_range().unwrap().reversed);
+        // 不带 Shift 的左 / 右收到选区的一头。
+        key(&mut a, "right");
+        assert_eq!(draft(&a).selection(), None);
+        assert_eq!(draft(&a).caret, 3, "right -> selection end");
+        a.text_key("left", SHIFT, || None);
+        key(&mut a, "left");
+        assert_eq!(draft(&a).caret, 2, "left -> selection start");
+        // 退格 / Delete 删整段选区。
+        a.text_key("left", SHIFT, || None);
+        key(&mut a, "delete");
+        assert_eq!(element_text(&a, id), "Xd");
+        a.text_key("right", SHIFT, || None);
+        key(&mut a, "backspace");
+        assert_eq!(element_text(&a, id), "X");
+        // 整个草稿仍只记一条撤销。
+        assert_eq!(a.text_key("enter", CTRL, || None), TextKey::Commit);
+        assert!(a.session.undo());
+        assert!(a.session.elements.is_empty());
+    }
+
+    #[test]
+    fn ctrl_a_copy_cut_and_paste_over_a_selection() {
+        let mut a = AnnotationState::new();
+        let id = text_tool_draft(&mut a);
+        assert!(a.ime_replace(None, "hello"));
+        assert_eq!(
+            a.text_key("c", CTRL, || None),
+            TextKey::Handled,
+            "nothing selected: Ctrl+C copies nothing but stays with the text (Snow Shot)"
+        );
+        assert_eq!(a.text_key("a", CTRL, || None), TextKey::Handled);
+        assert_eq!(draft(&a).selection(), Some(0..5));
+        assert_eq!(
+            a.text_key("c", CTRL, || None),
+            TextKey::Copy("hello".to_string())
+        );
+        assert_eq!(element_text(&a, id), "hello", "copy leaves the text");
+        // 粘贴替换选区。
+        a.text_key("v", CTRL, || Some("a\r\nb".to_string()));
+        assert_eq!(element_text(&a, id), "a\nb");
+        a.text_key("a", CTRL, || None);
+        assert_eq!(
+            a.text_key("x", CTRL, || None),
+            TextKey::Copy("a\nb".to_string())
+        );
+        assert_eq!(element_text(&a, id), "");
+        assert_eq!(
+            a.text_key("x", CTRL, || None),
+            TextKey::Handled,
+            "nothing selected: Ctrl+X cuts nothing but stays with the text"
+        );
+        // 空剪贴板不吞选区。
+        assert!(a.ime_replace(None, "xy"));
+        a.text_key("a", CTRL, || None);
+        a.text_key("v", CTRL, || None);
+        assert_eq!(element_text(&a, id), "xy");
+        assert_eq!(draft(&a).selection(), Some(0..2));
+    }
+
+    #[test]
+    fn composing_over_a_selection_replaces_it() {
+        let mut a = AnnotationState::new();
+        text_tool_draft(&mut a);
+        assert!(a.ime_replace(None, "abcd"));
+        key(&mut a, "home");
+        key(&mut a, "right");
+        a.text_key("right", SHIFT, || None);
+        a.text_key("right", SHIFT, || None);
+        assert!(a.ime_replace_and_mark(None, "ni"));
+        assert_eq!(draft(&a).buf, "anid");
+        assert_eq!(draft(&a).selection(), None);
+        // 组合中 Shift+方向键 / Ctrl+A 不动草稿。
+        a.text_key("left", SHIFT, || None);
+        a.text_key("a", CTRL, || None);
+        assert_eq!(draft(&a).selection(), None);
+        assert!(a.ime_replace(None, "你"));
+        assert_eq!(draft(&a).buf, "a你d");
+    }
+
+    #[test]
+    fn click_places_the_caret_and_drag_selects() {
+        let mut a = AnnotationState::new();
+        let id = text_tool_draft(&mut a);
+        assert!(a.ime_replace(None, "abcd"));
+        let el = a.session.elements.iter().find(|e| e.id == id).unwrap();
+        let placement = text_placement(el).unwrap();
+        let (line, x, y) = placement.lines[0].clone();
+        assert_eq!(line, "abcd");
+        let Shape::Text { font_size, .. } = &el.shape else {
+            panic!("not text");
+        };
+        let font = bubble::Font {
+            size: *font_size,
+            bold: false,
+        };
+        let measure = a.session.measure;
+        let w = |s: &str| measure(s, font, None).width;
+        let mid_y = y + placement.line_height / 2.0;
+        // 点在 b 和 c 之间（略偏右）。
+        let at = Point {
+            x: x + w("ab") + 1.0,
+            y: mid_y,
+        };
+        assert!(a.text_press(at), "press on the draft is taken");
+        assert_eq!(draft(&a).caret, 2);
+        assert!(draft(&a).selecting);
+        assert!(a.ime_replace(None, "X"));
+        assert_eq!(element_text(&a, id), "abXcd");
+        // 按下再拖到行尾：选中 "cd"。
+        let down = Point {
+            x: x + w("abX") + 1.0,
+            y: mid_y,
+        };
+        assert!(a.text_press(down));
+        assert!(a.drag(
+            down,
+            Point {
+                x: x + w("abXcd") + 50.0,
+                y: mid_y
+            }
+        ));
+        assert_eq!(draft(&a).selection(), Some(3..5));
+        assert!(!a.release(down), "release ends the drag selection");
+        assert!(!draft(&a).selecting);
+        assert_eq!(draft(&a).selection(), Some(3..5), "selection stays");
+        // 按在草稿外面：不接，宿主照旧提交。
+        assert!(!a.text_press(Point {
+            x: x + 5000.0,
+            y: mid_y
+        }));
+        assert!(a.text.is_some(), "text_press never commits by itself");
     }
 }

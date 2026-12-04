@@ -26,13 +26,14 @@ use crate::overlay::editor::{
     text_placement, ArrowEnds, ArrowHead, BadgeStyle, Element, LineStyle, PressKind, Session,
     Shape, SpotlightKind, TextAlign, TextFrame, Tool, TEXT_FONT_SIZE,
 };
-use crate::overlay::{text_raster, theme, toolbar};
+use crate::overlay::{text_edit, text_raster, theme, toolbar};
 
 // ---- text draft -----------------------------------------------------------
 
-/// A text annotation being typed. The caret is always at the end, so the IME
-/// plumbing below is the minimum the platform needs: append committed text,
-/// keep the composition string marked so the next update replaces it.
+/// A text annotation being typed. `caret` is a byte index into `buf`: typed and
+/// IME text goes in at the caret, the composition string stays marked so the
+/// next update replaces it, and the caret can move (`text_edit`) across
+/// wrapped and explicit lines.
 pub struct TextDraft {
     /// Edit-space origin of the text.
     pub pt: Point,
@@ -40,6 +41,13 @@ pub struct TextDraft {
     /// Byte range of the IME composition (未上屏) text inside `buf`; the next
     /// composition update or result replaces exactly this range.
     pub marked: Option<Range<usize>>,
+    /// 插入点（`buf` 的字节下标，总在字符边界上）。
+    pub caret: usize,
+    /// 选区的另一端（Shift+方向键 / Ctrl+A / 拖选）；`None` 或等于插入点
+    /// 时没有选区。输入、粘贴、退格、Delete 都先替换掉选区。
+    pub anchor: Option<usize>,
+    /// 正在按住鼠标拖选（`AnnotationState::text_press` 打开，松开时关）。
+    pub selecting: bool,
     /// 提交时写回的已有元素（刚拖出的气泡）；`None` 表示新建一段文字。
     /// 目标跟着草稿走：草稿被丢弃，目标也一起消失，不会写进别的元素。
     pub target: Option<u64>,
@@ -51,6 +59,9 @@ impl TextDraft {
             pt,
             buf: String::new(),
             marked: None,
+            caret: 0,
+            anchor: None,
+            selecting: false,
             target: None,
         }
     }
@@ -67,6 +78,7 @@ impl TextDraft {
                 x: el.bounds.x,
                 y: el.bounds.y,
             },
+            caret: buf.len(),
             buf,
             target: Some(el.id),
             ..Self::new(Point { x: 0.0, y: 0.0 })
@@ -97,12 +109,20 @@ impl TextDraft {
             .map(Self::for_element)
     }
 
-    /// 把插入点（输入法候选框的位置）挪到元素最后一行。
+    /// 把输入法候选框的位置挪到插入点所在的行（行首 x：精确的字符 x 要
+    /// 测量，候选框停在行首附近就够了）。
     fn follow(&mut self, el: &Element) {
         let Some(placement) = text_placement(el) else {
             return;
         };
-        match placement.lines.last() {
+        let line = match &el.shape {
+            Shape::Text { layout, .. } => {
+                let spans = text_edit::line_spans(&self.buf, &layout.lines);
+                text_edit::caret_line_col(&spans, self.caret).0
+            }
+            _ => 0,
+        };
+        match placement.lines.get(line).or(placement.lines.last()) {
             Some((_, x, y)) => {
                 self.pt = Point {
                     x: placement.content.map_or(*x, |(left, _)| left),
@@ -128,12 +148,73 @@ impl TextDraft {
         buf[range].to_string()
     }
 
+    /// 报给输入法的选区：有选区时是选区（插入点在前面时 `reversed`），
+    /// 否则是插入点。
     pub fn selected_range(&self) -> UTF16Selection {
-        let end = byte_to_utf16(&self.buf, self.buf.len());
-        UTF16Selection {
-            range: end..end,
-            reversed: false,
+        let caret = self.caret_index();
+        match self.selection() {
+            Some(sel) => UTF16Selection {
+                range: byte_to_utf16(&self.buf, sel.start)..byte_to_utf16(&self.buf, sel.end),
+                reversed: caret == sel.start,
+            },
+            None => {
+                let at = byte_to_utf16(&self.buf, caret);
+                UTF16Selection {
+                    range: at..at,
+                    reversed: false,
+                }
+            }
         }
+    }
+
+    /// 选中的字节区间（排好前后、对齐字符边界）；没有选区时 `None`。
+    pub fn selection(&self) -> Option<Range<usize>> {
+        let anchor = text_edit::clamp(&self.buf, self.anchor?);
+        let caret = self.caret_index();
+        (anchor != caret).then(|| anchor.min(caret)..anchor.max(caret))
+    }
+
+    /// 选中的文字（Ctrl+C / Ctrl+X）。
+    pub fn selected_text(&self) -> Option<String> {
+        self.selection().map(|r| self.buf[r].to_string())
+    }
+
+    /// Ctrl+A：全选。组合输入中不动。返回选区是否变了。
+    pub fn select_all(&mut self) -> bool {
+        if self.marked.is_some() {
+            return false;
+        }
+        let before = self.selection();
+        self.anchor = Some(0);
+        self.caret = self.buf.len();
+        self.selection() != before
+    }
+
+    /// 删掉选区，插入点落在选区开头。没有选区时返回 false。
+    fn delete_selection(&mut self) -> bool {
+        let Some(sel) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+        self.buf.replace_range(sel.clone(), "");
+        self.caret = sel.start;
+        self.anchor = None;
+        true
+    }
+
+    /// Ctrl+X：剪下选中的文字（返回给宿主写剪贴板）。组合输入中不动。
+    pub fn cut(&mut self) -> Option<String> {
+        if self.marked.is_some() {
+            return None;
+        }
+        let text = self.selected_text()?;
+        self.delete_selection();
+        Some(text)
+    }
+
+    /// 插入点，收进缓冲区并对齐到字符边界（缓冲区被外部改短时也安全）。
+    pub fn caret_index(&self) -> usize {
+        text_edit::clamp(&self.buf, self.caret)
     }
 
     pub fn marked_range(&self) -> Option<Range<usize>> {
@@ -145,23 +226,58 @@ impl TextDraft {
         self.marked = None;
     }
 
+    /// 输入法要替换的区间：平台给的区间，否则组合中的文字，否则选区，
+    /// 否则插入点（打字 / 开始组合都替换掉选区）。
     fn resolve(&self, range_utf16: Option<Range<usize>>) -> Range<usize> {
+        let at = self.caret_index();
         range_utf16
             .map(|r| utf16_to_byte(&self.buf, r.start)..utf16_to_byte(&self.buf, r.end))
             .or_else(|| self.marked.clone())
-            .unwrap_or(self.buf.len()..self.buf.len())
+            .or_else(|| self.selection())
+            .unwrap_or(at..at)
+    }
+
+    /// 还能放下的字节数（替换掉 `range` 之后）。
+    fn room(&self, range: &Range<usize>) -> usize {
+        text_edit::MAX_TEXT_BYTES.saturating_sub(self.buf.len() - range.len())
     }
 
     pub fn replace(&mut self, range_utf16: Option<Range<usize>>, new_text: &str) {
         let range = self.resolve(range_utf16);
-        self.buf.replace_range(range, new_text);
+        let new_text = text_edit::normalize_insert(new_text, self.room(&range));
+        self.buf.replace_range(range.clone(), &new_text);
         self.marked = None;
+        self.anchor = None;
+        self.caret = range.start + new_text.len();
     }
 
     pub fn replace_and_mark(&mut self, range_utf16: Option<Range<usize>>, new_text: &str) {
         let range = self.resolve(range_utf16);
-        self.buf.replace_range(range.clone(), new_text);
+        let new_text = text_edit::normalize_insert(new_text, self.room(&range));
+        self.buf.replace_range(range.clone(), &new_text);
         self.marked = (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
+        self.anchor = None;
+        self.caret = range.start + new_text.len();
+    }
+
+    /// 在插入点插入文字（换行、粘贴），先替换掉选区；规则同 `replace`：
+    /// `\r\n` 归一成 `\n`、去掉控制字符、总长不超过上限。组合输入中不插
+    /// （输入法拥有这段文字）。返回文字是否变了。
+    pub fn insert(&mut self, text: &str) -> bool {
+        if self.marked.is_some() {
+            return false;
+        }
+        let at = self.caret_index();
+        let range = self.selection().unwrap_or(at..at);
+        let text = text_edit::normalize_insert(text, self.room(&range));
+        if text.is_empty() {
+            // 空粘贴不吞选区。
+            return false;
+        }
+        self.buf.replace_range(range.clone(), &text);
+        self.caret = range.start + text.len();
+        self.anchor = None;
+        true
     }
 
     /// Mid-composition the IME owns Backspace; returns whether a char went.
@@ -169,7 +285,52 @@ impl TextDraft {
         if self.marked.is_some() {
             return false;
         }
-        self.buf.pop().is_some()
+        if self.delete_selection() {
+            return true;
+        }
+        let at = self.caret_index();
+        if at == 0 {
+            return false;
+        }
+        let from = text_edit::prev_boundary(&self.buf, at);
+        self.buf.replace_range(from..at, "");
+        self.caret = from;
+        true
+    }
+
+    /// Delete：删掉插入点后面的一个字符。组合输入中交给输入法。
+    pub fn delete_forward(&mut self) -> bool {
+        if self.marked.is_some() {
+            return false;
+        }
+        if self.delete_selection() {
+            return true;
+        }
+        let at = self.caret_index();
+        if at >= self.buf.len() {
+            return false;
+        }
+        let to = text_edit::next_boundary(&self.buf, at);
+        self.buf.replace_range(at..to, "");
+        self.caret = at;
+        true
+    }
+
+    /// 移动插入点；`extend` 时保留（或从当前插入点开始）选区的另一端，
+    /// 即 Shift+方向键 / 拖选。组合输入中不动。返回插入点或选区是否变了。
+    pub fn set_caret(&mut self, to: usize, extend: bool) -> bool {
+        if self.marked.is_some() {
+            return false;
+        }
+        let before = (self.caret_index(), self.selection());
+        let at = before.0;
+        self.anchor = if extend {
+            Some(self.anchor.map_or(at, |a| text_edit::clamp(&self.buf, a)))
+        } else {
+            None
+        };
+        self.caret = text_edit::clamp(&self.buf, to);
+        (self.caret_index(), self.selection()) != before
     }
 
     /// Where the IME parks its candidate window: the whole draft line, not the
@@ -1525,20 +1686,53 @@ pub fn text_layer(layer: TextLayer<'_>) -> impl IntoElement {
             let placement = text_placement(el)?;
             let caret = editing == Some(el.id);
             let mut lines = placement.lines.clone();
-            if caret {
-                match lines.last_mut() {
-                    Some(last) => last.0.push('|'),
-                    None => {
-                        // 空文字：插入点按对齐落在内容框里垂直居中（带框）或
-                        // 外接框顶边（纯文字）。
-                        let at = placement.empty_anchor(el.bounds);
-                        lines.push(("|".to_string(), at.x, at.y));
-                    }
+            // 插入点：所在视觉行 + 行内字节偏移。画成一根不占宽度的细竖条，
+            // 不再往行里拼 '|'，所以插入点在行中间时后面的字不会被挤开，
+            // 居中 / 右对齐的行也不会因为插入点而挪动。导出从不画插入点。
+            let caret_at = caret.then(|| {
+                if lines.is_empty() {
+                    // 空文字：插入点按对齐落在内容框里垂直居中（带框）或
+                    // 外接框顶边（纯文字）。
+                    let at = placement.empty_anchor(el.bounds);
+                    lines.push((String::new(), at.x, at.y));
+                    return (0, 0);
                 }
-            }
+                let text = match &el.shape {
+                    Shape::Text { text, .. } => text.as_str(),
+                    _ => "",
+                };
+                let rows: Vec<String> = lines.iter().map(|(l, _, _)| l.clone()).collect();
+                let spans = text_edit::line_spans(text, &rows);
+                let at = draft.map_or(text.len(), |d| d.caret_index());
+                let (row, col) = text_edit::caret_line_col(&spans, at);
+                let row = row.min(lines.len() - 1);
+                (row, text_edit::clamp(&lines[row].0, col))
+            });
+            // 选区：每个视觉行上选中的行内区间（只在实时预览里画高亮，
+            // 导出不画）。
+            let selected: Vec<Option<(usize, usize)>> =
+                match (caret, draft.and_then(|d| d.selection())) {
+                    (true, Some(sel)) => {
+                        let text = match &el.shape {
+                            Shape::Text { text, .. } => text.as_str(),
+                            _ => "",
+                        };
+                        let rows: Vec<String> = lines.iter().map(|(l, _, _)| l.clone()).collect();
+                        text_edit::line_spans(text, &rows)
+                            .into_iter()
+                            .zip(&lines)
+                            .map(|(span, (line, _, _))| {
+                                text_edit::selection_on_line(span, (sel.start, sel.end)).map(
+                                    |(a, b)| (text_edit::clamp(line, a), text_edit::clamp(line, b)),
+                                )
+                            })
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                };
             let size = px(*font_size as f32 / scale);
             let line_height = px(placement.line_height as f32 / scale);
-            let line_div = |line: &str, x: f64, y: f64, dx: f32, dy: f32, color: u32| {
+            let line_div = |child: AnyElement, x: f64, y: f64, dx: f32, dy: f32, color: u32| {
                 let top = (y - offset.y) as f32 / scale + dy;
                 let d = div()
                     .absolute()
@@ -1568,20 +1762,35 @@ pub fn text_layer(layer: TextLayer<'_>) -> impl IntoElement {
                         .justify_center(),
                     TextAlign::Right => d.left(px(anchor - wide)).w(px(wide)).flex().justify_end(),
                 };
-                d.child(line.to_string()).into_any_element()
+                d.child(child).into_any_element()
             };
             let mut parts: Vec<AnyElement> = Vec::new();
+            // 选区高亮垫在所有文字（含描边）下面：整行用透明字排一遍，
+            // 只给选中的那段铺底色，宽度和对齐跟真正的文字一样。
+            for (i, (line, x, y)) in lines.iter().enumerate() {
+                if let Some(Some((a, b))) = selected.get(i) {
+                    let child = selection_row(line, *a, *b, line_height).into_any_element();
+                    parts.push(line_div(child, *x, *y, 0.0, 0.0, 0));
+                }
+            }
             if *outline_width > 0.0 {
                 let r = (*outline_width).round().max(1.0) as f32 / scale;
                 for (dx, dy) in text_outline_offsets(r) {
                     for (line, x, y) in &lines {
-                        parts.push(line_div(line, *x, *y, dx, dy, *outline_color));
+                        let child = line.clone().into_any_element();
+                        parts.push(line_div(child, *x, *y, dx, dy, *outline_color));
                     }
                 }
             }
             let color = element_text_argb(el);
-            for (line, x, y) in &lines {
-                parts.push(line_div(line, *x, *y, 0.0, 0.0, color));
+            for (i, (line, x, y)) in lines.iter().enumerate() {
+                let child = match caret_at {
+                    Some((row, col)) if row == i => {
+                        caret_row(line, col, line_height, scale, color).into_any_element()
+                    }
+                    _ => line.clone().into_any_element(),
+                };
+                parts.push(line_div(child, *x, *y, 0.0, 0.0, color));
             }
             let group = div().children(parts);
             Some(if caret { group.occlude() } else { group })
@@ -1595,6 +1804,53 @@ pub fn text_layer(layer: TextLayer<'_>) -> impl IntoElement {
         .h(px(frame.height as f32))
         .overflow_hidden()
         .children(committed)
+}
+
+/// 文字选区的底色（实时预览专用，导出不画）。
+const SELECTION_ARGB: u32 = 0x6633_99FF;
+
+/// 选区高亮行：`前半 | 选中 | 后半`，字是透明的（由调用方给透明色），
+/// 只有选中段铺底色，所以宽度、对齐都和真正那一行一致。
+fn selection_row(line: &str, from: usize, to: usize, line_height: Pixels) -> gpui::Div {
+    let to = to.min(line.len());
+    let from = from.min(to);
+    let (before, rest) = line.split_at(from);
+    let (picked, after) = rest.split_at(to - from);
+    div()
+        .flex()
+        .flex_row()
+        .h(line_height)
+        .when(!before.is_empty(), |d| d.child(before.to_string()))
+        .child(
+            div()
+                .h(line_height)
+                .bg(argb_color(SELECTION_ARGB))
+                .child(picked.to_string()),
+        )
+        .when(!after.is_empty(), |d| d.child(after.to_string()))
+}
+
+/// 插入点所在的一行：`前半 | 插入点 | 后半`。插入点是一个 0 宽的盒子，
+/// 里面绝对定位一根细竖条，所以整行宽度和不带插入点时一样。
+fn caret_row(line: &str, col: usize, line_height: Pixels, scale: f32, color: u32) -> gpui::Div {
+    let (before, after) = line.split_at(col.min(line.len()));
+    let bar_w = (2.0 / scale).max(1.0);
+    let caret = div().relative().w(px(0.)).h(line_height).child(
+        div()
+            .absolute()
+            .top(px(0.))
+            .left(px(-bar_w / 2.0))
+            .w(px(bar_w))
+            .h(line_height)
+            .bg(argb_color(color)),
+    );
+    div()
+        .flex()
+        .flex_row()
+        .h(line_height)
+        .when(!before.is_empty(), |d| d.child(before.to_string()))
+        .child(caret)
+        .when(!after.is_empty(), |d| d.child(after.to_string()))
 }
 
 /// Number bubbles live in the element tree like text (they are not a vector

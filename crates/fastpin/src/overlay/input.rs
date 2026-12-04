@@ -1,6 +1,8 @@
 //! 输入：鼠标按下/移动/抬起、选区拖拽与点击动作、快捷键与撤销重做、Focusable 与 IME（EntityInputHandler）。从 overlay/mod.rs 原样搬出（A3-O7）。
 
+use super::annotation::{TextKey, TextKeyMods};
 use super::*;
+use gpui::ClipboardItem;
 
 const MIN_RECT: f64 = 5.0;
 
@@ -188,6 +190,15 @@ impl OverlayView {
             "root mouse_down: canvas phase={:?} tool={:?} mouse=({:.0},{:.0})",
             self.phase, self.ann.session.tool, self.mouse.x, self.mouse.y
         ));
+        // 按在正在输入的文字上：放插入点 / 开始拖选，不提交草稿（拖动和
+        // 松开走 `ann.drag` / `ann.release`）。按在别处照旧提交。
+        if self.phase == Phase::Active && self.ann.text_press(self.mouse) {
+            self.press.down = true;
+            self.press.down_pt = self.mouse;
+            self.press.hit = SelectionHitKind::None;
+            cx.notify();
+            return;
+        }
         self.commit_text_draft();
         // A left double-click on a finished crop runs the configured shortcut.
         // When it closes the overlay the matching release is swallowed by the
@@ -592,8 +603,10 @@ impl OverlayView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Enter 在文字里换行（Snow Shot 同）；Ctrl+Enter / Esc / 点别处结束
+        // 输入，见 `on_key_down` / `cancel_action`。
         if self.ann.text.is_some() {
-            self.commit_text_draft();
+            self.ann.newline();
             cx.notify();
             return;
         }
@@ -638,10 +651,11 @@ impl OverlayView {
         cx.notify();
     }
 
-    /// Only Backspace lives here. Characters arrive through the
-    /// `EntityInputHandler` below (WM_CHAR and the IME result string), which is
-    /// also what makes Chinese input work; inserting `key_char` as well would
-    /// type every Latin key twice.
+    /// Editing keys only (caret movement, Backspace / Delete, Shift+Enter,
+    /// Ctrl+Enter, Ctrl+V; see `AnnotationState::text_key`). Characters
+    /// arrive through the `EntityInputHandler` below (WM_CHAR and the IME
+    /// result string), which is also what makes Chinese input work; inserting
+    /// `key_char` as well would type every Latin key twice.
     pub(super) fn on_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -649,9 +663,30 @@ impl OverlayView {
         cx: &mut Context<Self>,
     ) {
         if self.ann.text.is_some() {
-            if event.keystroke.key == "backspace" && self.ann.backspace() {
-                cx.notify();
+            let key = event.keystroke.key.as_str();
+            let mods = TextKeyMods::from(&event.keystroke.modifiers);
+            let paste = || cx.read_from_clipboard().and_then(|item| item.text());
+            match self.ann.text_key(key, mods, paste) {
+                TextKey::Ignored => {}
+                TextKey::Copy(text) => {
+                    // 输入中 Ctrl+C / Ctrl+X 复制 / 剪切选中的文字（同 Snow Shot）。
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                TextKey::Handled | TextKey::Commit => {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
             }
+            return;
+        }
+        // Delete / Backspace 删除选中的元素（一条可撤销记录）。
+        if matches!(event.keystroke.key.as_str(), "delete" | "backspace")
+            && !event.keystroke.modifiers.modified()
+            && self.ann.delete_selected()
+        {
+            cx.notify();
             return;
         }
         // Plain `c` / `f` are colour-picker shortcuts outside text editing.

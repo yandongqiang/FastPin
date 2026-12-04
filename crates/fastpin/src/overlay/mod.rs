@@ -14,6 +14,7 @@ mod long;
 mod paint;
 mod picker;
 mod recognize;
+pub(crate) mod text_edit;
 pub(crate) mod text_raster;
 pub(crate) mod theme;
 pub(crate) mod toolbar;

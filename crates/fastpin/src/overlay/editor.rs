@@ -1829,6 +1829,31 @@ impl Session {
         }
     }
 
+    /// Delete / Backspace without a text draft: removes the selected element
+    /// (one undoable `Remove`, same record the eraser writes). Only while the
+    /// selection is shown (select / bubble tools) and no press is in flight.
+    pub fn delete_selected(&mut self) -> bool {
+        if self.dragging || !matches!(self.tool, Tool::Select | Tool::SpeechBubble) {
+            return false;
+        }
+        let Some(id) = self.selected_id else {
+            return false;
+        };
+        if self.editing_id() == Some(id) {
+            return false;
+        }
+        let Some(el) = self.elements.iter().find(|e| e.id == id).cloned() else {
+            self.selected_id = None;
+            return false;
+        };
+        crate::perf::log_diag(&format!("delete selected id={id}"));
+        self.selected_id = None;
+        self.reedit = None;
+        self.history
+            .execute(&mut self.elements, Command::Remove { id, el });
+        true
+    }
+
     pub fn pointer_moved(&mut self, pt: Point) {
         if !self.dragging {
             return;

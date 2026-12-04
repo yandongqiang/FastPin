@@ -24,11 +24,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    actions, canvas, div, img, prelude::*, px, size, App, AsyncApp, Bounds, Context, CursorStyle,
-    DispatchPhase, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable, ImageSource,
-    KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point as GpuiPoint, Render, RenderImage, ScrollDelta, ScrollEvent, UTF16Selection, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
+    actions, canvas, div, img, prelude::*, px, size, App, AsyncApp, Bounds, ClipboardItem, Context,
+    CursorStyle, DispatchPhase, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable,
+    ImageSource, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point as GpuiPoint, Render, RenderImage, ScrollDelta, ScrollEvent,
+    UTF16Selection, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
 };
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -47,7 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::geom::{Point, Rect};
 use crate::overlay::annotate;
-use crate::overlay::annotation;
+use crate::overlay::annotation::{self, TextKey, TextKeyMods};
 use crate::overlay::theme;
 use crate::pin_edit;
 use crate::pin_snap::{
@@ -1543,14 +1543,23 @@ impl PinView {
         cx.notify();
     }
 
-    /// Enter: commits a text draft, else finishes an edit, else confirms a
-    /// pending stitch.
+    /// Enter: a newline in a text draft, else finishes an edit, else confirms
+    /// a pending stitch.
     fn confirm(&mut self, _: &ConfirmStitch, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing() {
             let group = self.group();
-            let committed = pin_edit::edit_for_group(group)
-                .is_some_and(|edit| edit.borrow_mut().ann.commit_text());
-            if committed {
+            // Enter 在文字里换行（Snow Shot 同）；Ctrl+Enter / Esc / 点别处
+            // 结束输入。没有草稿时 Enter 完成编辑。
+            let in_text = pin_edit::edit_for_group(group).is_some_and(|edit| {
+                let ann = &mut edit.borrow_mut().ann;
+                if ann.text.is_some() {
+                    ann.newline();
+                    true
+                } else {
+                    false
+                }
+            });
+            if in_text {
                 refresh_group(cx, group);
                 cx.notify();
             } else {
@@ -1698,14 +1707,20 @@ impl PinView {
         {
             let e = &mut *edit.borrow_mut();
             e.ann.close_popups();
-            e.ann.commit_text();
-            // Unlike the overlay (select tool: plain pointer_pressed; drawing
-            // tools only inside the crop), the pin runs the full press for
-            // every tool anywhere on the canvas.
-            if e.ann.press(pt) {
-                self.edit_down = None;
-            } else {
+            // 按在正在输入的文字上：放插入点 / 开始拖选，不提交草稿；拖动
+            // 和松开走 `ann.drag` / `ann.release`（`edit_down` 让它们继续）。
+            if e.ann.text_press(pt) {
                 self.edit_down = Some(pt);
+            } else {
+                e.ann.commit_text();
+                // Unlike the overlay (select tool: plain pointer_pressed; drawing
+                // tools only inside the crop), the pin runs the full press for
+                // every tool anywhere on the canvas.
+                if e.ann.press(pt) {
+                    self.edit_down = None;
+                } else {
+                    self.edit_down = Some(pt);
+                }
             }
         }
         refresh_group(cx, group);
@@ -1741,18 +1756,39 @@ impl PinView {
         cx.notify();
     }
 
-    /// Only Backspace lives here. Characters arrive through the
+    /// Editing keys only (caret movement, Backspace / Delete, Shift+Enter,
+    /// Ctrl+Enter, Ctrl+V; see `AnnotationState::text_key`), plus Delete /
+    /// Backspace removing the selected element. Characters arrive through the
     /// `EntityInputHandler` below (WM_CHAR and the IME result string).
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key != "backspace" {
-            return;
-        }
         let group = self.group();
         let Some(edit) = pin_edit::edit_for_group(group) else {
             return;
         };
-        let went = edit.borrow_mut().ann.backspace();
-        if went {
+        let key = event.keystroke.key.as_str();
+        let handled = {
+            let ann = &mut edit.borrow_mut().ann;
+            if ann.text.is_some() {
+                let mods = TextKeyMods::from(&event.keystroke.modifiers);
+                let paste = || cx.read_from_clipboard().and_then(|item| item.text());
+                match ann.text_key(key, mods, paste) {
+                    TextKey::Ignored => false,
+                    // Ctrl+C / Ctrl+X 复制 / 剪切选中的文字（有草稿时
+                    // `copy` 把 Ctrl+C 放行到这里，同 Snow Shot）。
+                    TextKey::Copy(text) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        true
+                    }
+                    TextKey::Handled | TextKey::Commit => true,
+                }
+            } else {
+                matches!(key, "delete" | "backspace")
+                    && !event.keystroke.modifiers.modified()
+                    && ann.delete_selected()
+            }
+        };
+        if handled {
+            cx.stop_propagation();
             refresh_group(cx, group);
             cx.notify();
         }
@@ -2182,7 +2218,19 @@ impl PinView {
     // ---- export ---------------------------------------------------------------
 
     fn copy(&mut self, _: &CopyPin, window: &mut Window, cx: &mut Context<Self>) {
+        // 正在输入文字时 Ctrl+C 归文字（同 Snow Shot：贴图的复制快捷键在
+        // `hasActiveTextEditing()` 时不生效）：放行按键，让 `on_key_down`
+        // 复制选中的文字（没选区就什么也不做）。
+        if self.text_draft_open() {
+            cx.propagate();
+            return;
+        }
         self.export(window, cx, false, true);
+    }
+
+    /// Whether this pin's group is being edited with a text draft open.
+    fn text_draft_open(&self) -> bool {
+        pin_edit::edit_for_group(self.group()).is_some_and(|e| e.borrow().ann.text.is_some())
     }
 
     fn save(&mut self, _: &SavePin, window: &mut Window, cx: &mut Context<Self>) {

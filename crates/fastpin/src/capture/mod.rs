@@ -5,7 +5,7 @@ mod wgc;
 
 use std::time::Instant;
 
-pub use d3d::{drop_gpu_resources, texture_desc, Gpu, GpuShaders, RestoreGpu};
+pub use d3d::{drop_gpu_resources, Gpu, GpuShaders, RestoreGpu};
 pub use monitors::{
     dxgi_allowed, enumerate_monitors, foreground_covers_monitor, monitor_from_foreground,
     query_d3d_fullscreen_notification, query_monitor_exclusive, virtual_desktop, MonitorInfo,
@@ -385,31 +385,27 @@ pub fn capture_for_action(
     }
     perf.mark("T4");
 
-    // TEMP-DIAG (remove): is the zero introduced before or by the tonemap blit?
-    {
-        let dc = texture_desc(&composite);
-        let n = gpu
-            .sample_frame_nonzero(ctx, &composite)
-            .unwrap_or(usize::MAX);
-        crate::perf::log_diag(&format!(
-            "[diag] capture composite {}x{} fmt={:?} any_hdr={any_hdr} nonzero={n}",
-            dc.Width, dc.Height, dc.Format
-        ));
-    }
-
     // 最终 tonemap 作用于整张合成图，只能用一个白点；与 prepare_capture 中的
     // sdr_white 计算保持一致（目标 HDR 屏白点的最大值）。
-    let sdr_display = gpu.to_sdr_bgra(ctx, &composite, sdr_white)?;
-    // TEMP-DIAG (remove): source texture handed to the overlay / OCR.
-    {
-        let d = texture_desc(&sdr_display);
-        let n = gpu
-            .sample_frame_nonzero(ctx, &sdr_display)
-            .unwrap_or(usize::MAX);
-        crate::perf::log_diag(&format!(
-            "[diag] capture sdr_display {}x{} fmt={:?} usage={} bind={} nonzero={n}",
-            d.Width, d.Height, d.Format, d.Usage.0, d.BindFlags
-        ));
+    let mut sdr_display = gpu.to_sdr_bgra(ctx, &composite, sdr_white)?;
+    // Blank-frame guard (C2): an all-zero sdr_display cannot be a real picture
+    // (the blit forces alpha to 1), and everything downstream -- overlay, OCR,
+    // mosaic, magnifier, save/copy, fullscreen, --once-capture, long capture --
+    // reads this texture. Re-run the blit once; if it is still blank, fail so
+    // `capture_from_app` can grab a fresh frame instead of showing or exporting
+    // an empty image. A failed probe readback is only logged: the crop path has
+    // its own guard.
+    match gpu.texture_is_blank(ctx, &sdr_display) {
+        Ok(false) => {}
+        Ok(true) => {
+            crate::perf::log_app("capture: sdr_display blank after blit, re-blitting once");
+            sdr_display = gpu.to_sdr_bgra(ctx, &composite, sdr_white)?;
+            if gpu.texture_is_blank(ctx, &sdr_display).unwrap_or(false) {
+                crate::perf::log_app("capture: sdr_display still blank after re-blit");
+                return Err(Error::new(crate::black::BLANK_CAPTURE));
+            }
+        }
+        Err(e) => crate::perf::log_app(&format!("capture: blank-frame probe failed: {e}")),
     }
     perf.mark("T5");
 
@@ -444,5 +440,25 @@ pub fn crop_sdr_bgra(
         )));
     }
     let _restore = d3d::RestoreGpu::new(ctx);
-    cap.gpu.read_bgra_region(ctx, &cap.sdr_display, x, y, w, h)
+    let first = cap
+        .gpu
+        .read_bgra_region(ctx, &cap.sdr_display, x, y, w, h)?;
+    if !crate::black::is_blank(&first.0) {
+        return Ok(first);
+    }
+    // Readback guard (C2), before any annotation is composited: every crop of
+    // sdr_display (OCR / translate / pin, save / copy, fullscreen,
+    // --once-capture, long capture, mosaic preview, magnifier) goes through
+    // here. An all-zero crop is never a real picture; retry the copy once,
+    // then refuse rather than hand back an empty image.
+    crate::perf::log_app(&format!(
+        "capture: crop ({x},{y},{w},{h}) read back blank, retrying once"
+    ));
+    let second = cap
+        .gpu
+        .read_bgra_region(ctx, &cap.sdr_display, x, y, w, h)?;
+    if crate::black::is_blank(&second.0) {
+        return Err(Error::new(crate::black::BLANK_READBACK));
+    }
+    Ok(second)
 }

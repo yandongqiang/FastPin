@@ -97,8 +97,41 @@ fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(fbits)
 }
 
+/// User-facing reason when the frozen capture texture came out blank even
+/// after a re-blit and a fresh grab. The hotkey path prefixes it with
+/// "截图失败：".
+pub const BLANK_CAPTURE: &str = "截到的画面为空（显卡没有写入画面），请重新截图";
+
+/// User-facing reason when a readback of the frozen capture came back blank
+/// even after one retry.
+pub const BLANK_READBACK: &str = "截图读取失败：读回的画面为空，请重新截图再试一次";
+
+/// A BGRA8 readback of `CapturedDesktop::sdr_display` that is all zero cannot
+/// be a real picture: `ps_copy` and the tonemap shader both force alpha to 1,
+/// so even a black screen reads back as `00 00 00 FF`. All-zero means the
+/// texture was never drawn (the alternating OCR failure fixed in e17961f) or
+/// the copy into the staging texture was dropped.
+///
+/// Only for buffers read from `sdr_display`; raw WGC/DXGI frames may
+/// legitimately carry alpha 0. Stops at the first non-zero byte, so a normal
+/// frame costs a few bytes, not a scan.
+pub fn is_blank(pixels: &[u8]) -> bool {
+    pixels.iter().all(|&b| b == 0)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blank_is_all_zero_bytes_only() {
+        assert!(super::is_blank(&[0; 64]));
+        assert!(super::is_blank(&[]));
+        // A black screen after ps_copy: alpha forced to 255.
+        assert!(!super::is_blank(&[0, 0, 0, 255].repeat(16)));
+        let mut one = vec![0u8; 4096];
+        one[4095] = 1;
+        assert!(!super::is_blank(&one));
+    }
+
     use super::*;
 
     #[test]

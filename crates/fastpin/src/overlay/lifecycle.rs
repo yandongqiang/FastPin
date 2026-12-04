@@ -499,7 +499,8 @@ impl OverlayView {
     /// What OCR reads is the annotated crop, same as the C# `FlattenSelection`:
     /// a mosaic over a password must hide it from the recognizer too.
     /// 取出当前选区经标注合成后的像素。失败时带回可读的中文原因，供 OCR /
-    /// 翻译 / 贴图按钮在面板上明确告知，而不是点了没反应。
+    /// 翻译 / 贴图按钮在面板上明确告知，而不是点了没反应。读回全零在合成标注
+    /// 之前由 `crop_sdr_bgra` 拦下（画过标注也绕不过去）。
     pub(super) fn selection_pixels(
         &self,
         cx: &mut Context<Self>,
@@ -513,10 +514,7 @@ impl OverlayView {
             .ok_or_else(|| "截图数据已释放，请重新截图".to_string())?;
         let (mut px, w, h, stride) =
             crate::app::crop_from_app(cx, cap, result.x, result.y, result.w, result.h)
-                .map_err(|e| format!("裁剪选区失败：{e}"))?;
-        // 源帧采样在这里取：裁出全零时，日志能区分「源帧本身全零」与「拷贝丢失」。
-        let src_nonzero = crate::app::sample_source_nonzero(cx, cap);
-        Self::log_raw_px_nonzero(&px, w, h, stride, src_nonzero);
+                .map_err(|e| crate::app::crop_error_text("裁剪选区失败：", &e))?;
         composite::apply_annotations(
             &mut px,
             w,
@@ -526,32 +524,7 @@ impl OverlayView {
             result.y as f64,
             &result.marks,
         );
-        // 诊断：截屏像素是否为空 / 全黑，用于定位「成功/失败交替」的偶发空截屏。
-        let nonzero = px.iter().filter(|&&b| b != 0).count();
-        crate::perf::log_diag(&format!(
-            "ocr px {w}x{h} stride={stride} bytes={} nonzero={nonzero}",
-            px.len()
-        ));
-        // 读回全零不可能是真实画面：ps_copy / ps_main 都会把 alpha 强制为 1。
-        // 全零只说明截图纹理本身没画进去，不要送进 OCR 显示“未识别到文字”。
-        if px.iter().all(|&b| b == 0) {
-            return Err("截图读取失败：读回的画面为空，请重新截图再试一次".to_string());
-        }
         Ok((px, w, h, stride))
-    }
-
-    /// 原始读回（未合成标注）像素诊断，用于区分「读回空」与「标注把画面清空」。
-    /// `src_nonzero` 是源帧粗采样的非零字节数（取不到时记 na）。
-    fn log_raw_px_nonzero(px: &[u8], w: u32, h: u32, stride: u32, src_nonzero: Option<usize>) {
-        let nonzero = px.iter().filter(|&&b| b != 0).count();
-        let src = match src_nonzero {
-            Some(n) => n.to_string(),
-            None => "na".to_string(),
-        };
-        crate::perf::log_diag(&format!(
-            "ocr raw px {w}x{h} stride={stride} bytes={} nonzero={nonzero} src_nonzero={src}",
-            px.len()
-        ));
     }
 }
 

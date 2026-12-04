@@ -1,6 +1,5 @@
 //! Shared D3D11 helpers, GPU copies, HDR tonemap pass, staging readback.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::core::{Interface, PCSTR};
@@ -204,11 +203,6 @@ struct Staging {
 pub(crate) struct TextureSlot {
     tex: Option<(ID3D11Texture2D, u32, u32, DXGI_FORMAT, usize)>,
 }
-
-// TEMP-DIAG (remove): one-shot device-identity log plus a 1 s throttle for the
-// independent readback path (it copies a whole 4K texture per run).
-static DIAG_DEVICE_LOGGED: AtomicBool = AtomicBool::new(false);
-static DIAG_INDEPENDENT_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 #[derive(Clone)]
 pub struct Gpu {
@@ -425,16 +419,6 @@ impl Gpu {
             mode,
             sdr_white_nits,
         )?;
-        // TEMP-DIAG (remove): confirms which blit ran for this capture.
-        crate::perf::log_diag(&format!(
-            "[diag] to_sdr_bgra src={}x{} src_fmt={:?} hdr={hdr} mode={} -> dest {}x{}",
-            desc.Width,
-            desc.Height,
-            desc.Format,
-            if hdr { "tonemap" } else { "ps_copy" },
-            desc.Width,
-            desc.Height
-        ));
         Ok(())
     }
 
@@ -615,19 +599,25 @@ impl Gpu {
         let hdr = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
         let bpp = if hdr { 8usize } else { 4usize };
         let cols = desc.Width.min(COLS);
+        let ys: Vec<u32> = (0..ROWS)
+            .map(|row| {
+                if ROWS > 1 {
+                    row * (desc.Height - 1) / (ROWS - 1)
+                } else {
+                    0
+                }
+            })
+            .collect();
+        // All 16 scanlines in one staging copy: one GPU sync instead of 16,
+        // while still covering every row band of the frame.
+        let (lines, _) = match self.read_rows(ctx, src, &ys) {
+            Ok(v) => v,
+            Err(_) => return true,
+        };
+        let line_len = desc.Width as usize * bpp;
         let mut packed = vec![0u8; (cols as usize * ROWS as usize) * bpp];
         for row in 0..ROWS {
-            let y = if ROWS > 1 {
-                row * (desc.Height - 1) / (ROWS - 1)
-            } else {
-                0
-            };
-            // One scanline per strip: 16 small readbacks instead of a full
-            // 4K map, while still covering every row band of the frame.
-            let (px, _, _, _) = match self.read_raw_region(ctx, src, 0, y, desc.Width, 1) {
-                Ok(v) => v,
-                Err(_) => return true,
-            };
+            let px = &lines[row as usize * line_len..(row as usize + 1) * line_len];
             for col in 0..cols {
                 let x = if cols > 1 {
                     col * (desc.Width - 1) / (cols - 1)
@@ -661,108 +651,30 @@ impl Gpu {
         dark_rows >= ROWS.saturating_sub(2)
     }
 
-    // TEMP-DIAG (remove): prove whether the device our resources live on is the
-    // same object as the one behind `ctx`. `CopySubresourceRegion` returns `()`
-    // and drops a cross-device copy silently, so this is the first thing to check
-    // when a readback comes back all zero. Logs once per process.
-    fn diag_log_device(&self, ctx: &ID3D11DeviceContext) {
-        if DIAG_DEVICE_LOGGED.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        // SAFETY: `ctx` is a live context borrowed from the caller; GetDevice only
-        // returns an AddRef'd interface.
-        let ctx_ptr = match unsafe { ctx.GetDevice() } {
-            Ok(dev) => dev.as_raw() as usize,
-            Err(_) => 0,
-        };
-        let self_ptr = self.device.as_raw() as usize;
-        // SAFETY: plain query on the live `ctx`; no pointer arguments.
-        let ctx_type = unsafe { ctx.GetType() };
-        crate::perf::log_diag(&format!(
-            "[diag] readback devices: ctx_dev=0x{ctx_ptr:x} self_dev=0x{self_ptr:x} same={} ctx_type={:?}",
-            ctx_ptr == self_ptr,
-            ctx_type
-        ));
-    }
-
-    // TEMP-DIAG (remove): independent readback on a throwaway staging texture
-    // created from `ctx`'s own device. Copies the whole texture with
-    // `CopyResource` (not a boxed `CopySubresourceRegion`) and counts nonzero
-    // bytes. If the cached-staging path returns zero while this returns nonzero,
-    // the copy is the culprit rather than a zeroed source texture. Throttled to
-    // once a second because it stages the full texture.
-    fn diag_independent_readback(
+    /// Capture-side blank-frame guard: reads 4 full scanlines spread over the
+    /// frame (one staging copy, one Map) and reports whether every sampled byte
+    /// is zero. Only meaningful for `sdr_display` (see [`crate::black::is_blank`]):
+    /// a drawn frame has alpha 255 everywhere, so one non-zero byte proves it.
+    pub fn texture_is_blank(
         &self,
         ctx: &ID3D11DeviceContext,
         src: &ID3D11Texture2D,
-    ) -> Option<usize> {
+    ) -> Result<bool> {
         let desc = texture_desc(src);
         if desc.Width == 0 || desc.Height == 0 {
-            return None;
+            return Ok(true);
         }
-        {
-            let mut last = DIAG_INDEPENDENT_AT
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let now = std::time::Instant::now();
-            if let Some(prev) = *last {
-                if now.duration_since(prev) < std::time::Duration::from_secs(1) {
-                    return None;
+        let ys: Vec<u32> = (0..4u32)
+            .map(|i| {
+                if desc.Height > 1 {
+                    i * (desc.Height - 1) / 3
+                } else {
+                    0
                 }
-            }
-            *last = Some(now);
-        }
-        // SAFETY: `ctx` is a live context borrowed from the caller; GetDevice only
-        // returns an AddRef'd interface.
-        let device = unsafe { ctx.GetDevice() }.ok()?;
-        let bpp = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-            8
-        } else {
-            4
-        };
-        let staging = create_texture(
-            &device,
-            desc.Width,
-            desc.Height,
-            desc.Format,
-            Default::default(),
-            D3D11_USAGE_STAGING,
-            D3D11_CPU_ACCESS_READ.0 as u32,
-        )
-        .ok()?;
-        // SAFETY: `staging` was created on `ctx`'s own device with `src`'s size/format.
-        // The mapped slice is RowPitch*Height bytes (null/zero checked), each row read is
-        // bounds-checked against it, and Unmap runs on every path after a successful Map.
-        unsafe {
-            ctx.CopyResource(&staging, src);
-            ctx.Flush();
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            if ctx
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .is_err()
-            {
-                return None;
-            }
-            let row_pitch = mapped.RowPitch as usize;
-            let size = mapped_bytes(mapped.RowPitch, desc.Height).unwrap_or(0);
-            let mut nonzero = 0usize;
-            if size != 0 && !mapped.pData.is_null() {
-                let slice = std::slice::from_raw_parts(mapped.pData as *const u8, size);
-                let tight = desc.Width as usize * bpp;
-                for row in 0..desc.Height as usize {
-                    let start = row * row_pitch;
-                    if start + tight > size {
-                        break;
-                    }
-                    nonzero += slice[start..start + tight]
-                        .iter()
-                        .filter(|&&b| b != 0)
-                        .count();
-                }
-            }
-            ctx.Unmap(&staging, 0);
-            Some(nonzero)
-        }
+            })
+            .collect();
+        let (rows, _) = self.read_rows(ctx, src, &ys)?;
+        Ok(crate::black::is_blank(&rows))
     }
 
     fn read_raw_region(
@@ -775,7 +687,6 @@ impl Gpu {
         h: u32,
     ) -> Result<(Vec<u8>, u32, u32, u32)> {
         self.ensure_current()?;
-        self.diag_log_device(ctx);
         let desc = texture_desc(src);
         // 越界请求必须报错：静默裁剪会产出尺寸不符的图，调用方（尤其是长截图
         // 与显示器热插拔后的裁剪）无从知道画面缺了一块。image_budget 的其它
@@ -791,22 +702,37 @@ impl Gpu {
         } else {
             4
         };
-        // Reuse one staging texture per region size/format: the magnifier reads
-        // a new rectangle on every mouse-move, and a per-call CreateTexture2D was
-        // GPU allocation churn. The guard is held across copy+map so concurrent
-        // readbacks cannot map the same staging texture.
+        // The guard is held across copy+map so concurrent readbacks cannot map
+        // the same staging texture.
+        let slot = self.staging_slot(w, h, desc.Format)?;
+        let staging = slot.as_ref().map(|s| s.tex.clone()).expect("staging");
+        // Only the requested crop rectangle is copied, not the whole 4K texture.
+        let pixels = self.copy_region_and_map(ctx, &staging, src, x, y, w, h, bpp)?;
+        Ok((pixels, w, h, (w as usize * bpp) as u32))
+    }
+
+    /// Reuse one staging texture per region size/format: the magnifier reads a
+    /// new rectangle on every mouse-move, and a per-call CreateTexture2D was GPU
+    /// allocation churn. Returns the locked slot, holding a `w`x`h` staging
+    /// texture in `format` on this device.
+    fn staging_slot(
+        &self,
+        w: u32,
+        h: u32,
+        format: DXGI_FORMAT,
+    ) -> Result<std::sync::MutexGuard<'_, Option<Staging>>> {
         let mut slot = self.staging.lock().unwrap_or_else(|p| p.into_inner());
         let device_id = self.device.as_raw() as usize;
         let stale = !matches!(
             slot.as_ref(),
-            Some(s) if s.w == w && s.h == h && s.format == desc.Format && s.device == device_id
+            Some(s) if s.w == w && s.h == h && s.format == format && s.device == device_id
         );
         if stale {
             let tex = match create_texture(
                 &self.device,
                 w,
                 h,
-                desc.Format,
+                format,
                 Default::default(),
                 D3D11_USAGE_STAGING,
                 D3D11_CPU_ACCESS_READ.0 as u32,
@@ -822,36 +748,62 @@ impl Gpu {
                 tex,
                 w,
                 h,
-                format: desc.Format,
+                format,
                 device: device_id,
             });
         }
+        Ok(slot)
+    }
+
+    /// Reads whole scanlines `rows` of `src` with one staging texture, one
+    /// Flush and one Map: each row is copied into its own line of a
+    /// `width x rows.len()` staging texture. Returns the tightly packed rows and
+    /// the bytes per pixel. The near-black and blank-frame probes used to issue
+    /// one Flush + Map per row (16 GPU syncs per DXGI frame).
+    fn read_rows(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        src: &ID3D11Texture2D,
+        rows: &[u32],
+    ) -> Result<(Vec<u8>, usize)> {
+        self.ensure_current()?;
+        let desc = texture_desc(src);
+        let n = rows.len() as u32;
+        if n == 0 || desc.Width == 0 || rows.iter().any(|&y| y >= desc.Height) {
+            return Err(Error::new(format!(
+                "row readback {rows:?} is outside texture {}x{}",
+                desc.Width, desc.Height
+            )));
+        }
+        let bpp = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            8
+        } else {
+            4
+        };
+        let slot = self.staging_slot(desc.Width, n, desc.Format)?;
         let staging = slot.as_ref().map(|s| s.tex.clone()).expect("staging");
-        // Only the requested crop rectangle is copied, not the whole 4K texture.
-        let (pixels, all_zero) = self.copy_region_and_map(ctx, &staging, src, x, y, w, h, bpp)?;
-        if !all_zero {
-            return Ok((pixels, w, h, (w as usize * bpp) as u32));
+        for (i, &y) in rows.iter().enumerate() {
+            let src_box = D3D11_BOX {
+                left: 0,
+                top: y,
+                front: 0,
+                right: desc.Width,
+                bottom: y + 1,
+                back: 1,
+            };
+            // SAFETY: `staging` is Width x n in `src`'s format on the same device, so
+            // destination line `i < n` fits; the source box is one in-bounds scanline
+            // (every `y < Height` was checked above).
+            unsafe {
+                ctx.CopySubresourceRegion(&staging, 0, 0, i as u32, 0, src, 0, Some(&src_box));
+            }
         }
-        // TEMP-DIAG (remove): first crop copy was all zero — record src identity.
-        crate::perf::log_diag(&format!(
-            "[diag] readback zero: region=({x},{y},{w},{h}) src={}x{} fmt={:?}",
-            desc.Width, desc.Height, desc.Format
-        ));
-        // TEMP-DIAG (remove): compare against an independent whole-texture
-        // readback on the context's own device.
-        if let Some(n) = self.diag_independent_readback(ctx, src) {
-            crate::perf::log_diag(&format!("[diag] independent readback nonzero={n}"));
-        }
-        // 共享上下文上区域拷贝偶尔落空（暂存纹理保持初始的全零）。Flush 后
-        // 重试一次；只重试一次，免得真正的全黑画面变成死循环。
-        let (pixels, retry_zero) = self.copy_region_and_map(ctx, &staging, src, x, y, w, h, bpp)?;
-        crate::perf::log_diag(&format!("[diag] readback retry zero={retry_zero}"));
-        Ok((pixels, w, h, (w as usize * bpp) as u32))
+        let pixels = self.map_packed(ctx, &staging, desc.Width, n, bpp)?;
+        Ok((pixels, bpp))
     }
 
     /// Copy one rectangle into `staging`, commit it, map it back and repack the
-    /// tightly packed rows (the mapped row pitch is 256-byte aligned). Returns
-    /// the pixels plus whether every byte was zero.
+    /// tightly packed rows (the mapped row pitch is 256-byte aligned).
     #[allow(clippy::too_many_arguments)]
     fn copy_region_and_map(
         &self,
@@ -863,20 +815,38 @@ impl Gpu {
         w: u32,
         h: u32,
         bpp: usize,
-    ) -> Result<(Vec<u8>, bool)> {
+    ) -> Result<Vec<u8>> {
+        let src_box = D3D11_BOX {
+            left: x,
+            top: y,
+            front: 0,
+            right: x + w,
+            bottom: y + h,
+            back: 1,
+        };
         // SAFETY: the caller checked the box with `readback_region_fits` and `staging` is
-        // w x h in `src`'s format. The mapped slice covers RowPitch*h bytes and is null/size
-        // checked; rows of w*bpp <= RowPitch are copied, and every exit after Map unmaps.
+        // w x h in `src`'s format on the same device, so the copy is in bounds.
         unsafe {
-            let src_box = D3D11_BOX {
-                left: x,
-                top: y,
-                front: 0,
-                right: x + w,
-                bottom: y + h,
-                back: 1,
-            };
             ctx.CopySubresourceRegion(staging, 0, 0, 0, 0, src, 0, Some(&src_box));
+        }
+        self.map_packed(ctx, staging, w, h, bpp)
+    }
+
+    /// Commit pending copies into `staging` (`w` x `h`, `bpp` bytes per pixel),
+    /// map it and repack the rows tightly (the mapped row pitch is 256-byte
+    /// aligned).
+    fn map_packed(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        staging: &ID3D11Texture2D,
+        w: u32,
+        h: u32,
+        bpp: usize,
+    ) -> Result<Vec<u8>> {
+        // SAFETY: `staging` is a w x h CPU-readable staging texture with `bpp`-byte
+        // pixels. The mapped slice covers RowPitch*h bytes and is null/size checked;
+        // rows of w*bpp <= RowPitch are copied, and every exit after Map unmaps.
+        unsafe {
             // 提交拷贝：不 Flush 时 Map 可能读到尚未写入的全零暂存纹理。
             ctx.Flush();
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -905,8 +875,7 @@ impl Gpu {
                     .copy_from_slice(&mapped_slice[start..start + tight]);
             }
             ctx.Unmap(staging, 0);
-            let all_zero = pixels.iter().all(|&b| b == 0);
-            Ok((pixels, all_zero))
+            Ok(pixels)
         }
     }
 
@@ -924,30 +893,6 @@ impl Gpu {
             return Err(Error::new("read_bgra expects a BGRA8 texture"));
         }
         self.read_raw_region(ctx, src, 0, 0, desc.Width, desc.Height)
-    }
-
-    /// 诊断用：从源帧抽 4 条整行横带统计非零字节，用来区分「源帧本身全是 0」
-    /// 与「区域拷贝把内容丢了」。4 行的读回量很小，且横跨整帧而不是只取角落。
-    pub fn sample_frame_nonzero(
-        &self,
-        ctx: &ID3D11DeviceContext,
-        src: &ID3D11Texture2D,
-    ) -> Result<usize> {
-        let desc = texture_desc(src);
-        if desc.Width == 0 || desc.Height == 0 {
-            return Ok(0);
-        }
-        let mut nonzero = 0;
-        for i in 0..4u32 {
-            let y = if desc.Height > 1 {
-                i * (desc.Height - 1) / 3
-            } else {
-                0
-            };
-            let (px, _, _, _) = self.read_raw_region(ctx, src, 0, y, desc.Width, 1)?;
-            nonzero += px.iter().filter(|&&b| b != 0).count();
-        }
-        Ok(nonzero)
     }
 
     /// One staging texture, one copy. Called per mouse-move for the magnifier and
@@ -1289,6 +1234,42 @@ mod golden {
         // SysMemPitch w*4, and outlives the call; `tex` is a local out-param.
         unsafe { device.CreateTexture2D(&desc, Some(&srd), Some(&mut tex))? };
         tex.ok_or_else(|| Error::new("CreateTexture2D"))
+    }
+
+    /// Batched scanline readback returns exactly the rows a per-row region
+    /// read returns, in the requested order (duplicates and the last row
+    /// included).
+    #[test]
+    fn read_rows_matches_per_row_region_reads() {
+        let (device, ctx) = try_warp_device().expect("WARP device unavailable");
+        let shaders = GpuShaders::compile(0, &device).expect("compile shaders");
+        let gpu = Gpu::bind(&device, &shaders);
+        let src = pattern_bgra(&device, 37, 23).expect("src");
+        let ys = [0u32, 7, 7, 22, 3];
+        let (rows, bpp) = gpu.read_rows(&ctx, &src, &ys).expect("rows");
+        assert_eq!(bpp, 4);
+        assert_eq!(rows.len(), 37 * 4 * ys.len());
+        for (i, &y) in ys.iter().enumerate() {
+            let (one, _, _, _) = gpu.read_raw_region(&ctx, &src, 0, y, 37, 1).expect("row");
+            assert_eq!(&rows[i * 37 * 4..(i + 1) * 37 * 4], &one[..], "row {y}");
+        }
+        assert!(gpu.read_rows(&ctx, &src, &[23]).is_err());
+        assert!(gpu.read_rows(&ctx, &src, &[]).is_err());
+    }
+
+    /// C2: the capture-side guard sees an undrawn (all-zero) texture as blank,
+    /// but not a drawn black frame: the blit forces alpha to 1.
+    #[test]
+    fn blank_guard_tells_undrawn_from_black() {
+        let (device, ctx) = try_warp_device().expect("WARP device unavailable");
+        let shaders = GpuShaders::compile(0, &device).expect("compile shaders");
+        let gpu = Gpu::bind(&device, &shaders);
+        let undrawn = solid_bgra(&device, 0, 0, 0, 0).expect("zero");
+        assert!(gpu.texture_is_blank(&ctx, &undrawn).expect("probe"));
+        let black = gpu.to_sdr_bgra(&ctx, &undrawn, 80.0).expect("blit");
+        assert!(!gpu.texture_is_blank(&ctx, &black).expect("probe"));
+        let pattern = pattern_bgra(&device, 37, 23).expect("pattern");
+        assert!(!gpu.texture_is_blank(&ctx, &pattern).expect("probe"));
     }
 
     /// C6: the long-capture SDR tick now reads the region straight off the

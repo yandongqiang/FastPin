@@ -64,21 +64,11 @@ pub fn present_freeze_from_texture(
             }
         };
         context.CopyResource(&buf, src);
-        // TEMP-DIAG (remove): what was pushed to the freeze visual, and did it stick?
-        {
-            let sd = crate::capture::texture_desc(src);
-            let bd = crate::capture::texture_desc(&buf);
-            crate::perf::log_diag(&format!(
-                "[diag] freeze present src={}x{} fmt={:?} -> buf={}x{} fmt={:?}",
-                sd.Width, sd.Height, sd.Format, bd.Width, bd.Height, bd.Format
-            ));
-        }
         if let Err(e) = swap.Present(0, DXGI_PRESENT(0)).ok() {
             crate::gpu_lifecycle::note_failed_device_operation(device);
-            crate::perf::log_diag(&format!("[diag] freeze present FAILED {}", e.code().0));
+            crate::perf::log_app(&format!("freeze present failed: 0x{:08x}", e.code().0));
             return Err(e.into());
         }
-        crate::perf::log_diag("[diag] freeze present ok");
     }
     Ok(swap)
 }
@@ -106,16 +96,14 @@ fn reuse_or_create_swapchain(
                     DXGI_FORMAT_B8G8R8A8_UNORM,
                     DXGI_SWAP_CHAIN_FLAG(0),
                 );
-                // TEMP-DIAG (remove): resize errors were previously silent.
-                crate::perf::log_diag(&match &resize {
-                    Ok(()) => format!("[diag] freeze ResizeBuffers ok {}x{}", width, height),
-                    Err(e) => format!(
-                        "[diag] freeze ResizeBuffers FAILED {}x{} {}",
-                        width,
-                        height,
+                // A failed resize falls through to a fresh chain below; log it so
+                // the fallback is not silent.
+                if let Err(e) = &resize {
+                    crate::perf::log_app(&format!(
+                        "freeze ResizeBuffers {width}x{height} failed: 0x{:08x}",
                         e.code().0
-                    ),
-                });
+                    ));
+                }
                 if resize.is_ok() {
                     let swap = swap.clone();
                     *slot = Some((swap.clone(), width, height, generation));

@@ -550,8 +550,8 @@ pub fn prop_cells(tool: Tool, frame: TextFrame) -> Vec<toolbar::PropCell> {
         cells.push(Btn(toolbar::PROP_STROKE));
         cells.push(Btn(toolbar::PROP_FILL));
         cells.push(toolbar::PropCell::WidthSlider);
-        // 圆角只作用于矩形主体；其它边框形态拖动它没有效果，直接隐藏。
-        if frame == TextFrame::Rect {
+        // 圆角只作用于矩形和菱形主体；其它边框形态拖动它没有效果，直接隐藏。
+        if matches!(frame, TextFrame::Rect | TextFrame::Diamond) {
             cells.push(toolbar::PropCell::CornerSlider);
         }
         cells.push(toolbar::PropCell::OutlineWidthSlider);
@@ -572,8 +572,8 @@ pub fn prop_cells(tool: Tool, frame: TextFrame) -> Vec<toolbar::PropCell> {
         cells.push(Btn(toolbar::PROP_STROKE));
         cells.push(Btn(toolbar::PROP_FILL));
         cells.push(toolbar::PropCell::WidthSlider);
-        // 圆角只作用于矩形主体；其它边框形态拖动它没有效果，直接隐藏。
-        if frame == TextFrame::Rect {
+        // 圆角只作用于矩形和菱形主体；其它边框形态拖动它没有效果，直接隐藏。
+        if matches!(frame, TextFrame::Rect | TextFrame::Diamond) {
             cells.push(toolbar::PropCell::CornerSlider);
         }
         cells.push(toolbar::PropCell::OutlineWidthSlider);
@@ -889,7 +889,7 @@ fn corner_slider_cell<V: 'static>(
         .id("corner-slider-cell")
         .tooltip(move |_, cx| {
             let view: AnyView = cx
-                .new(|_| ToolLabel("圆角仅对之后新建的标注生效".into()))
+                .new(|_| ToolLabel("圆角：作用于选中的和之后新建的矩形 / 菱形边框与气泡".into()))
                 .into();
             view
         })
@@ -922,7 +922,7 @@ fn outline_width_slider_cell<V: 'static>(
         .id("outline-width-slider-cell")
         .tooltip(move |_, cx| {
             let view: AnyView = cx
-                .new(|_| ToolLabel("轮廓宽度仅对之后新建的标注生效".into()))
+                .new(|_| ToolLabel("轮廓宽度：作用于选中的和之后新建的文字".into()))
                 .into();
             view
         })
@@ -2524,7 +2524,6 @@ mod tests {
         for frame in [
             TextFrame::None,
             TextFrame::Ellipse,
-            TextFrame::Diamond,
             TextFrame::ThoughtBubble,
         ] {
             assert!(
@@ -2532,21 +2531,19 @@ mod tests {
                 "text frame {frame:?}"
             );
         }
-        assert!(prop_cells(Tool::Text, TextFrame::Rect).contains(&PropCell::CornerSlider));
-        // Only a rectangular bubble body can round.
-        assert!(prop_cells(Tool::SpeechBubble, TextFrame::Rect).contains(&PropCell::CornerSlider));
-        for frame in [
-            TextFrame::Ellipse,
-            TextFrame::Diamond,
-            TextFrame::ThoughtBubble,
-        ] {
+        // Rectangles and diamonds round, both as text frames and bubble bodies.
+        for frame in [TextFrame::Rect, TextFrame::Diamond] {
+            assert!(prop_cells(Tool::Text, frame).contains(&PropCell::CornerSlider));
+            assert!(prop_cells(Tool::SpeechBubble, frame).contains(&PropCell::CornerSlider));
+        }
+        for frame in [TextFrame::Ellipse, TextFrame::ThoughtBubble] {
             assert!(
                 !prop_cells(Tool::SpeechBubble, frame).contains(&PropCell::CornerSlider),
                 "bubble body {frame:?}"
             );
         }
         let wide = toolbar::props_size(&prop_cells(Tool::Text, TextFrame::Rect)).0;
-        let narrow = toolbar::props_size(&prop_cells(Tool::Text, TextFrame::Diamond)).0;
+        let narrow = toolbar::props_size(&prop_cells(Tool::Text, TextFrame::Ellipse)).0;
         assert!(narrow < wide, "the hidden slider must shrink the row");
     }
 

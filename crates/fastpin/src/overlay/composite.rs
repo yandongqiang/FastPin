@@ -2749,6 +2749,41 @@ mod tests {
         assert_eq!(exported, previewed, "tail landed away from the preview");
     }
 
+    /// The corner radius rounds diamond frames too: the export mask shrinks at
+    /// the tips but keeps the body, and radius 0 is the old sharp diamond.
+    #[test]
+    fn corner_radius_rounds_the_diamond_frame_in_export() {
+        let make = |radius: f64| Element {
+            stroke_enabled: true,
+            fill: Some(0xFFFF_FFFF),
+            arrow_ends: Default::default(),
+            arrow_head: Default::default(),
+            id: 42,
+            bounds: Rect::new(10.0, 10.0, 160.0, 100.0),
+            stroke: 0xFF00_0000,
+            stroke_width: 2.0,
+            line_style: LineStyle::Solid,
+            shape: Shape::Text {
+                text: String::new(),
+                font_size: 20.0,
+                frame: TextFrame::Diamond,
+                tails: None,
+                corner_radius: radius,
+                outline_width: 0.0,
+                outline_color: 0xFF00_0000,
+                layout: Default::default(),
+                attrs: Default::default(),
+            },
+        };
+        let sharp = covered(&element_coverage(&make(0.0)).fill.expect("sharp fill"));
+        let round = covered(&element_coverage(&make(24.0)).fill.expect("round fill"));
+        assert!(
+            round < sharp,
+            "rounded tips must drop coverage ({round} vs {sharp})"
+        );
+        assert!(round * 20 > sharp * 17, "rounding only trims the tips");
+    }
+
     /// Default tail bases must touch the chosen body outline: the merged
     /// geometry puts them on the contour for every body shape.
     #[test]

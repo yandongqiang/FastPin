@@ -1626,7 +1626,7 @@ pub struct TextStyle {
     pub frame: TextFrameSetting,
     /// 气泡工具的主体。
     pub bubble_body: BubbleBodySetting,
-    /// 带框文字 / 矩形气泡的圆角，image px；套用时夹到 0..=24。
+    /// 矩形 / 菱形边框和气泡的圆角，image px；套用时夹到 0..=24。
     pub corner_radius: f64,
 }
 

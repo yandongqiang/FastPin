@@ -16,6 +16,7 @@
 //! from the gpui-kit semantic tokens for the persisted light/dark appearance,
 //! never from hardcoded literals, so icons/text stay readable in both themes.
 
+use std::cell::Cell;
 use std::mem::size_of;
 use std::sync::Once;
 
@@ -258,23 +259,30 @@ fn menu_colors() -> MenuColors {
 /// Everything the popup needs while it is on screen. Stored behind
 /// `GWLP_USERDATA` so the window procedure can reach it without a thread-local
 /// borrow that a re-entrant message would panic on.
+///
+/// The window procedure only ever takes `&PopupState`: DestroyWindow,
+/// ReleaseCapture and SetCapture re-enter `popup_proc` while an outer call is
+/// still running, and two live `&mut` to the same state would be undefined
+/// behaviour. The fields that change while the popup is open are `Cell`s.
 struct PopupState {
     items: Vec<MenuItem>,
     colors: MenuColors,
     metrics: Metrics,
     scale: f32,
     font: HFONT,
-    hover: Option<usize>,
-    chosen: Option<u32>,
-    activated: bool,
-    leave_tracked: bool,
-    closing: bool,
+    hover: Cell<Option<usize>>,
+    chosen: Cell<Option<u32>>,
+    activated: Cell<bool>,
+    leave_tracked: Cell<bool>,
+    closing: Cell<bool>,
 }
 
 const POPUP_CLASS: &str = "FastPinTrayPopup";
 
 fn register_class() {
     static ONCE: Once = Once::new();
+    // SAFETY: plain Win32 FFI. `name` (NUL-terminated by `wide`) outlives RegisterClassExW,
+    // which copies the class name; `wc.cbSize` is set and `popup_proc` has the WNDPROC ABI.
     ONCE.call_once(|| unsafe {
         let name = wide(POPUP_CLASS);
         let wc = WNDCLASSEXW {
@@ -298,6 +306,8 @@ fn register_class() {
 fn make_font(font_px: f32) -> HFONT {
     let height = -(font_px.round() as i32);
     let face: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
+    // SAFETY: FFI only; `face` is a NUL-terminated UTF-16 buffer that outlives the call.
+    // A failed CreateFontW returns a null HFONT, which later GDI calls tolerate.
     unsafe {
         CreateFontW(
             height,
@@ -322,6 +332,8 @@ fn make_font(font_px: f32) -> HFONT {
 /// card of the size the reference shows. Falls back to the tray window's DPI
 /// when `GetDpiForMonitor` is unavailable.
 fn dpi_scale(hwnd: HWND, pt: POINT) -> f32 {
+    // SAFETY: FFI only; `dx`/`dy` are valid &mut locals. MonitorFromPoint with
+    // MONITOR_DEFAULTTONEAREST always returns a monitor; `hwnd` is the caller's tray window.
     unsafe {
         let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let mut dx = 96u32;
@@ -341,6 +353,8 @@ fn dpi_scale(hwnd: HWND, pt: POINT) -> f32 {
 /// Cursor position clamped into the monitor work area, flipping left/up when
 /// the card would run past the right/bottom edge (the tray lives there).
 fn place(pt: POINT, w: i32, h: i32) -> (i32, i32) {
+    // SAFETY: FFI only; `info` is a valid &mut with `cbSize` set, and the monitor handle
+    // comes from MonitorFromPoint(DEFAULTTONEAREST), which never returns null.
     unsafe {
         let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
@@ -368,6 +382,10 @@ fn place(pt: POINT, w: i32, h: i32) -> (i32, i32) {
 }
 
 /// Real rounded corners: DWM on Windows 11, a rounded region elsewhere.
+///
+/// # Safety
+/// `hwnd` must be a live window owned by this thread (the popup just created in
+/// `track`). On success SetWindowRgn takes ownership of the region; on failure we delete it.
 unsafe fn apply_rounding(hwnd: HWND, w: i32, h: i32, scale: f32) {
     let preference: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
     let rounded = DwmSetWindowAttribute(
@@ -413,6 +431,7 @@ unsafe fn apply_rounding(hwnd: HWND, w: i32, h: i32, scale: f32) {
 /// menu. Force the arrow at the callback entry (before posting) and on every
 /// pump turn so the busy cursor never gets a chance to stick.
 pub(crate) fn reset_cursor_arrow() {
+    // SAFETY: FFI only; IDC_ARROW is a system cursor, so no module handle or lifetime is needed.
     unsafe {
         SetCursor(LoadCursorW(None, IDC_ARROW).ok());
     }
@@ -430,6 +449,7 @@ pub(crate) fn track(hwnd: HWND, items: Vec<MenuItem>) -> Option<u32> {
     let metrics = Metrics::from_theme();
     let colors = menu_colors();
     let mut pt = POINT::default();
+    // SAFETY: FFI only; `pt` is a valid &mut POINT local.
     unsafe {
         let _ = GetCursorPos(&mut pt);
     }
@@ -442,6 +462,8 @@ pub(crate) fn track(hwnd: HWND, items: Vec<MenuItem>) -> Option<u32> {
 
     let class = wide(POPUP_CLASS);
     let title = wide("");
+    // SAFETY: the popup class was registered by `register_class` above; `class` and
+    // `title` are NUL-terminated buffers that outlive the call. No lpParam is passed.
     let popup = unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -459,6 +481,8 @@ pub(crate) fn track(hwnd: HWND, items: Vec<MenuItem>) -> Option<u32> {
         )
     };
     let Ok(popup) = popup else {
+        // SAFETY: `font` came from CreateFontW above and is owned solely by this function;
+        // it is deleted exactly once here on the early-return path.
         unsafe {
             let _ = DeleteObject(font.into());
         }
@@ -471,13 +495,16 @@ pub(crate) fn track(hwnd: HWND, items: Vec<MenuItem>) -> Option<u32> {
         metrics,
         scale,
         font,
-        hover: None,
-        chosen: None,
-        activated: false,
-        leave_tracked: false,
-        closing: false,
+        hover: Cell::new(None),
+        chosen: Cell::new(None),
+        activated: Cell::new(false),
+        leave_tracked: Cell::new(false),
+        closing: Cell::new(false),
     }));
 
+    // SAFETY: `popup` was just created on this thread and is alive. `state` is a leaked Box
+    // that stays valid until the Box::from_raw below, after the window is destroyed, so
+    // `popup_proc` never sees a dangling GWLP_USERDATA pointer.
     unsafe {
         SetWindowLongPtrW(popup, GWLP_USERDATA, state as isize);
         apply_rounding(popup, w, h, scale);
@@ -493,15 +520,18 @@ pub(crate) fn track(hwnd: HWND, items: Vec<MenuItem>) -> Option<u32> {
 
     let mut msg = MSG::default();
     loop {
+        // SAFETY: FFI only; `msg` is a valid &mut MSG local.
         let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if ret.0 == 0 {
             // Preserve a quit request for the application's own loop.
+            // SAFETY: FFI only; re-posts the WM_QUIT we consumed so the app loop still sees it.
             unsafe { PostQuitMessage(msg.wParam.0 as i32) };
             break;
         }
         if ret.0 == -1 {
             break;
         }
+        // SAFETY: `msg` was filled by a successful GetMessageW on this thread.
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -509,11 +539,15 @@ pub(crate) fn track(hwnd: HWND, items: Vec<MenuItem>) -> Option<u32> {
         // Dispatching a message may let the shell (or any window under the
         // captured mouse) set IDC_WAIT again; force the arrow every turn.
         reset_cursor_arrow();
+        // SAFETY: FFI only; IsWindow accepts any handle value, including a destroyed one.
         if !unsafe { IsWindow(Some(popup)).as_bool() } {
             break;
         }
     }
 
+    // SAFETY: runs once after the loop on the creating thread. The window is destroyed
+    // before Box::from_raw reclaims `state` (from Box::into_raw above, freed only here), so
+    // no later popup_proc call can read it; the font is deleted exactly once.
     unsafe {
         let _ = ReleaseCapture();
         reset_cursor_arrow();
@@ -521,7 +555,7 @@ pub(crate) fn track(hwnd: HWND, items: Vec<MenuItem>) -> Option<u32> {
             let _ = DestroyWindow(popup);
         }
         let state = Box::from_raw(state);
-        let chosen = state.chosen;
+        let chosen = state.chosen.get();
         let _ = DeleteObject(state.font.into());
         chosen
     }
@@ -529,14 +563,21 @@ pub(crate) fn track(hwnd: HWND, items: Vec<MenuItem>) -> Option<u32> {
 
 // ---- window procedure -----------------------------------------------------
 
+/// Window procedure of the tray popup class.
+///
+/// # Safety
+/// Called only by the OS on the UI thread that created the popup, with a valid `hwnd`.
+/// GWLP_USERDATA is either 0 or the `PopupState` box set by `track`, which outlives
+/// the window.
 unsafe extern "system" fn popup_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupState;
-    let Some(state) = ptr.as_mut() else {
+    // Shared borrow only: this function re-enters itself (see PopupState).
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PopupState;
+    let Some(state) = ptr.as_ref() else {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
 
@@ -546,6 +587,7 @@ unsafe extern "system" fn popup_proc(
             // WM_SETCURSOR 都发给我们；若交给 DefWindowProc，Windows 会从
             // 被抢占的前台窗口（explorer 的托盘）继承“忙”光标，看起来像
             // 卡住。显式设为箭头并返回 TRUE，整段菜单期间都保持普通光标。
+            // SAFETY: FFI only; IDC_ARROW is a system cursor, so no module handle is needed.
             unsafe {
                 SetCursor(LoadCursorW(None, IDC_ARROW).ok());
             }
@@ -560,14 +602,14 @@ unsafe extern "system" fn popup_proc(
             track_leave(hwnd, state);
             let (x, y) = mouse_xy(lparam);
             let hit = state.hit_test(x, y);
-            if hit != state.hover {
-                state.hover = hit;
+            if hit != state.hover.get() {
+                state.hover.set(hit);
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            state.leave_tracked = false;
+            state.leave_tracked.set(false);
             if state.hover.take().is_some() {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
@@ -576,7 +618,7 @@ unsafe extern "system" fn popup_proc(
         WM_LBUTTONUP => {
             let (x, y) = mouse_xy(lparam);
             if let Some(index) = state.hit_test(x, y) {
-                state.chosen = Some(state.items[index].id);
+                state.chosen.set(Some(state.items[index].id));
             }
             close(hwnd, state);
             LRESULT(0)
@@ -595,11 +637,11 @@ unsafe extern "system" fn popup_proc(
                 // Ignore the initial inactive notification Windows sends while
                 // the window is being shown; only a real deactivation closes.
                 WA_INACTIVE => {
-                    if state.activated {
+                    if state.activated.get() {
                         close(hwnd, state);
                     }
                 }
-                WA_ACTIVE | WA_CLICKACTIVE => state.activated = true,
+                WA_ACTIVE | WA_CLICKACTIVE => state.activated.set(true),
                 _ => {}
             }
             LRESULT(0)
@@ -607,7 +649,7 @@ unsafe extern "system" fn popup_proc(
         WM_CAPTURECHANGED => {
             // Another window took the mouse (clicked elsewhere): dismiss.
             let gained = HWND(lparam.0 as *mut core::ffi::c_void);
-            if state.activated && gained != hwnd {
+            if state.activated.get() && gained != hwnd {
                 close(hwnd, state);
             }
             LRESULT(0)
@@ -616,16 +658,16 @@ unsafe extern "system" fn popup_proc(
             match wparam.0 as u32 {
                 v if v == VK_ESCAPE.0 as u32 => close(hwnd, state),
                 v if v == VK_DOWN.0 as u32 => {
-                    state.hover = state.next_action(state.hover, 1);
+                    state.hover.set(state.next_action(state.hover.get(), 1));
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 v if v == VK_UP.0 as u32 => {
-                    state.hover = state.next_action(state.hover, -1);
+                    state.hover.set(state.next_action(state.hover.get(), -1));
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 v if v == VK_RETURN.0 as u32 => {
-                    if let Some(index) = state.hover {
-                        state.chosen = Some(state.items[index].id);
+                    if let Some(index) = state.hover.get() {
+                        state.chosen.set(Some(state.items[index].id));
                         close(hwnd, state);
                     }
                 }
@@ -637,11 +679,15 @@ unsafe extern "system" fn popup_proc(
     }
 }
 
-unsafe fn close(hwnd: HWND, state: &mut PopupState) {
-    if state.closing {
+/// # Safety
+/// `hwnd` must be the popup window on its own thread and `state` its user-data state.
+/// Guarded by `closing`, so DestroyWindow runs at most once even when re-entered.
+/// Takes `&PopupState`: ReleaseCapture/DestroyWindow re-enter `popup_proc`
+/// (WM_CAPTURECHANGED, WM_ACTIVATE, ...), which borrows the same state again.
+unsafe fn close(hwnd: HWND, state: &PopupState) {
+    if state.closing.replace(true) {
         return;
     }
-    state.closing = true;
     let _ = ReleaseCapture();
     let _ = DestroyWindow(hwnd);
 }
@@ -652,8 +698,8 @@ fn mouse_xy(lparam: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
-fn track_leave(hwnd: HWND, state: &mut PopupState) {
-    if state.leave_tracked {
+fn track_leave(hwnd: HWND, state: &PopupState) {
+    if state.leave_tracked.get() {
         return;
     }
     let mut tme = TRACKMOUSEEVENT {
@@ -662,8 +708,9 @@ fn track_leave(hwnd: HWND, state: &mut PopupState) {
         hwndTrack: hwnd,
         dwHoverTime: 0,
     };
+    // SAFETY: FFI only; `tme` is a valid &mut with `cbSize` set and `hwnd` is the live popup.
     if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
-        state.leave_tracked = true;
+        state.leave_tracked.set(true);
     }
 }
 
@@ -714,6 +761,9 @@ impl PopupState {
 
 // ---- painting -------------------------------------------------------------
 
+/// # Safety
+/// Must be called only from `popup_proc` handling WM_PAINT for `hwnd`, so the
+/// BeginPaint/EndPaint pair is balanced and `state.font` is still alive.
 unsafe fn paint(hwnd: HWND, state: &PopupState) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
@@ -782,7 +832,7 @@ unsafe fn paint(hwnd: HWND, state: &PopupState) {
         }
 
         let disabled = item.kind == MenuKind::Disabled;
-        if state.hover == Some(index) && !disabled {
+        if state.hover.get() == Some(index) && !disabled {
             let hover = CreateSolidBrush(COLORREF(c.hover));
             let inset = scaled(6.0, s);
             let mut r = row;
@@ -879,10 +929,14 @@ impl IconBox {
     fn y(&self, v: f32) -> i32 {
         self.t + (v * self.sz as f32 / 24.0).round() as i32
     }
+    /// # Safety
+    /// `hdc` must be a valid device context (the BeginPaint DC inside `paint`).
     unsafe fn line(&self, hdc: HDC, x1: f32, y1: f32, x2: f32, y2: f32) {
         let _ = MoveToEx(hdc, self.x(x1), self.y(y1), None);
         let _ = LineTo(hdc, self.x(x2), self.y(y2));
     }
+    /// # Safety
+    /// `hdc` must be a valid device context (the BeginPaint DC inside `paint`).
     unsafe fn circle(&self, hdc: HDC, cx: f32, cy: f32, r: f32) {
         let _ = Ellipse(
             hdc,
@@ -892,11 +946,16 @@ impl IconBox {
             self.y(cy + r),
         );
     }
+    /// # Safety
+    /// `hdc` must be a valid device context (the BeginPaint DC inside `paint`).
     unsafe fn rect(&self, hdc: HDC, x1: f32, y1: f32, x2: f32, y2: f32) {
         let _ = Rectangle(hdc, self.x(x1), self.y(y1), self.x(x2), self.y(y2));
     }
 }
 
+/// # Safety
+/// `hdc` must be a valid device context (the BeginPaint DC inside `paint`); the pen and
+/// brush selected here are restored before returning.
 unsafe fn draw_icon(hdc: HDC, icon: MenuIcon, b: &IconBox, ink: COLORREF) {
     let pen = CreatePen(PS_SOLID, (b.sz / 12).max(1), ink);
     let old_pen = SelectObject(hdc, pen.into());

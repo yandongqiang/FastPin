@@ -376,6 +376,7 @@ impl OverlayView {
     }
 
     fn hide_window(window: &Window) {
+        // SAFETY: FFI only; the HWND comes from the live gpui `window` borrowed for this call.
         unsafe {
             let _ = ShowWindow(crate::platform::hwnd_of(window), SW_HIDE);
         }

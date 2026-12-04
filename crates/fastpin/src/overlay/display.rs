@@ -174,6 +174,7 @@ impl OverlayView {
         // `GetCursorPos`.
         let mut mouse = Point { x: 0.0, y: 0.0 };
         let mut pt = POINT::default();
+        // SAFETY: FFI only; `pt` is a valid &mut POINT local.
         let got_cursor = unsafe { GetCursorPos(&mut pt).is_ok() };
         if got_cursor {
             mouse.x = (pt.x - ox) as f64;
@@ -328,6 +329,8 @@ impl OverlayView {
         }
         let outer = window_rect_for_client_area(hwnd, clamped);
         let mut current = RECT::default();
+        // SAFETY: FFI only; `hwnd` is this overlay's own live window (from `hwnd_of(window)`) and
+        // `current` is a valid &mut RECT local; failure is handled by the else branch.
         let geometry_changed = if unsafe { GetWindowRect(hwnd, &mut current) }.is_ok() {
             resync_geometry_changed(current, outer)
         } else {
@@ -338,6 +341,8 @@ impl OverlayView {
             // guard 只在 SetWindowPos 调用期间生效：它同步派发窗口消息，
             // 屏蔽标志必须可靠翻转，即使回调 panic 也不能留在 true。
             let _guard = ResyncSelfChangeGuard::new(&mut self.display.resync_self_change);
+            // SAFETY: FFI only on the overlay's own window from its UI thread; no pointers are
+            // passed. SetWindowPos dispatches messages synchronously, which the guard covers.
             unsafe {
                 let _ = SetWindowPos(
                     hwnd,
@@ -367,6 +372,8 @@ impl OverlayView {
             bottom: self.origin_y + self.freeze_size.1 as i32,
         };
         let outer = window_rect_for_client_area(hwnd, desired);
+        // SAFETY: FFI only on the overlay's own live window (`hwnd_of(window)`), called from
+        // its UI thread; all arguments are plain values.
         unsafe {
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             let _ = SetWindowPos(
@@ -404,6 +411,8 @@ impl OverlayView {
                 p.mark("T6");
             }
             let hwnd = crate::platform::hwnd_of(window);
+            // SAFETY: FFI only; `hwnd` is re-read from the live `window` inside the frame callback,
+            // and PostMessageW carries no pointers (WPARAM/LPARAM are 0).
             unsafe {
                 let _ = SetForegroundWindow(hwnd);
                 let _ = PostMessageW(Some(hwnd), WM_APP_READY_SENTINEL, WPARAM(0), LPARAM(0));

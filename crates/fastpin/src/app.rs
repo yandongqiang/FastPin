@@ -303,6 +303,7 @@ pub(crate) fn export_pin_pixels(px: Vec<u8>, w: u32, h: u32, write_file: bool, c
 /// no standard handles and every `println!` goes nowhere. The CLI subcommands
 /// document their output, so borrow the parent's console before producing any.
 fn attach_parent_console() {
+    // SAFETY: AttachConsole is FFI-only and takes a constant process id.
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
@@ -377,6 +378,8 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 }
 
 pub fn once_capture(path: PathBuf) -> Result<()> {
+    // SAFETY: CoInitializeEx on the main thread before GPUI starts; the reserved
+    // argument is None. The result is ignored on purpose (S_FALSE is fine).
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -427,6 +430,8 @@ pub fn once_capture(path: PathBuf) -> Result<()> {
 }
 
 fn self_test() -> Result<()> {
+    // SAFETY: CoInitializeEx on the main thread before GPUI starts; the reserved
+    // argument is None. The result is ignored on purpose (S_FALSE is fine).
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -487,6 +492,8 @@ fn self_test() -> Result<()> {
 
 fn bench_once() -> Result<()> {
     std::env::set_var("FASTPIN_BENCH", "1");
+    // SAFETY: CoInitializeEx on the main thread before GPUI starts; the reserved
+    // argument is None. The result is ignored on purpose (S_FALSE is fine).
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -543,6 +550,8 @@ fn bench_overlay_first(n: usize) -> Result<()> {
 
 fn bench_overlay_warm(n: usize) -> Result<()> {
     std::env::set_var("FASTPIN_BENCH", "1");
+    // SAFETY: CoInitializeEx on the main thread before GPUI starts; the reserved
+    // argument is None. The result is ignored on purpose (S_FALSE is fine).
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -580,6 +589,8 @@ fn bench_overlay_warm(n: usize) -> Result<()> {
 
 fn stress_overlay(n: usize) -> Result<()> {
     std::env::set_var("FASTPIN_BENCH", "1");
+    // SAFETY: CoInitializeEx on the main thread before GPUI starts; the reserved
+    // argument is None. The result is ignored on purpose (S_FALSE is fine).
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -641,6 +652,9 @@ fn start_bench_iteration(cx: &mut App) {
 }
 
 fn private_working_set_bytes() -> Option<usize> {
+    // SAFETY: `counters` is a local PROCESS_MEMORY_COUNTERS_EX with `cb` set to its
+    // size; passing it as the base struct pointer is the documented way to ask
+    // for the EX layout. GetCurrentProcess is a pseudo-handle.
     unsafe {
         let mut counters = PROCESS_MEMORY_COUNTERS_EX {
             cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
@@ -709,6 +723,8 @@ fn on_bench_sample(cx: &mut App, ms: u128) {
 }
 
 fn run_tray() -> Result<()> {
+    // SAFETY: CoInitializeEx on the main thread before GPUI starts; the reserved
+    // argument is None. The result is ignored on purpose (S_FALSE is fine).
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -725,6 +741,8 @@ fn run_tray() -> Result<()> {
             crate::perf::flush_logs();
             let text = wide("FastPin 已在运行，热键可直接截图；设置请从托盘打开。\0");
             let title = wide("FastPin\0");
+            // SAFETY: `text` and `title` are NUL-terminated locals that outlive the modal
+            // MessageBoxW call; no owner window is passed.
             unsafe {
                 let _ = MessageBoxW(
                     None,
@@ -887,6 +905,8 @@ pub fn report_error(msg: &str) {
     }
     let text = wide(&format!("{msg}\0"));
     let title = wide("FastPin\0");
+    // SAFETY: `text` and `title` are NUL-terminated locals that outlive the modal
+    // MessageBoxW call; no owner window is passed.
     unsafe {
         let _ = MessageBoxW(
             None,
@@ -952,6 +972,8 @@ fn show_tray_unavailable_hint() {
                  详情见 %LOCALAPPDATA%\\FastPin\\logs\\app.log。\0"
             ));
             let title = wide("FastPin 托盘图标不可用\0");
+            // SAFETY: `text` and `title` are NUL-terminated locals that outlive the modal
+            // MessageBoxW call; no owner window is passed.
             unsafe {
                 let _ = MessageBoxW(
                     None,
@@ -966,6 +988,7 @@ fn show_tray_unavailable_hint() {
 /// Never dispatch inline: this is reached from the LL hook chain (which Windows
 /// times out) and from inside the tray menu's modal loop.
 fn post_action(hwnd: HWND, action: HotkeyAction) {
+    // SAFETY: PostMessageW carries only integers to our hidden window; no pointers.
     unsafe {
         let _ = PostMessageW(
             Some(hwnd),
@@ -983,12 +1006,15 @@ fn create_hidden_overlapped_window() -> Result<HWND> {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(hidden_proc),
+        // SAFETY: GetModuleHandleW(None) takes no pointer and returns this exe's module.
         hInstance: unsafe { GetModuleHandleW(None)?.into() },
         hIcon: icon,
         hIconSm: icon,
         lpszClassName: PCWSTR(name.as_ptr()),
         ..Default::default()
     };
+    // SAFETY: `wc` is fully initialised with cbSize and hidden_proc; `name` outlives
+    // both calls, and the title temporary lives until the end of the `let`.
     unsafe {
         let _ = RegisterClassExW(&wc);
         let hwnd = CreateWindowExW(
@@ -1012,6 +1038,14 @@ fn create_hidden_overlapped_window() -> Result<HWND> {
     }
 }
 
+/// Window procedure of the `FastPinHidden` class.
+///
+/// # Safety
+///
+/// Only the OS may call this, as the window procedure registered by
+/// create_hidden_overlapped_window, on the thread that created the window (the
+/// UI thread). The arguments are the ones the message loop delivered; `lparam`
+/// is only forwarded or decoded as an integer, never dereferenced.
 unsafe extern "system" fn hidden_proc(
     hwnd: HWND,
     msg: u32,
@@ -1101,6 +1135,7 @@ unsafe extern "system" fn hidden_proc(
                 TrayCommand::CloseAllPins => {
                     let _ = with_gpui_app(crate::pin::close_all);
                 }
+                // SAFETY: PostMessageW to our own window from its own proc; integers only.
                 TrayCommand::Settings => unsafe {
                     let _ = PostMessageW(Some(hwnd), WM_FASTPIN_SETTINGS, WPARAM(0), LPARAM(0));
                 },
@@ -1276,6 +1311,8 @@ fn export_pixels_async(
 ) {
     std::thread::spawn(move || {
         // default_png_path -> SHGetKnownFolderPath is COM; this is a fresh thread.
+        // SAFETY: CoInitializeEx on a freshly spawned thread that has no apartment yet;
+        // the reserved argument is None. Never uninitialised before the thread exits.
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(
                 None,
@@ -1371,6 +1408,8 @@ fn export_pixels_shared_with_source(
         let (path, temp) = default_image_path(&export)?;
         let px_file = px.clone();
         std::thread::spawn(move || {
+            // SAFETY: CoInitializeEx on a freshly spawned thread that has no apartment yet;
+            // the reserved argument is None. Never uninitialised before the thread exits.
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(
                     None,
@@ -1474,6 +1513,7 @@ fn default_image_path(export: &crate::config::Export) -> Result<(PathBuf, PathBu
     let dir = crate::config::extended_path(&crate::config::screenshot_dir()?);
     std::fs::create_dir_all(&dir)?;
     // Local time, not UTC: the name is for the user reading their own folder.
+    // SAFETY: GetLocalTime takes no arguments and returns a SYSTEMTIME by value.
     let t = unsafe { GetLocalTime() };
     let date = format!("{:04}{:02}{:02}", t.wYear, t.wMonth, t.wDay);
     let time = format!("{:02}{:02}{:02}", t.wHour, t.wMinute, t.wSecond);

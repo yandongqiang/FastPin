@@ -98,6 +98,8 @@ struct Apartment {
 
 impl Apartment {
     fn join() -> Self {
+        // SAFETY: FFI only; reserved pointer is None. A success (S_OK/S_FALSE) is balanced by
+        // exactly one CoUninitialize in Drop on this thread (the guard is a local).
         let hr = unsafe {
             windows::Win32::System::Com::CoInitializeEx(
                 None,
@@ -113,6 +115,8 @@ impl Apartment {
 impl Drop for Apartment {
     fn drop(&mut self) {
         if self.uninit {
+            // SAFETY: only runs when `join` succeeded on this thread, balancing that one call; the
+            // guard is a local dropped after the COM objects created under it.
             unsafe { windows::Win32::System::Com::CoUninitialize() };
         }
     }
@@ -143,6 +147,8 @@ fn dwrite_factory() -> Result<IDWriteFactory> {
         if let Some(f) = slot.borrow().as_ref() {
             return Ok(f.clone());
         }
+        // SAFETY: FFI only; returns an owned, ref-counted factory. DirectWrite factories are
+        // free-threaded and do not require a COM apartment.
         let f: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         *slot.borrow_mut() = Some(f.clone());
         Ok(f)
@@ -155,6 +161,8 @@ fn d2d_factory() -> Result<ID2D1Factory> {
         if let Some(f) = slot.borrow().as_ref() {
             return Ok(f.clone());
         }
+        // SAFETY: FFI only; no factory options pointer. The single-threaded factory is stored
+        // in a thread_local, so it is only ever used by the thread that created it.
         let f: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         *slot.borrow_mut() = Some(f.clone());
@@ -171,6 +179,8 @@ fn text_format(dwrite: &IDWriteFactory, font_size: f32, bold: bool) -> Result<ID
     }
     let family = wide_null(FONT_FAMILY);
     let locale = wide_null("");
+    // SAFETY: `family` and `locale` are NUL-terminated UTF-16 buffers that outlive the
+    // call (DirectWrite copies them); `dwrite` is a live factory of this thread.
     let format = unsafe {
         dwrite.CreateTextFormat(
             PCWSTR(family.as_ptr()),
@@ -241,6 +251,8 @@ fn measure_dwrite(
     };
     let dwrite = dwrite_factory()?;
     let format = text_format(&dwrite, font_size as f32, bold)?;
+    // SAFETY: COM calls on live objects created on this thread. `units` outlives `layout`
+    // use; `line_metrics` has `lineCount` slots and `actual` is truncated to the filled count.
     unsafe {
         let (text, _) = truncate_text(text, MAX_TEXT_UNITS);
         // 空文字也要量出一行的高度，主体按它留出输入行。
@@ -311,6 +323,9 @@ pub fn rasterize_weighted(
     let dwrite = dwrite_factory()?;
     let format = text_format(&dwrite, font_size as f32, bold)?;
     let d2d = d2d_factory()?;
+    // SAFETY: COM/D2D calls on objects created on this thread inside the Apartment guard
+    // (WIC needs it). `text_w` outlives the layout; `buf` is exactly stride*height bytes,
+    // matching the `stride` passed to CopyPixels for a `width`x`height` PBGRA bitmap.
     unsafe {
         // 先在布局前截断超长文本：否则 10 MB 粘贴内容会让 DirectWrite 先把
         // 上百万行排完，度量值再大也来不及阻止无界位图。

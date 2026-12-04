@@ -491,6 +491,8 @@ fn open_toolbar(cx: &mut App, group: u64, bbox: IRect) -> Option<WindowHandle<Pi
         });
         let hwnd = crate::platform::hwnd_of(window);
         let scale = window.scale_factor().max(0.01) as f64;
+        // SAFETY: `hwnd` is the toolbar window just opened (hwnd_of) on the UI thread; only
+        // the ex-style word is read and written. A failed read (0) is not checked.
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE.0 as isize);
@@ -556,6 +558,7 @@ fn monitor_rect_for(bbox: IRect) -> Rect {
 
 fn place_window(hwnd: HWND, client: IRect) {
     let outer = pin::window_rect_for_client_area(hwnd, client);
+    // SAFETY: SetWindowPos is FFI-only on the toolbar hwnd passed in; no pointers.
     unsafe {
         let _ = SetWindowPos(
             hwnd,

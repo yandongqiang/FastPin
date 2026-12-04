@@ -431,6 +431,9 @@ fn should_clear_long_passthrough(captured_seq: u64, current_seq: u64, new_sessio
 /// long-capture bar clickable, and stops painting the stale freeze over the
 /// page the user is scrolling.
 pub(super) fn set_long_passthrough(hwnd: HWND, rect: Option<RECT>) {
+    // SAFETY: `hwnd` is the overlay window (a stale handle just makes the calls fail).
+    // `full` is handed to SetWindowRgn, which owns it on success; `hole` and a rejected
+    // `full` are deleted here, so no region leaks or is freed twice.
     unsafe {
         let Some(r) = rect else {
             let _ = SetWindowRgn(hwnd, None, true);
@@ -487,7 +490,15 @@ fn focus_window_under(overlay: HWND, pt: POINT) -> Option<HWND> {
         pt: POINT,
         found: HWND,
     }
+    /// EnumWindows callback for `focus_window_under`.
+    ///
+    /// # Safety
+    ///
+    /// Only called by the OS during the synchronous EnumWindows call below: `lparam`
+    /// must point to the live, exclusively borrowed `Ctx` passed there.
     unsafe extern "system" fn walk(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        // SAFETY: per the contract above, lparam is the caller's `Ctx`, alive and not
+        // otherwise borrowed for the duration of EnumWindows.
         unsafe {
             let ctx = &mut *(lparam.0 as *mut Ctx);
             if hwnd == ctx.exclude {
@@ -515,6 +526,8 @@ fn focus_window_under(overlay: HWND, pt: POINT) -> Option<HWND> {
         pt,
         found: HWND::default(),
     };
+    // SAFETY: `walk` casts lparam back to `Ctx`, which is what we pass, and `ctx`
+    // outlives the synchronous EnumWindows call. `found` is null-checked before use.
     unsafe {
         // EnumWindows walks top-level windows in z-order: the overlay is
         // topmost and skipped, so the first hit is the scrolled app.

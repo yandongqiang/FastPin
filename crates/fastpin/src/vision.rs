@@ -29,6 +29,8 @@ impl ComApartment {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
         // S_OK / S_FALSE 都算成功，需要和一次 CoUninitialize 配对；
         // RPC_E_CHANGED_MODE（线程已经是 STA）则不配对。
+        // SAFETY: FFI only; reserved pointer is None. The guard is a local in the
+        // calling function, so init and the paired uninit happen on the same thread.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         Self { uninit: hr.is_ok() }
     }
@@ -37,6 +39,8 @@ impl ComApartment {
 impl Drop for ComApartment {
     fn drop(&mut self) {
         if self.uninit {
+            // SAFETY: balances the successful CoInitializeEx in `join` on the same thread
+            // (guard is a function local); COM objects were created after it, so drop first.
             unsafe { windows::Win32::System::Com::CoUninitialize() };
         }
     }

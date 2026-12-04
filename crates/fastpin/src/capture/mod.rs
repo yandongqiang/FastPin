@@ -375,6 +375,9 @@ pub fn capture_for_action(
             // 第一块 HDR 屏的 sdr_white_nits，多 HDR 屏白点不同时颜色会错。
             gpu.white_lift_into(ctx, tex, &composite, dst_x, dst_y, *piece_white)?;
         } else {
+            // SAFETY: `composite` and `tex` are live textures on the same device and format.
+            // Assumes the piece fits at (dst_x, dst_y): its size is not checked against the
+            // composite, and D3D11 treats an out-of-bounds destination as an invalid call.
             unsafe {
                 ctx.CopySubresourceRegion(&composite, 0, dst_x, dst_y, 0, tex, 0, None);
             }

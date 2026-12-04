@@ -197,6 +197,8 @@ pub fn open_external_url(url: &str) -> Result<()> {
     }
     let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
     let target: Vec<u16> = trimmed.encode_utf16().chain([0]).collect();
+    // SAFETY: FFI only. `verb`/`target` are NUL-terminated locals that outlive the
+    // call; a null HWND and null params/dir are allowed by ShellExecuteW.
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -219,6 +221,8 @@ pub fn open_release_page(url: &str) -> Result<()> {
     }
     let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
     let target: Vec<u16> = url.encode_utf16().chain([0]).collect();
+    // SAFETY: FFI only. `verb`/`target` are NUL-terminated locals that outlive the
+    // call; a null HWND and null params/dir are allowed by ShellExecuteW.
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -287,17 +291,28 @@ fn get_raw_once(url: &str) -> Result<(u32, Option<String>, Vec<u8>)> {
         dwExtraInfoLength: u32::MAX,
         ..Default::default()
     };
+    // SAFETY: `parts.dwStructSize` is set and the length fields are u32::MAX, so
+    // WinHTTP stores pointers into `wide` (NUL-terminated, alive for this fn).
     unsafe { WinHttpCrackUrl(&wide, 0, &mut parts) }
         .map_err(|_| Error::new(format!("更新地址无效：{}", crate::net::redact_url(url))))?;
 
+    // SAFETY: on success `lpszHostName` and its length point into `wide`, which is still
+    // alive; `slice_of` returns empty for a null/zero pair.
     let host = unsafe { slice_of(parts.lpszHostName, parts.dwHostNameLength) };
+    // SAFETY: on success `lpszUrlPath` and its length point into `wide`, which is still
+    // alive; `slice_of` returns empty for a null/zero pair.
     let mut path = unsafe { slice_of(parts.lpszUrlPath, parts.dwUrlPathLength) };
+    // SAFETY: on success `lpszExtraInfo` and its length point into `wide`, which is still
+    // alive; `slice_of` returns empty for a null/zero pair.
     path.extend_from_slice(&unsafe { slice_of(parts.lpszExtraInfo, parts.dwExtraInfoLength) });
     let secure = parts.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS;
     if !secure || !trusted_api_authority(&String::from_utf16_lossy(&host)) {
         return Err(Error::new("检查更新地址不可信，已拒绝"));
     }
 
+    // SAFETY: each WinHTTP handle is null-checked before use and owned by a `Handle`
+    // (dropped request -> connect -> session). PCWSTR temporaries live until the end of
+    // their call statement; `status`/`size` describe a 4-byte local (FLAG_NUMBER).
     unsafe {
         let session = Handle(WinHttpOpen(
             PCWSTR(nul_terminated("FastPin").as_ptr()),
@@ -445,6 +460,8 @@ fn open_release_asset(
         Some(tag) if valid_version(tag) => release_asset_url_with_tag(tag, file_name),
         _ => release_asset_url(version, file_name),
     };
+    // SAFETY: `begin_download` has no pointer preconditions; it creates, null-checks
+    // and returns ownership of every handle it uses.
     let (mut session, mut head) = unsafe { begin_download(&current)? };
     let mut hops = 0usize;
     while is_redirect(head.status) {
@@ -458,6 +475,7 @@ fn open_release_asset(
         if hops > MAX_DOWNLOAD_REDIRECTS {
             return Err(Error::new("更新包重定向次数过多"));
         }
+        // SAFETY: as above; the previous session is dropped only after reassignment.
         let (next_session, next_head) = unsafe { begin_download(&current)? };
         session = next_session;
         head = next_head;
@@ -582,6 +600,8 @@ pub fn launch_installer(path: &Path, scope: InstallScope) -> Result<()> {
     let wide_verb = nul_terminated(verb);
     let target = nul_terminated(&path.to_string_lossy());
     let wide_params = nul_terminated(params);
+    // SAFETY: FFI only. `wide_verb`/`target`/`wide_params` are NUL-terminated
+    // locals that outlive the call; a null HWND and null dir are allowed.
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -691,8 +711,12 @@ fn authenticode_status(path: &Path) -> SignatureCheck {
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     let data_ptr: *mut WINTRUST_DATA = &mut data;
     let hwnd = HWND(-1isize as *mut c_void);
+    // SAFETY: `data` (cbStruct set, union = pFile) points at `file`, whose path is
+    // the NUL-terminated `wide`; all outlive both calls. HWND -1 = no UI.
     let status = unsafe { WinVerifyTrust(hwnd, &mut action, data_ptr.cast()) };
     // VERIFY allocates state that must be released with CLOSE whatever the result.
+    // SAFETY: `data_ptr` still points at the live local `data` (no other borrow is
+    // used meanwhile); CLOSE frees the state VERIFY left in hWVTStateData.
     unsafe {
         (*data_ptr).dwStateAction = WTD_STATEACTION_CLOSE;
         let _ = WinVerifyTrust(hwnd, &mut action, data_ptr.cast());
@@ -804,10 +828,18 @@ fn crack_download_url(url: &str) -> Result<UrlParts> {
         dwExtraInfoLength: u32::MAX,
         ..Default::default()
     };
+    // SAFETY: `parts.dwStructSize` is set and the length fields are u32::MAX, so
+    // WinHTTP stores pointers into `wide` (NUL-terminated, alive for this fn).
     unsafe { WinHttpCrackUrl(&wide, 0, &mut parts) }
         .map_err(|_| Error::new(format!("更新地址无效：{}", crate::net::redact_url(url))))?;
+    // SAFETY: on success `lpszHostName` and its length point into `wide`, which is still
+    // alive; `slice_of` returns empty for a null/zero pair.
     let host = unsafe { slice_of(parts.lpszHostName, parts.dwHostNameLength) };
+    // SAFETY: on success `lpszUrlPath` and its length point into `wide`, which is still
+    // alive; `slice_of` returns empty for a null/zero pair.
     let mut path = unsafe { slice_of(parts.lpszUrlPath, parts.dwUrlPathLength) };
+    // SAFETY: on success `lpszExtraInfo` and its length point into `wide`, which is still
+    // alive; `slice_of` returns empty for a null/zero pair.
     path.extend_from_slice(&unsafe { slice_of(parts.lpszExtraInfo, parts.dwExtraInfoLength) });
     Ok(UrlParts {
         host,
@@ -817,9 +849,15 @@ fn crack_download_url(url: &str) -> Result<UrlParts> {
     })
 }
 
+/// # Safety
+///
+/// `request` must be a live (not yet closed) WinHTTP request handle on
+/// which `WinHttpReceiveResponse` has succeeded.
 unsafe fn query_u32_header(request: *mut c_void, info: u32) -> Option<u32> {
     let mut value = 0u32;
     let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `request` is live per this fn's contract; buffer/`size` describe the
+    // 4-byte `value`, which is what WINHTTP_QUERY_FLAG_NUMBER writes.
     let ok = unsafe {
         WinHttpQueryHeaders(
             request,
@@ -833,11 +871,17 @@ unsafe fn query_u32_header(request: *mut c_void, info: u32) -> Option<u32> {
     ok.ok().map(|()| value)
 }
 
+/// # Safety
+///
+/// `request` must be a live (not yet closed) WinHTTP request handle on
+/// which `WinHttpReceiveResponse` has succeeded.
 unsafe fn query_string_header(request: *mut c_void, info: u32) -> Option<String> {
     // A fixed buffer avoids the ERROR_INSUFFICIENT_BUFFER probe; 4096 wide
     // chars (8 KiB) is far more than a Location header needs.
     let mut buf = vec![0u16; 4096];
     let mut size = (buf.len() * 2) as u32;
+    // SAFETY: `request` is live per this fn's contract; `size` is the byte length of
+    // `buf` (4096 u16), so WinHTTP cannot write past it.
     let ok = unsafe {
         WinHttpQueryHeaders(
             request,
@@ -860,8 +904,14 @@ unsafe fn query_string_header(request: *mut c_void, info: u32) -> Option<String>
 /// host allowlist in `open_release_asset` entirely (the hops were never seen).
 /// With the policy at NEVER every 3xx comes back to the caller, which checks
 /// the target host before the next request.
+///
+/// # Safety
+///
+/// `session` must be a live WinHTTP session handle from `WinHttpOpen`.
 unsafe fn disable_auto_redirects(session: *mut c_void) -> Result<()> {
     let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
+    // SAFETY: `session` is live per this fn's contract; `policy` is the 4-byte DWORD
+    // that WINHTTP_OPTION_REDIRECT_POLICY expects.
     unsafe {
         WinHttpSetOption(
             Some(session as *const c_void),
@@ -872,12 +922,19 @@ unsafe fn disable_auto_redirects(session: *mut c_void) -> Result<()> {
     .map_err(|e| crate::net::winhttp_error(&e))
 }
 
+/// # Safety
+///
+/// No caller obligations: `url` is re-cracked and host-checked here and every
+/// handle is created, null-checked and owned inside (this could be a safe fn).
 unsafe fn begin_download(url: &str) -> Result<(DownloadSession, ResponseHead)> {
     let parts = crack_download_url(url)?;
     // 每一跳都按 WinHTTP 实际解析出的主机复核白名单，而不只信字符串前缀。
     if !parts.secure || !trusted_asset_authority(&String::from_utf16_lossy(&parts.host)) {
         return Err(Error::new("更新包地址不可信，已拒绝"));
     }
+    // SAFETY: each WinHTTP handle is null-checked before use and owned by a `Handle`;
+    // `request` stays alive inside the returned DownloadSession. PCWSTR temporaries
+    // live until the end of their call statement.
     unsafe {
         let session = Handle(WinHttpOpen(
             PCWSTR(nul_terminated("FastPin").as_ptr()),
@@ -1106,6 +1163,8 @@ struct Handle(*mut c_void);
 impl Drop for Handle {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: `self.0` is non-null and came from WinHttpOpen/Connect/OpenRequest;
+            // `Handle` is its sole owner and drop runs once, so it is closed exactly once.
             unsafe {
                 let _ = WinHttpCloseHandle(self.0);
             }
@@ -1114,10 +1173,17 @@ impl Drop for Handle {
 }
 
 /// `lpszX`/`dwXLength` pairs point into the caller's cracked URL; copy out.
+///
+/// # Safety
+///
+/// `p` must be null or point to at least `len` initialized `u16`s that stay valid
+/// for this call (the buffer that was passed to `WinHttpCrackUrl`).
 unsafe fn slice_of(p: windows::core::PWSTR, len: u32) -> Vec<u16> {
     if p.is_null() || len == 0 {
         return Vec::new();
     }
+    // SAFETY: `p` is non-null and `len > 0` (checked above); per the contract it
+    // points to `len` valid u16s, which are copied out before returning.
     unsafe { std::slice::from_raw_parts(p.0, len as usize) }.to_vec()
 }
 

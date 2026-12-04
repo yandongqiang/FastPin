@@ -1924,6 +1924,8 @@ pub fn default_screenshot_dir() -> Result<PathBuf> {
 /// The user's Pictures known folder. Split out so the rebrand migration and
 /// the default save path cannot drift apart.
 pub fn pictures_dir() -> Result<PathBuf> {
+    // SAFETY: On success `pw` is a shell-allocated CoTaskMem string; it is read once
+    // and freed exactly once, and never used after the free.
     let pictures = unsafe {
         let pw = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None)?;
         // Freed before the `?`: an early return here would leak the COM string.

@@ -386,6 +386,8 @@ struct Apartment {
 impl Apartment {
     fn join() -> Self {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        // SAFETY: FFI only; reserved pointer is None. The guard is a local in the
+        // calling function, so init and the paired uninit happen on the same thread.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         Self { uninit: hr.is_ok() }
     }
@@ -394,6 +396,8 @@ impl Apartment {
 impl Drop for Apartment {
     fn drop(&mut self) {
         if self.uninit {
+            // SAFETY: balances the successful CoInitializeEx in `join` on the same thread
+            // (guard is a function local); COM objects were created after it, so drop first.
             unsafe { windows::Win32::System::Com::CoUninitialize() };
         }
     }

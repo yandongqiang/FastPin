@@ -192,6 +192,8 @@ fn apply_group_switch(new_id: u64) {
         slot.borrow_mut()
             .insert(new_id, others.iter().map(|e| e.hwnd).collect());
     });
+    // SAFETY: ShowWindow is FFI-only; every HWND comes from a live PINS entry read
+    // on this (UI) thread just above, and no pointers are passed.
     unsafe {
         for e in &others {
             let _ = ShowWindow(e.hwnd, SW_HIDE);
@@ -207,6 +209,9 @@ fn restore_hidden_for(ids: &[u64]) {
             .flatten()
             .collect()
     });
+    // SAFETY: ShowWindow is FFI-only. These HWNDs were recorded earlier by
+    // apply_group_switch; a pin destroyed since then leaves a stale handle, which
+    // ShowWindow rejects (we rely on the handle not having been reused).
     unsafe {
         for hwnd in restore {
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -337,6 +342,7 @@ pub fn universal_image_enabled() -> bool {
 
 fn cursor_pos() -> (i32, i32) {
     let mut pt = POINT::default();
+    // SAFETY: GetCursorPos only writes through the valid `&mut pt`; FFI-only.
     if unsafe { GetCursorPos(&mut pt) }.is_ok() {
         (pt.x, pt.y)
     } else {
@@ -421,6 +427,8 @@ fn confirm_close(owner: Option<HWND>) -> bool {
     let _guard = ActiveCloseGuard(&ACTIVE);
     let text = wide("确定关闭贴图吗？\0");
     let caption = wide("关闭贴图\0");
+    // SAFETY: `text` and `caption` are NUL-terminated locals that outlive the modal
+    // MessageBoxW call; `owner` is a pin window on this thread or None.
     let answer = unsafe {
         MessageBoxW(
             owner,
@@ -442,6 +450,8 @@ fn show_text_dialog(title: &str, body: &str) {
     }
     let text = wide(&format!("{body}\0"));
     let caption = wide(&format!("{title}\0"));
+    // SAFETY: `text` and `caption` are NUL-terminated locals that outlive the modal
+    // MessageBoxW call; no owner window is passed.
     unsafe {
         let _ = MessageBoxW(
             None,
@@ -885,6 +895,8 @@ fn forget(ids: &[u64]) {
 fn client_rect(hwnd: HWND) -> Option<IRect> {
     let mut origin = POINT::default();
     let mut client = RECT::default();
+    // SAFETY: Both calls only write into the `&mut` locals; `hwnd` is a pin window
+    // owned by this thread, and an invalid handle just fails (-> None).
     unsafe {
         if !ClientToScreen(hwnd, &mut origin).as_bool() || GetClientRect(hwnd, &mut client).is_err()
         {
@@ -901,6 +913,7 @@ fn client_rect(hwnd: HWND) -> Option<IRect> {
 
 fn outer_rect(hwnd: HWND) -> Option<IRect> {
     let mut rect = RECT::default();
+    // SAFETY: GetWindowRect only writes the local RECT; an invalid hwnd yields Err.
     unsafe {
         GetWindowRect(hwnd, &mut rect).ok()?;
     }
@@ -909,41 +922,76 @@ fn outer_rect(hwnd: HWND) -> Option<IRect> {
 
 /// Moves a set of windows by one delta in a single batch, so a group never
 /// tears apart mid-frame.
+///
+/// If the batch cannot be started or `DeferWindowPos` fails part-way, the
+/// windows are moved one by one with `SetWindowPos`, so a
+/// drag is never silently dropped (the group may tear for that one frame).
 fn move_windows(hwnds: &[HWND], dx: i32, dy: i32) {
     if hwnds.is_empty() || (dx == 0 && dy == 0) {
         return;
     }
-    unsafe {
-        let Ok(mut hdwp) = BeginDeferWindowPos(hwnds.len() as i32) else {
-            return;
-        };
-        for &hwnd in hwnds {
-            let Some(outer) = outer_rect(hwnd) else {
-                continue;
-            };
-            match DeferWindowPos(
-                hdwp,
-                hwnd,
-                None,
-                outer.left + dx,
-                outer.top + dy,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
-            ) {
-                Ok(next) => hdwp = next,
-                // The batch is invalidated on failure. Break instead of
-                // returning so EndDeferWindowPos still releases it; the
-                // remaining windows simply keep their old position.
-                Err(_) => break,
+    let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE;
+    // SAFETY: `hdwp` comes from BeginDeferWindowPos and each successful
+    // DeferWindowPos returns the handle to use next; it is passed to
+    // EndDeferWindowPos only when every DeferWindowPos succeeded. On failure
+    // Win32 has already destroyed the batch, so the stale handle is dropped
+    // without being used again. The HWNDs are pin windows owned by this thread
+    // and no pointers are passed.
+    let batched = unsafe {
+        match BeginDeferWindowPos(hwnds.len() as i32) {
+            Err(_) => false,
+            Ok(mut hdwp) => {
+                let mut ok = true;
+                for &hwnd in hwnds {
+                    let Some(outer) = outer_rect(hwnd) else {
+                        continue;
+                    };
+                    match DeferWindowPos(
+                        hdwp,
+                        hwnd,
+                        None,
+                        outer.left + dx,
+                        outer.top + dy,
+                        0,
+                        0,
+                        flags,
+                    ) {
+                        Ok(next) => hdwp = next,
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                // EndDeferWindowPos can fail too; nothing to fall back to
+                // then, as the batch may already be partly applied.
+                ok && {
+                    let _ = EndDeferWindowPos(hdwp);
+                    true
+                }
             }
         }
-        let _ = EndDeferWindowPos(hdwp);
+    };
+    if batched {
+        return;
+    }
+    // A destroyed batch applied none of its moves, so every window moves here.
+    for &hwnd in hwnds {
+        let Some(outer) = outer_rect(hwnd) else {
+            continue;
+        };
+        // SAFETY: SetWindowPos is FFI-only: `hwnd` is a pin window on this
+        // thread and no pointers are passed (SWP_NOZORDER, insert-after None).
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, outer.left + dx, outer.top + dy, 0, 0, flags);
+        }
     }
 }
 
 fn set_client_rect(hwnd: HWND, desired: IRect) {
     let outer = window_rect_for_client_area(hwnd, desired);
+    // SAFETY: SetWindowPos is FFI-only: `hwnd` is this pin's own window and no
+    // pointers are passed (SWP_NOZORDER, so insert-after is None).
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -1331,6 +1379,13 @@ impl PinView {
     /// rect whose client area matches the crop at its original screen position.
     /// WS_THICKFRAME 只用于让 DWM 画阴影；所有命中都当作客户区，避免系统把
     /// 4px 外框变成缩放手柄（应用自己有八向缩放热区与 lock=Size 设置）。
+    ///
+    /// # Safety
+    ///
+    /// Only the OS may call this, as the window procedure of a pin window that
+    /// install_shadow_subclass subclassed on the UI thread. The arguments are the
+    /// ones the message dispatch delivered and are forwarded unchanged;
+    /// SHADOW_WNDPROCS is thread-local, so it must run on the thread that installed it.
     unsafe extern "system" fn shadow_wndproc(
         hwnd: HWND,
         msg: u32,
@@ -1343,7 +1398,11 @@ impl PinView {
         let previous =
             SHADOW_WNDPROCS.with(|slot| slot.borrow().get(&(hwnd.0 as isize)).copied().flatten());
         match previous {
+            // SAFETY: `proc` is the original WNDPROC saved for this exact hwnd by
+            // install_shadow_subclass; we chain the OS-supplied arguments unchanged.
             Some(proc) => unsafe { CallWindowProcW(Some(proc), hwnd, msg, wparam, lparam) },
+            // SAFETY: No saved proc (should not happen once installed): default handling
+            // with the OS-supplied arguments unchanged.
             None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         }
     }
@@ -1353,6 +1412,10 @@ impl PinView {
         if installed {
             return;
         }
+        // SAFETY: `hwnd` is a live pin window on the UI thread. The 0 (failure) result is
+        // rejected before the transmute, so it is a non-null fn pointer for WNDPROC;
+        // the map entry is stored before the new proc is installed, so
+        // shadow_wndproc always finds the proc it must chain to.
         unsafe {
             let previous = GetWindowLongPtrW(hwnd, GWL_WNDPROC);
             if previous == 0 {
@@ -1375,6 +1438,9 @@ impl PinView {
         // GPUI 0.3.9 的 WindowOptions 没有 shadow 字段；WS_THICKFRAME 让 DWM
         // 给这扇无边框窗绘制标准阴影。必须在测量非客户区之前应用，否则
         // window_rect_for_client_area 算出的外框会把阴影边框算漏。
+        // SAFETY: `hwnd` is this pin's live window (hwnd_of) on the UI thread; a 0 style
+        // (read failure) is skipped so styles are never cleared, and SetWindowPos only
+        // refreshes the frame. No pointers are passed.
         unsafe {
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
             // 0 表示取样式失败，不能据此把窗口样式清成 0。
@@ -1410,6 +1476,7 @@ impl PinView {
             self.pixel_size.1 as i32,
         );
         let outer = window_rect_for_client_area(hwnd, desired);
+        // SAFETY: SetWindowPos is FFI-only on this pin's own window; no pointers passed.
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
@@ -1824,6 +1891,7 @@ impl PinView {
         // an armed press owns the pointer until release or threshold.
         if event.modifiers.secondary(cx) {
             let mut cursor = POINT::default();
+            // SAFETY: GetCursorPos only writes through the valid `&mut cursor`; FFI-only.
             if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
                 self.export_drag_origin = Some((cursor.x, cursor.y));
             }
@@ -1842,6 +1910,8 @@ impl PinView {
             let hwnd = crate::platform::hwnd_of(window);
             let mut cursor = POINT::default();
             let mut rect = RECT::default();
+            // SAFETY: Both calls only write into the `&mut` locals; `hwnd` is this pin's own
+            // window (hwnd_of) on the UI thread.
             unsafe {
                 if GetCursorPos(&mut cursor).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok() {
                     self.drag_offset = Some((cursor.x - rect.left, cursor.y - rect.top));
@@ -1910,6 +1980,7 @@ impl PinView {
     /// rounding drift), then the group scales about the same anchor.
     fn drag_resize(&mut self, drag: ResizeDrag, window: &mut Window, cx: &mut Context<Self>) {
         let mut cursor = POINT::default();
+        // SAFETY: GetCursorPos only writes through the valid `&mut cursor`; FFI-only.
         unsafe {
             if GetCursorPos(&mut cursor).is_err() {
                 return;
@@ -1998,6 +2069,7 @@ impl PinView {
         let (Some(outer), Some(client)) = (outer_rect(hwnd), client_rect(hwnd)) else {
             return;
         };
+        // SAFETY: GetCursorPos only writes through the valid `&mut cursor`; FFI-only.
         unsafe {
             if GetCursorPos(&mut cursor).is_err() {
                 return;
@@ -2094,6 +2166,8 @@ impl PinView {
                 return;
             }
         }
+        // SAFETY: PostMessageW carries plain integers (the pin id) to our own hidden
+        // window; no pointers cross the message queue.
         unsafe {
             let _ = PostMessageW(
                 Some(hook_target()),
@@ -2130,6 +2204,7 @@ impl PinView {
         // 滚轮始终围绕光标，保持原来的 PixPin 手感；zoom_mode 只影响
         // 实际大小/缩略图等按钮的锚点。
         let mut pt = POINT::default();
+        // SAFETY: GetCursorPos only writes through the valid `&mut pt`; FFI-only.
         let anchor = if unsafe { GetCursorPos(&mut pt) }.is_ok() {
             (pt.x, pt.y)
         } else {
@@ -2305,6 +2380,7 @@ impl PinView {
         let gate = ExportDragGuard;
         // The system threshold decides when a press becomes a drag, matching
         // Qt's startDragDistance. Not yet past it: keep the gesture armed.
+        // SAFETY: GetCursorPos only writes the block-local POINT; FFI-only.
         let (dx, dy) = unsafe {
             let mut cursor = POINT::default();
             if GetCursorPos(&mut cursor).is_err() {
@@ -2313,6 +2389,7 @@ impl PinView {
             }
             (cursor.x - origin.unwrap().0, cursor.y - origin.unwrap().1)
         };
+        // SAFETY: GetSystemMetrics takes a plain index and returns an int; FFI-only.
         let threshold = unsafe {
             GetSystemMetrics(SYSTEM_METRICS_INDEX(if dx.abs() >= dy.abs() {
                 SM_CXDRAG.0
@@ -2885,6 +2962,8 @@ impl PinView {
 
     fn toggle_click_through(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let hwnd = crate::platform::hwnd_of(window);
+        // SAFETY: `hwnd` is this pin's live window on the UI thread; only style words are
+        // read and written. A failed read (0) is not checked, unlike attach_to_screen.
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let transparent = ex & WS_EX_TRANSPARENT.0 as isize != 0;
@@ -2968,6 +3047,8 @@ pub(crate) fn menu_items(cx: &mut App, id: u64) -> Option<Vec<MenuEntry>> {
         })
         .ok()?;
     let click_through =
+        // SAFETY: `e.hwnd` belongs to the PINS entry just found by `entry(id)`, so the
+        // window is live; GetWindowLongPtrW only reads a style word.
         unsafe { GetWindowLongPtrW(e.hwnd, GWL_EXSTYLE) } & WS_EX_TRANSPARENT.0 as isize != 0;
     let editing = pin_edit::is_editing(e.group);
     let grouped = group_entries(e.group).len() > 1;
@@ -3090,6 +3171,9 @@ pub(crate) fn menu_items(cx: &mut App, id: u64) -> Option<Vec<MenuEntry>> {
 /// Shows the native popup at the cursor, owned by `owner` (the hidden
 /// window, as for the tray). Blocks in the menu's modal loop.
 pub(crate) fn track_menu(owner: HWND, items: &[MenuEntry]) -> Option<u32> {
+    // SAFETY: `menu` is created here and destroyed before return; each label is a
+    // NUL-terminated local alive across InsertMenuW (the menu copies it); `owner`
+    // is the hidden window on this thread, as TrackPopupMenu requires.
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         for (i, item) in items.iter().enumerate() {
@@ -3240,6 +3324,8 @@ pub(crate) fn window_rect_for_client_area(hwnd: HWND, desired: IRect) -> IRect {
     let mut window = RECT::default();
     let mut client = RECT::default();
     let mut origin = POINT::default();
+    // SAFETY: The three calls only write into the `&mut` locals; an invalid hwnd
+    // fails and we fall back to `desired`.
     unsafe {
         if GetWindowRect(hwnd, &mut window).is_err()
             || GetClientRect(hwnd, &mut client).is_err()

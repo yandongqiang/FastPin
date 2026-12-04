@@ -112,6 +112,8 @@ impl GpuShaders {
         let ps_tonemap = compile_ps(device, "ps_main")?;
         let ps_copy = compile_ps(device, "ps_copy")?;
         let ps_white_lift = compile_ps(device, "ps_white_lift")?;
+        // SAFETY: `device` is a live ID3D11Device borrowed from the caller; `desc` is a fully
+        // initialised local and `s` an out-param local that outlives the synchronous call.
         let sampler = unsafe {
             let desc = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -155,6 +157,9 @@ impl<'a> RestoreGpu<'a> {
     pub fn new(ctx: &'a ID3D11DeviceContext) -> Self {
         let mut target: Option<ID3D11RenderTargetView> = None;
         let mut srv: Option<ID3D11ShaderResourceView> = None;
+        // SAFETY: `ctx` is a live context borrowed for 'a (the GPUI immediate context, used
+        // inside `with_gpu_context`). Each getter gets a one-element slice over a local
+        // `Option`, matching the single slot it fills.
         unsafe {
             ctx.OMGetRenderTargets(Some(std::slice::from_mut(&mut target)), None);
             ctx.PSGetShaderResources(0, Some(std::slice::from_mut(&mut srv)));
@@ -165,6 +170,8 @@ impl<'a> RestoreGpu<'a> {
 
 impl Drop for RestoreGpu<'_> {
     fn drop(&mut self) {
+        // SAFETY: `self.ctx` is still borrowed for 'a, so the context is alive; the slices
+        // hold one view each (or `None`) for the single slot being restored.
         unsafe {
             self.ctx
                 .PSSetShaderResources(0, Some(&[None::<ID3D11ShaderResourceView>]));
@@ -263,6 +270,8 @@ impl Gpu {
 
     pub fn winrt_device(&self) -> Result<windows::Graphics::DirectX::Direct3D11::IDirect3DDevice> {
         let dxgi: IDXGIDevice = self.device.cast()?;
+        // SAFETY: `dxgi` is a valid IDXGIDevice just obtained by `cast()` from our live
+        // D3D11 device; the WinRT wrapper takes its own reference.
         let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? };
         inspectable.cast().map_err(Into::into)
     }
@@ -289,6 +298,8 @@ impl Gpu {
                 return Err(e);
             }
         };
+        // SAFETY: `owned` was just created on `self.device` with `src`'s size and format,
+        // as CopyResource requires; `ctx` is the caller's live context for that device.
         unsafe {
             ctx.CopyResource(&owned, src);
         }
@@ -349,6 +360,8 @@ impl Gpu {
         self.ensure_current()?;
         let desc = texture_desc(src);
         let owned = self.slot_texture(slot, desc.Width, desc.Height, desc.Format)?;
+        // SAFETY: `slot_texture` returns a texture on `self.device` matching `src`'s
+        // width, height and format, so CopyResource's same-size/format rule holds.
         unsafe {
             ctx.CopyResource(&owned, src);
         }
@@ -459,6 +472,9 @@ impl Gpu {
     ) -> Result<()> {
         let _restore = RestoreGpu::new(ctx);
         let (dst_x, dst_y, w, h) = dest_rect;
+        // SAFETY: `src`/`dest` are live textures and every view/state is created on
+        // `self.device` and checked before use. The cbuffer is 16 bytes and Map succeeded,
+        // so writing one f32 to `pData` is in bounds. `_restore` puts GPUI's slots back.
         unsafe {
             let mut srv = None;
             if let Err(e) = self
@@ -653,11 +669,14 @@ impl Gpu {
         if DIAG_DEVICE_LOGGED.swap(true, Ordering::Relaxed) {
             return;
         }
+        // SAFETY: `ctx` is a live context borrowed from the caller; GetDevice only
+        // returns an AddRef'd interface.
         let ctx_ptr = match unsafe { ctx.GetDevice() } {
             Ok(dev) => dev.as_raw() as usize,
             Err(_) => 0,
         };
         let self_ptr = self.device.as_raw() as usize;
+        // SAFETY: plain query on the live `ctx`; no pointer arguments.
         let ctx_type = unsafe { ctx.GetType() };
         crate::perf::log_diag(&format!(
             "[diag] readback devices: ctx_dev=0x{ctx_ptr:x} self_dev=0x{self_ptr:x} same={} ctx_type={:?}",
@@ -693,6 +712,8 @@ impl Gpu {
             }
             *last = Some(now);
         }
+        // SAFETY: `ctx` is a live context borrowed from the caller; GetDevice only
+        // returns an AddRef'd interface.
         let device = unsafe { ctx.GetDevice() }.ok()?;
         let bpp = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
             8
@@ -709,6 +730,9 @@ impl Gpu {
             D3D11_CPU_ACCESS_READ.0 as u32,
         )
         .ok()?;
+        // SAFETY: `staging` was created on `ctx`'s own device with `src`'s size/format.
+        // The mapped slice is RowPitch*Height bytes (null/zero checked), each row read is
+        // bounds-checked against it, and Unmap runs on every path after a successful Map.
         unsafe {
             ctx.CopyResource(&staging, src);
             ctx.Flush();
@@ -840,6 +864,9 @@ impl Gpu {
         h: u32,
         bpp: usize,
     ) -> Result<(Vec<u8>, bool)> {
+        // SAFETY: the caller checked the box with `readback_region_fits` and `staging` is
+        // w x h in `src`'s format. The mapped slice covers RowPitch*h bytes and is null/size
+        // checked; rows of w*bpp <= RowPitch are copied, and every exit after Map unmaps.
         unsafe {
             let src_box = D3D11_BOX {
                 left: x,
@@ -978,6 +1005,7 @@ fn readback_region_fits(x: u32, y: u32, w: u32, h: u32, tex_w: u32, tex_h: u32) 
 
 pub fn texture_desc(tex: &ID3D11Texture2D) -> D3D11_TEXTURE2D_DESC {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: `tex` is a live texture reference; `desc` is a local out-param.
     unsafe { tex.GetDesc(&mut desc) };
     desc
 }
@@ -1007,6 +1035,8 @@ pub fn create_texture(
         MiscFlags: 0,
     };
     let mut tex = None;
+    // SAFETY: `device` is live; `desc` is a fully initialised local, no initial data
+    // is passed, and `tex` is a local out-param.
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex))? };
     tex.ok_or_else(|| Error::new("CreateTexture2D"))
 }
@@ -1014,6 +1044,8 @@ pub fn create_texture(
 fn compile_vs(device: &ID3D11Device) -> Result<ID3D11VertexShader> {
     let blob = compile("vs_main", "vs_5_0")?;
     let mut vs = None;
+    // SAFETY: `blob` is a live ID3DBlob from D3DCompile, so pointer+size describe its
+    // buffer; `blob` is kept alive until after CreateVertexShader has copied the bytecode.
     unsafe {
         let slice =
             std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize());
@@ -1026,6 +1058,8 @@ fn compile_vs(device: &ID3D11Device) -> Result<ID3D11VertexShader> {
 fn compile_ps(device: &ID3D11Device, entry: &str) -> Result<ID3D11PixelShader> {
     let blob = compile(entry, "ps_5_0")?;
     let mut ps = None;
+    // SAFETY: `blob` is a live ID3DBlob from D3DCompile, so pointer+size describe its
+    // buffer; `blob` is kept alive until after CreatePixelShader has copied the bytecode.
     unsafe {
         let slice =
             std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize());
@@ -1040,6 +1074,9 @@ fn compile(entry: &str, target: &str) -> Result<windows::Win32::Graphics::Direct
     let mut err = None;
     let entry_z = std::ffi::CString::new(entry).unwrap();
     let target_z = std::ffi::CString::new(target).unwrap();
+    // SAFETY: the source pointer/len come from the 'static HLSL str; entry/target are
+    // NUL-terminated CStrings alive for the call; the error blob's pointer+size describe
+    // its own buffer while `err` is alive.
     unsafe {
         D3DCompile(
             TONEMAP_HLSL.as_ptr() as *const _,
@@ -1091,12 +1128,15 @@ fn create_cbuffer(
         SysMemSlicePitch: 0,
     };
     let mut buf = None;
+    // SAFETY: `srd.pSysMem` points at `data`, a 16-byte `[f32; 4]` matching
+    // ByteWidth, borrowed for the whole call; `buf` is a local out-param.
     unsafe { device.CreateBuffer(&desc, Some(&srd), Some(&mut buf))? };
     buf.ok_or_else(|| Error::new("cbuffer"))
 }
 
 pub fn dxgi_factory() -> Result<IDXGIFactory1> {
     use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
+    // SAFETY: FFI factory constructor with no arguments.
     unsafe { CreateDXGIFactory1().map_err(Into::into) }
 }
 
@@ -1114,6 +1154,8 @@ mod golden {
     fn try_warp_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
         let mut device = None;
         let mut ctx = None;
+        // SAFETY: test-only WARP device creation; the feature-level slice and out-params
+        // are locals that outlive the synchronous call.
         unsafe {
             D3D11CreateDevice(
                 None::<&IDXGIAdapter>,
@@ -1154,6 +1196,8 @@ mod golden {
             SysMemSlicePitch: 0,
         };
         let mut tex = None;
+        // SAFETY: `pixels` is a live 4-byte local matching the 1x1 BGRA desc and
+        // SysMemPitch 4; `tex` is a local out-param.
         unsafe { device.CreateTexture2D(&desc, Some(&srd), Some(&mut tex))? };
         tex.ok_or_else(|| Error::new("CreateTexture2D"))
     }
@@ -1241,6 +1285,8 @@ mod golden {
             SysMemSlicePitch: 0,
         };
         let mut tex = None;
+        // SAFETY: `pixels` holds w*h*4 bytes, matching the w x h BGRA desc with
+        // SysMemPitch w*4, and outlives the call; `tex` is a local out-param.
         unsafe { device.CreateTexture2D(&desc, Some(&srd), Some(&mut tex))? };
         tex.ok_or_else(|| Error::new("CreateTexture2D"))
     }

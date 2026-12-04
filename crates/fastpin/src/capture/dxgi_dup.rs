@@ -32,6 +32,8 @@ pub fn capture_monitor(
         .ok_or_else(|| Error::new("monitor has no DXGI output"))?;
     let dup: IDXGIOutputDuplication;
     let hdr = want_hdr && mon.hdr;
+    // SAFETY: `output` is a live IDXGIOutput owned by `mon`, the casts are checked, and
+    // `gpu.device` is our live D3D11 device; `fmts` outlives the call.
     unsafe {
         if hdr {
             let output5: IDXGIOutput5 = output.cast()?;
@@ -60,6 +62,7 @@ fn acquire_desktop_frame(
     loop {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
+        // SAFETY: `dup` is a live duplication; `info` and `resource` are local out-params.
         let acquired = unsafe { dup.AcquireNextFrame(ACQUIRE_SLICE_MS, &mut info, &mut resource) };
 
         if acquired.is_ok() {
@@ -70,6 +73,8 @@ fn acquire_desktop_frame(
                     let owned = gpu.copy_to_owned(ctx, &tex)?;
                     drop(tex);
                     drop(resource);
+                    // SAFETY: a frame is held (AcquireNextFrame succeeded) and our
+                    // references to its surface were dropped just above.
                     unsafe {
                         let _ = dup.ReleaseFrame();
                     }
@@ -78,6 +83,8 @@ fn acquire_desktop_frame(
             }
             // Pointer-only wake: hand it back before asking again.
             drop(resource);
+            // SAFETY: AcquireNextFrame succeeded on this iteration, so a frame
+            // is held; the resource reference was dropped just above.
             unsafe {
                 let _ = dup.ReleaseFrame();
             }

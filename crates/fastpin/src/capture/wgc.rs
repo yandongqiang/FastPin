@@ -110,6 +110,8 @@ impl WgcReady {
         };
         let surface = frame.Surface()?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+        // SAFETY: `access` is a live IDirect3DDxgiInterfaceAccess cast from the frame's
+        // surface; `frame` (and so the texture) stays alive until after the copy below.
         let src: ID3D11Texture2D = unsafe { access.GetInterface()? };
         let owned = gpu.copy_to_owned(ctx, &src)?;
         drop(frame);
@@ -271,6 +273,8 @@ impl WgcLive {
         };
         let surface = frame.Surface()?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+        // SAFETY: `access` is a live IDirect3DDxgiInterfaceAccess cast from the frame's
+        // surface; `frame` is only dropped after the texture has been read or copied.
         let src: ID3D11Texture2D = unsafe { access.GetInterface()? };
         let _restore = RestoreGpu::new(ctx);
         if texture_desc(&src).Format == DXGI_FORMAT_B8G8R8A8_UNORM {
@@ -301,6 +305,8 @@ impl Drop for WgcLive {
 
 fn create_item_for_monitor(monitor: HMONITOR) -> Result<GraphicsCaptureItem> {
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    // SAFETY: `interop` is a live activation factory; an invalid HMONITOR makes
+    // CreateForMonitor return an error, not UB.
     unsafe { interop.CreateForMonitor(monitor).map_err(Into::into) }
 }
 

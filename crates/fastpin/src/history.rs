@@ -62,6 +62,7 @@ fn replace_file(from: &Path, to: &Path) -> Result<()> {
 
     let from = HSTRING::from(from.as_os_str());
     let to = HSTRING::from(to.as_os_str());
+    // SAFETY: `from` and `to` are NUL-terminated HSTRINGs alive for the call.
     unsafe {
         MoveFileExW(
             &from,

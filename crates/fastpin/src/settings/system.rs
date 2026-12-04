@@ -45,6 +45,8 @@ pub fn data_dir() -> Result<PathBuf> {
 fn run_key_enabled() -> bool {
     let mut buf = [0u16; 1024];
     let mut len = (buf.len() * 2) as u32;
+    // SAFETY: FFI only. The `wide(..)` name temporaries live until the end of this
+    // `let`; `buf` and `len` describe the same 2048-byte buffer.
     let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
@@ -69,6 +71,7 @@ pub fn autostart_enabled() -> bool {
 /// Whether the current process already has a high-integrity token. Checked at
 /// startup in `app::run` before deciding to re-launch through UAC.
 pub fn is_elevated() -> bool {
+    // SAFETY: IsUserAnAdmin takes no arguments; unsafe only because it is FFI.
     unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
 }
 
@@ -95,6 +98,8 @@ pub fn relaunch_elevated() -> Result<()> {
     let args_wide = wide(&args.join(" "));
     let verb = wide("runas");
     let target = wide(&exe.display().to_string());
+    // SAFETY: FFI only. All string arguments are NUL-terminated locals that outlive
+    // the call; a null HWND and null dir are allowed by ShellExecuteW.
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -125,6 +130,7 @@ fn set_run_key(enabled: bool) -> Result<()> {
         // Absent already is the desired state; a real delete failure must be
         // reported instead of letting the UI claim success while the checkbox
         // keeps showing enabled after a re-read.
+        // SAFETY: FFI only. `key`/`name` are NUL-terminated locals that outlive the call.
         let status = unsafe {
             RegDeleteKeyValueW(
                 HKEY_CURRENT_USER,
@@ -149,6 +155,8 @@ fn set_run_key(enabled: bool) -> Result<()> {
     // entry would launch the first token instead.
     let command = wide(&format!("\"{}\"", exe.display()));
     let bytes = command.len() * 2;
+    // SAFETY: FFI only. `command` is NUL-terminated UTF-16 and `bytes` is its exact
+    // byte length including the NUL, as REG_SZ requires; `key`/`name` are locals.
     unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
@@ -242,6 +250,8 @@ pub(crate) fn migrate_legacy_run_value() -> Vec<String> {
     let legacy = wide(LEGACY_RUN_VALUE);
     let mut buf = [0u16; 1024];
     let mut len = (buf.len() * 2) as u32;
+    // SAFETY: FFI only. The key/value names are NUL-terminated and outlive the call;
+    // `buf` and `len` describe the same 2048-byte buffer.
     let found = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
@@ -261,6 +271,8 @@ pub(crate) fn migrate_legacy_run_value() -> Vec<String> {
     };
     let name = wide(RUN_VALUE);
     let command = wide(&format!("\"{}\"", exe.display()));
+    // SAFETY: FFI only. `command` is NUL-terminated and the size passed is its exact
+    // byte length; `key`/`name` are NUL-terminated locals.
     let write = unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
@@ -274,6 +286,7 @@ pub(crate) fn migrate_legacy_run_value() -> Vec<String> {
     if write.is_err() {
         return vec!["autostart: could not write FastPin entry".into()];
     }
+    // SAFETY: FFI only. `key`/`legacy` are NUL-terminated locals that outlive the call.
     let removed = unsafe {
         RegDeleteKeyValueW(
             HKEY_CURRENT_USER,
@@ -295,6 +308,8 @@ pub fn open_folder(path: &Path) -> Result<()> {
     let display = shell_path(path);
     let verb = wide("open");
     let target = wide(&display.display().to_string());
+    // SAFETY: FFI only. All string arguments are NUL-terminated locals that outlive
+    // the call; a null HWND and null dir are allowed by ShellExecuteW.
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -369,6 +384,9 @@ pub fn dir_size(path: &Path) -> u64 {
 /// Folder picker for the save-location card. `Ok(None)` is the user pressing
 /// cancel, which must not read as a failure — every other error does.
 pub fn pick_folder(current: &Path) -> Result<Option<PathBuf>> {
+    // SAFETY: called from gpui UI-thread handlers, a thread gpui OleInitialize'd as
+    // STA (assumed, not checked here). `start` outlives SHCreateItemFromParsingName;
+    // the GetDisplayName string is copied, then freed once with CoTaskMemFree.
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
@@ -401,6 +419,9 @@ pub fn pick_folder(current: &Path) -> Result<Option<PathBuf>> {
 /// Image picker for the watermark asset. `Ok(None)` is a cancel, like
 /// `pick_folder`. A broken or cancelled pick never touches the stored path.
 pub fn pick_image(current: &Path) -> Result<Option<PathBuf>> {
+    // SAFETY: called from gpui UI-thread handlers, a thread gpui OleInitialize'd as
+    // STA (assumed, not checked here). `start` outlives SHCreateItemFromParsingName;
+    // the GetDisplayName string is copied, then freed once with CoTaskMemFree.
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;

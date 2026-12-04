@@ -82,6 +82,9 @@ pub fn drag_file_blocking(owner: Option<HWND>, path: &Path) -> DragOutcome {
         None => return DragOutcome::Failed,
     };
 
+    // SAFETY: `wide` is NUL-terminated and alive for the whole block; `pidl` is
+    // null-checked before use and freed once, after SHCreateDataObject copied it.
+    // DoDragDrop needs OLE on this thread (documented caller contract above).
     unsafe {
         let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
         let parsed = SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None);
@@ -129,9 +132,12 @@ where
         // what the shell's data object expects; a thread that already joined a
         // different apartment reports RPC_E_CHANGED_MODE, which still lets the
         // drag run through the caller's apartment.
+        // SAFETY: OleInitialize(None) on a freshly spawned thread; balanced below only
+        // when it succeeded.
         let joined = unsafe { OleInitialize(None).is_ok() };
         let outcome = drag_file_blocking(None, &path);
         if joined {
+            // SAFETY: Pairs with the successful OleInitialize on this same thread.
             unsafe { OleUninitialize() };
         }
         done(outcome);
@@ -151,6 +157,7 @@ fn to_wide(text: &str) -> Option<Vec<u16>> {
 // object's format enumeration keeps compiling against this feature set.
 #[allow(dead_code)]
 fn _format_enumeration_is_available(data: &IDataObject) -> WinResult<IEnumFORMATETC> {
+    // SAFETY: EnumFormatEtc on a live IDataObject borrowed for the call.
     unsafe { data.EnumFormatEtc(DATADIR_GET.0 as u32) }
 }
 

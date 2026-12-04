@@ -20,6 +20,7 @@ use windows::Win32::UI::HiDpi::{
 };
 
 pub fn set_dpi_aware() {
+    // SAFETY: FFI only; the argument is a predefined DPI_AWARENESS_CONTEXT constant.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }

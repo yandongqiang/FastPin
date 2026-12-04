@@ -388,6 +388,7 @@ fn available_phys() -> Option<u64> {
             dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
             ..Default::default()
         };
+        // SAFETY: `status` is a local MEMORYSTATUSEX with dwLength set, as required.
         if unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok() {
             return Some(status.ullAvailPhys);
         }

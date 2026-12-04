@@ -1960,6 +1960,8 @@ mod tests {
 
     #[test]
     fn annotated_png_differs_from_unmarked_crop() {
+        // SAFETY: FFI only; reserved pointer is None. Joins MTA for this test thread so WIC
+        // works; left unbalanced on purpose (test threads exit), and a failure is harmless.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -1981,6 +1983,8 @@ mod tests {
 
     #[test]
     fn mosaic_export_png_differs_and_cells_are_constant() {
+        // SAFETY: FFI only; reserved pointer is None. Joins MTA for this test thread so WIC
+        // works; left unbalanced on purpose (test threads exit), and a failure is harmless.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -2264,6 +2268,8 @@ mod tests {
     /// of opaque/transparent pixels, not a solid rectangle.
     #[test]
     fn text_export_draws_real_glyphs() {
+        // SAFETY: FFI only; reserved pointer is None. Joins MTA for this test thread so WIC
+        // works; left unbalanced on purpose (test threads exit), and a failure is harmless.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -2296,6 +2302,8 @@ mod tests {
     /// The raster lands at the element's bounds and nowhere else in the crop.
     #[test]
     fn text_annotation_lands_in_the_crop() {
+        // SAFETY: FFI only; reserved pointer is None. Joins MTA for this test thread so WIC
+        // works; left unbalanced on purpose (test threads exit), and a failure is harmless.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -2346,6 +2354,8 @@ mod tests {
 
     #[test]
     fn draw_text_outline_adds_pixels_and_differs_from_plain() {
+        // SAFETY: FFI only; reserved pointer is None. Joins MTA for this test thread so WIC
+        // works; left unbalanced on purpose (test threads exit), and a failure is harmless.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -2764,6 +2774,8 @@ mod tests {
     #[test]
     fn bubble_tail_follows_crop_origin() {
         use crate::overlay::editor::BubbleTail;
+        // SAFETY: FFI only; reserved pointer is None. Joins MTA for this test thread so WIC
+        // works; left unbalanced on purpose (test threads exit), and a failure is harmless.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -3460,6 +3472,8 @@ mod tests {
     /// configured 9-grid corner (bottom-right here), never far away.
     #[test]
     fn watermark_text_burns_pixels_in_the_chosen_corner() {
+        // SAFETY: FFI only; reserved pointer is None. Joins MTA for this test thread so WIC
+        // works; left unbalanced on purpose (test threads exit), and a failure is harmless.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }

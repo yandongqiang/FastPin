@@ -3,7 +3,7 @@
 //! 这里只有平台无关的纯函数（只依赖 `crate::geom`），预览（`annotate`）、
 //! 导出（`composite`）和编辑状态机（`editor`）共用同一套结果：
 //!
-//! - 主体轮廓：圆角矩形、椭圆、菱形、手绘云朵；
+//! - 主体轮廓：圆角矩形、椭圆、（圆角）菱形、手绘云朵；
 //! - 对话尾巴（一个气泡可以有 0 到多条）：两个基部落在主体轮廓上、关于
 //!   「主体中心 → 尖端」轴对称，所有尾巴的腰与主体轮廓合成**一条**无缝
 //!   闭合路径（根部没有接缝线，重叠的尾巴之间也没有内部线）；
@@ -14,13 +14,14 @@
 //!
 //! Portions of this file are ported from Snow Draw Engine
 //! (snow_draw_engine_qt/crates/snow-draw-engine-document/src/speech_bubble.rs,
-//! .../speech_bubble/thought_bubble.rs and
+//! .../speech_bubble/thought_bubble.rs, .../diamond.rs and
 //! .../snow-draw-engine-editor/src/speech_bubble.rs, revision 4304778),
 //! Copyright (C) 2026 mg-chao, licensed under the Apache License, Version 2.0
 //! (https://www.apache.org/licenses/LICENSE-2.0).
 //! Changes: adapted to FastPin's unrotated, absolute-coordinate element model
 //! (tails identified by index instead of id); contours are flattened to polylines for FastPin's coverage
-//! masks; the rounded-diamond contour and the geometry cache are not ported.
+//! masks; the rounded diamond uses one uniform radius; the geometry cache is
+//! not ported.
 //! As part of FastPin, the combined work is distributed under
 //! GPL-3.0-or-later.
 
@@ -54,7 +55,7 @@ pub enum BodyShape {
     Cloud,
 }
 
-/// 一个主体：外接框 + 形状 + 圆角（只对矩形生效）。
+/// 一个主体：外接框 + 形状 + 圆角（对矩形和菱形生效）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Body {
     pub bounds: Rect,
@@ -147,13 +148,28 @@ impl Body {
         }
     }
 
-    /// 实际生效的圆角：只有矩形有，且不超过短边一半。
+    /// 实际生效的圆角：矩形不超过短边一半；菱形（端口自 Snow Shot
+    /// `speech_bubble_body_proxy` + `normalize_shape_corner_radii`）不超过短边
+    /// 1/4，保证居中的半尺寸内容框仍在主体里，再按「同一条边上两端的切点
+    /// 不交叉」收紧；椭圆、云朵没有圆角。
     pub fn effective_radius(&self) -> f64 {
-        if self.shape != BodyShape::Rect || !self.corner_radius.is_finite() {
+        if !self.corner_radius.is_finite() {
             return 0.0;
         }
-        let limit = self.bounds.width.min(self.bounds.height).max(0.0) / 2.0;
-        self.corner_radius.clamp(0.0, limit)
+        let (w, h) = (self.bounds.width.max(0.0), self.bounds.height.max(0.0));
+        match self.shape {
+            BodyShape::Rect => self.corner_radius.clamp(0.0, w.min(h) / 2.0),
+            BodyShape::Diamond => {
+                let (a, b) = (w / 2.0, h / 2.0);
+                if !(a > 0.0 && b > 0.0) {
+                    return 0.0;
+                }
+                self.corner_radius
+                    .clamp(0.0, w.min(h) / 4.0)
+                    .min(a * b / a.hypot(b))
+            }
+            BodyShape::Ellipse | BodyShape::Cloud => 0.0,
+        }
     }
 
     fn segments(&self) -> Vec<Segment> {
@@ -854,7 +870,11 @@ fn body_segments(shape: BodyShape, width: f64, height: f64, radius: f64) -> Vec<
         BodyShape::Ellipse => arc_segments(pt(0.0, 0.0), a, b, -FRAC_PI_2, TAU),
         BodyShape::Diamond => {
             let p = [pt(0.0, -b), pt(a, 0.0), pt(0.0, b), pt(-a, 0.0)];
-            (0..4).map(|i| line(p[i], p[(i + 1) % 4])).collect()
+            let r = radius.clamp(0.0, a.min(b));
+            if r <= 0.0 {
+                return (0..4).map(|i| line(p[i], p[(i + 1) % 4])).collect();
+            }
+            rounded_diamond_segments(a, b, r)
         }
         BodyShape::Rect => {
             let r = radius.clamp(0.0, a.min(b));
@@ -881,6 +901,46 @@ fn body_segments(shape: BodyShape, width: f64, height: f64, radius: f64) -> Vec<
             segments
         }
     }
+}
+
+/// 圆角菱形（端口自 Snow Shot `diamond.rs` `RoundedDiamond`）：每个尖角
+/// 换成与两条边相切、半径 `r` 的圆弧。顶 / 底角的切点离顶点 `r·b/a`，
+/// 左 / 右角 `r·a/b`；圆心在对称轴上，离顶点 `r / sin(半角)`。从顶角的
+/// 圆弧开始顺时针：圆弧 → 边 → 圆弧 → …，调用方保证两端切点不交叉。
+fn rounded_diamond_segments(a: f64, b: f64, r: f64) -> Vec<Segment> {
+    let e = a.hypot(b);
+    // 第 i 条边（顶点 i → i+1）的外法线（单位向量）。
+    let normals = [
+        pt(b / e, -a / e),
+        pt(b / e, a / e),
+        pt(-b / e, a / e),
+        pt(-b / e, -a / e),
+    ];
+    // 顶点到圆心的距离：r / sin(半角)；顶 / 底角 sin = a/e，左 / 右角 b/e。
+    let centers = [
+        pt(0.0, -b + r * e / a),
+        pt(a - r * e / b, 0.0),
+        pt(0.0, b - r * e / a),
+        pt(-a + r * e / b, 0.0),
+    ];
+    let mut segments = Vec::with_capacity(12);
+    for i in 0..4 {
+        let (n_in, n_out) = (normals[(i + 3) % 4], normals[i]);
+        let start = n_in.y.atan2(n_in.x);
+        let mut sweep = n_out.y.atan2(n_out.x) - start;
+        while sweep <= 0.0 {
+            sweep += std::f64::consts::TAU;
+        }
+        let c = centers[i];
+        segments.extend(arc_segments(c, r, r, start, sweep));
+        let exit = pt(c.x + r * n_out.x, c.y + r * n_out.y);
+        let nc = centers[(i + 1) % 4];
+        let entry = pt(nc.x + r * n_out.x, nc.y + r * n_out.y);
+        if (exit.x - entry.x).abs() > 1e-12 || (exit.y - entry.y).abs() > 1e-12 {
+            segments.push(line(exit, entry));
+        }
+    }
+    segments
 }
 
 /// 手绘云朵：100 × 100 框里的 14 段三次曲线，大小不一的云团加内凹小扇贝，
@@ -1983,5 +2043,148 @@ mod tests {
             add_tail_anchor(bounds, Some(Rect::new(0.0, 0.0, 0.0, 0.0))),
             pt(60.0, 90.0 + ADD_TAIL_OFFSET)
         );
+    }
+
+    fn diamond(w: f64, h: f64, r: f64) -> Body {
+        Body::new(Rect::new(100.0, 100.0, w, h), BodyShape::Diamond, r)
+    }
+
+    #[test]
+    fn diamond_radius_is_capped_like_snow_shot() {
+        assert_eq!(diamond(200.0, 100.0, 8.0).effective_radius(), 8.0);
+        // min(w, h) / 4 = 25 caps before the edge constraint (a·b/e ≈ 44.7).
+        assert_eq!(diamond(200.0, 100.0, 40.0).effective_radius(), 25.0);
+        assert_eq!(diamond(40.0, 20.0, 24.0).effective_radius(), 5.0);
+        assert_eq!(diamond(200.0, 100.0, -3.0).effective_radius(), 0.0);
+        assert_eq!(diamond(200.0, 100.0, f64::NAN).effective_radius(), 0.0);
+        assert_eq!(diamond(0.0, 100.0, 8.0).effective_radius(), 0.0);
+        for shape in [BodyShape::Ellipse, BodyShape::Cloud] {
+            let b = Body::new(Rect::new(0.0, 0.0, 200.0, 100.0), shape, 8.0);
+            assert_eq!(b.effective_radius(), 0.0, "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn rounded_diamond_outline_stays_in_the_sharp_diamond_and_cuts_the_tips() {
+        for &(w, h, r) in &[
+            (200.0, 100.0, 8.0),
+            (80.0, 160.0, 20.0),
+            (120.0, 120.0, 24.0),
+        ] {
+            let b = diamond(w, h, r);
+            let r = b.effective_radius();
+            let (a, bb, e) = (w / 2.0, h / 2.0, (w / 2.0f64).hypot(h / 2.0));
+            let c = b.center();
+            let outline = b.outline();
+            assert!(outline.len() > 4);
+            for p in &outline {
+                let (x, y) = ((p.x - c.x).abs(), (p.y - c.y).abs());
+                assert!(
+                    x / a + y / bb <= 1.0 + 1e-9,
+                    "{p:?} outside the sharp diamond"
+                );
+            }
+            // The top / right tips are pulled in by r·(1/sin − 1).
+            let top = outline.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+            let right = outline
+                .iter()
+                .map(|p| p.x)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let top_recess = r * (e / a - 1.0);
+            let right_recess = r * (e / bb - 1.0);
+            assert!(
+                (top - (c.y - bb + top_recess)).abs() < 0.5,
+                "{w}x{h} top {top}"
+            );
+            assert!(
+                (right - (c.x + a - right_recess)).abs() < 0.5,
+                "{w}x{h} right {right}"
+            );
+            // Tangent points sit r·cot(half angle) from the vertex along each edge.
+            let trim_top = r * bb / a;
+            let t = pt(c.x + a * trim_top / e, c.y - bb + bb * trim_top / e);
+            assert!(on_outline(&outline, t, 1e-6), "{w}x{h} tangent {t:?}");
+            // A point just inside the old sharp tip is now outside.
+            assert!(!b.contains(pt(c.x, c.y - bb + top_recess * 0.5)));
+            assert!(b.contains(c));
+            assert!(b.contains(pt(c.x + a * 0.5 - 1.0, c.y - bb * 0.5 + 1.0)));
+        }
+    }
+
+    #[test]
+    fn tails_on_a_rounded_tip_merge_into_the_outline() {
+        let b = diamond(200.0, 100.0, 24.0);
+        let c = b.center();
+        // Straight up / right / down-left through the rounded tips, plus one
+        // whose wide base straddles the arc and the straight edge.
+        for (tip, bw) in [
+            (pt(c.x, c.y - 140.0), 30.0),
+            (pt(c.x + 220.0, c.y), 30.0),
+            (pt(c.x, c.y + 120.0), 60.0),
+            (pt(c.x - 230.0, c.y + 10.0), 50.0),
+        ] {
+            let tail = BubbleTail {
+                tip,
+                base_width: bw,
+            };
+            let g = geometry(&b, &[tail], 2.0);
+            let [l, r] = g.bases[0].expect("visible tail");
+            let outline = b.outline();
+            assert!(on_outline(&outline, l, 0.6), "{tip:?} {l:?}");
+            assert!(on_outline(&outline, r, 0.6), "{tip:?} {r:?}");
+            assert!(
+                g.outline.contains(&tip),
+                "tip is part of the merged outline"
+            );
+            assert!(on_outline(&g.outline, l, 1e-6) && on_outline(&g.outline, r, 1e-6));
+            assert!(hit(&b, &[tail], tip, 4.0));
+        }
+        // Two tails through the same rounded tip still merge into one path.
+        let tails = [
+            BubbleTail {
+                tip: pt(c.x - 10.0, c.y - 140.0),
+                base_width: 30.0,
+            },
+            BubbleTail {
+                tip: pt(c.x + 10.0, c.y - 140.0),
+                base_width: 30.0,
+            },
+        ];
+        let g = geometry(&b, &tails, 2.0);
+        assert!(g.bases.iter().all(Option::is_some));
+        assert!(tails.iter().all(|t| g.outline.contains(&t.tip)));
+    }
+
+    #[test]
+    fn rounded_diamond_keeps_the_half_size_content_box_inside() {
+        for &(w, h) in &[(200.0, 100.0), (60.0, 180.0), (40.0, 40.0), (300.0, 24.0)] {
+            let sharp = diamond(w, h, 0.0);
+            let round = diamond(w, h, 24.0);
+            assert_eq!(
+                content_rect(&sharp, 2.0, 1.0),
+                content_rect(&round, 2.0, 1.0)
+            );
+            let cr = content_rect(&round, 2.0, 1.0);
+            for p in [
+                pt(cr.x, cr.y),
+                pt(cr.x + cr.width, cr.y),
+                pt(cr.x, cr.y + cr.height),
+                pt(cr.x + cr.width, cr.y + cr.height),
+            ] {
+                assert!(round.contains(p), "{w}x{h} content corner {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn swallowed_tip_test_follows_the_rounded_tip() {
+        let b = diamond(200.0, 100.0, 24.0);
+        let c = b.center();
+        // Between the rounded apex and the old sharp apex: outside now.
+        let e = 100.0f64.hypot(50.0);
+        let recess = 24.0 * (e / 100.0 - 1.0);
+        let tip = pt(c.x, c.y - 50.0 + recess * 0.5);
+        assert!(!swallows(&b, tip));
+        assert!(swallows(&b, pt(c.x, c.y - 10.0)));
     }
 }

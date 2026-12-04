@@ -321,7 +321,7 @@ pub const ROWS: &[RowMeta] = &[
     RowMeta {
         page: Page::Screenshot,
         title: "边框圆角",
-        desc: "带框文字和矩形气泡的圆角半径，范围 0~24 像素。",
+        desc: "矩形、菱形边框和气泡的圆角半径，范围 0~24 像素（菱形最多取短边的 1/4）。",
     },
     // 录屏
     RowMeta {

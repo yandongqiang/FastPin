@@ -76,7 +76,7 @@ scroll stepping, adaptive capture cadence and other modules:
 - PaddleOCR (https://github.com/PaddlePaddle/PaddleOCR) — PP-OCRv6 模型（Apache-2.0）。
 - Snow Draw Engine (https://github.com/mg-chao/snow-shot, snow_draw_engine_qt/) —
   Copyright (C) 2026 mg-chao，Apache-2.0。crates/fastpin/src/overlay/bubble.rs 中的
-  对话 / 思考气泡几何与文字约束算法移植自其 snow-draw-engine-document 与
+  对话 / 思考气泡几何、圆角菱形轮廓与文字约束算法移植自其 snow-draw-engine-document 与
   snow-draw-engine-editor（版本 4304778），已按 FastPin 的元素模型修改。
 
 完整致谢列表见随分发包附带的 README.md「致谢」一节。

@@ -16,7 +16,7 @@ pub(super) struct TextStyleState {
     /// 文字轮廓粗细（0~6）与轮廓颜色。
     outline_width: Entity<TextInput>,
     outline_color: Entity<TextInput>,
-    /// 带框文字 / 矩形气泡圆角（0~24）。
+    /// 矩形 / 菱形边框和气泡的圆角（0~24）。
     corner_radius: Entity<TextInput>,
 }
 
@@ -488,7 +488,7 @@ impl SettingsView {
 
         let corner = self.number_row(
             "边框圆角",
-            "带框文字和矩形气泡的圆角半径，范围 0~24 像素。",
+            "矩形、菱形边框和气泡的圆角半径，范围 0~24 像素（菱形最多取短边的 1/4）。",
             &t.corner_radius,
             60.,
         );

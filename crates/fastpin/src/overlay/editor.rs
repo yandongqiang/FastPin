@@ -580,7 +580,8 @@ pub enum Shape {
         /// 气泡尾巴：气泡为 `Some`（0 到多条，后加的画在上面），文字工具的
         /// 纯文字 / 带框文字为 `None`。
         tails: Option<Vec<BubbleTail>>,
-        /// 矩形/对话气泡主体的圆角半径，image px；0 为直角。
+        /// 矩形 / 菱形主体（带框文字和气泡）的圆角半径，image px；0 为直角。
+        /// 菱形实际生效值另有上限，见 `bubble::Body::effective_radius`。
         corner_radius: f64,
         /// 文字轮廓宽度，image px；0 表示不画轮廓。
         outline_width: f64,

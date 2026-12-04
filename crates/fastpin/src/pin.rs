@@ -2554,6 +2554,14 @@ impl Render for PinView {
         let mut text_layer = None;
         let mut preparing = false;
         if let (Some(edit), Some(offset)) = (editing.as_ref(), self.edit_offset(window)) {
+            {
+                // The bubble "+" handle stays inside the group canvas (edit
+                // space, same rect the spotlight dims); the next press
+                // hit-tests against the same rect (`bubble::add_tail_anchor`).
+                let e = &mut *edit.borrow_mut();
+                e.ann.session.view =
+                    Some(Rect::new(0.0, 0.0, e.extent.0 as f64, e.extent.1 as f64));
+            }
             let e = edit.borrow();
             preparing = e.preparing;
             // The shared preview pipeline (`AnnotationState::preview`).

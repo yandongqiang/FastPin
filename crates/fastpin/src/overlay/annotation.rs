@@ -213,6 +213,8 @@ pub(crate) struct AnnotationPreview {
     pub(crate) mosaic: Rc<MosaicTiles>,
     pub(crate) dim: Option<Rc<Vec<CoverageRun>>>,
     pub(crate) selected: Option<u64>,
+    /// `Session::view` at gather time: where the selected bubble's "+" goes.
+    pub(crate) view: Option<Rect>,
 }
 
 impl AnnotationState {
@@ -247,6 +249,7 @@ impl AnnotationState {
             mosaic,
             dim,
             selected: self.selected_for_paint(),
+            view: self.session.view,
         }
     }
 }
@@ -270,7 +273,7 @@ pub(crate) fn paint_preview(
         &preview.mosaic,
         offset,
         scale,
-        preview.selected,
+        (preview.selected, preview.view),
     );
 }
 

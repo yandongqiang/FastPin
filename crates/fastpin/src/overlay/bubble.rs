@@ -4,9 +4,11 @@
 //! 导出（`composite`）和编辑状态机（`editor`）共用同一套结果：
 //!
 //! - 主体轮廓：圆角矩形、椭圆、菱形、手绘云朵；
-//! - 对话尾巴：两个基部落在主体轮廓上、关于「主体中心 → 尖端」轴对称，
-//!   尾巴两条腰与主体轮廓合成**一条**无缝闭合路径（根部没有接缝线）；
-//! - 思考尾巴：沿中心 → 尖端轴、由大到小的圆点轨迹，最后一个圆点落在尖端；
+//! - 对话尾巴（一个气泡可以有 0 到多条）：两个基部落在主体轮廓上、关于
+//!   「主体中心 → 尖端」轴对称，所有尾巴的腰与主体轮廓合成**一条**无缝
+//!   闭合路径（根部没有接缝线，重叠的尾巴之间也没有内部线）；
+//! - 思考尾巴：每条尾巴一串沿中心 → 尖端轴、由大到小的圆点，最后一个圆点
+//!   落在尖端；
 //! - 文字区：按主体形状算出安全内容框，文字在框内居中、自动换行，
 //!   主体只会随文字长大（从左上角往右下长），不会缩小。
 //!
@@ -16,8 +18,8 @@
 //! .../snow-draw-engine-editor/src/speech_bubble.rs, revision 4304778),
 //! Copyright (C) 2026 mg-chao, licensed under the Apache License, Version 2.0
 //! (https://www.apache.org/licenses/LICENSE-2.0).
-//! Changes: adapted to FastPin's single-tail, unrotated, absolute-coordinate
-//! element model; contours are flattened to polylines for FastPin's coverage
+//! Changes: adapted to FastPin's unrotated, absolute-coordinate element model
+//! (tails identified by index instead of id); contours are flattened to polylines for FastPin's coverage
 //! masks; the rounded-diamond contour and the geometry cache are not ported.
 //! As part of FastPin, the combined work is distributed under
 //! GPL-3.0-or-later.
@@ -34,6 +36,11 @@ pub const DEFAULT_BASE_WIDTH: f64 = 32.0;
 pub const TEXT_PADDING: f64 = 5.0;
 /// 文字工具单击放置的带框文字，自然宽度超过这里才换行。
 pub const MAX_NATURAL_WIDTH: f64 = 560.0;
+/// 「加尾巴」控制点在主体底边下方的距离（image px）。
+pub const ADD_TAIL_OFFSET: f64 = 22.0;
+/// 「加尾巴」控制点到可见区域边缘至少留的距离（image px）：圆点半径
+/// （6 + 1 px 白边）加一点余量，保证整个圆点可见、可点。
+pub const ADD_TAIL_MARGIN: f64 = 10.0;
 
 const MAX_TRAIL_CIRCLES: usize = 3;
 
@@ -101,8 +108,9 @@ pub struct Geometry {
     pub center: Point,
     /// 思考气泡尾巴的圆点（圆心，半径）。
     pub circles: Vec<(Point, f64)>,
-    /// 尾巴两个基部，给控制点用；没有可见尾巴时为 `None`。
-    pub bases: Option<[Point; 2]>,
+    /// 每条尾巴的两个基部（与传入的尾巴一一对应），给控制点用；尖端藏在
+    /// 主体里、画不出来的尾巴为 `None`。
+    pub bases: Vec<Option<[Point; 2]>>,
 }
 
 // ---- body ------------------------------------------------------------------
@@ -172,54 +180,136 @@ impl Body {
 
 // ---- geometry ----------------------------------------------------------------
 
-/// 主体 + 可选尾巴的完整几何。尖端落在主体里面时尾巴不画（控制点仍在
-/// 尖端，用户可以把它拖出来）。
-pub fn geometry(body: &Body, tail: Option<&BubbleTail>, stroke_width: f64) -> Geometry {
+/// 主体 + 任意条尾巴的完整几何。尖端落在主体里面的尾巴不画（`bases`
+/// 对应位置为 `None`）。
+pub fn geometry(body: &Body, tails: &[BubbleTail], stroke_width: f64) -> Geometry {
     let segs = body.segments();
     let center = body.center();
     let mut g = Geometry {
         outline: Vec::new(),
         center,
         circles: Vec::new(),
-        bases: None,
+        bases: vec![None; tails.len()],
     };
     if segs.is_empty() {
         return g;
     }
-    let tail = tail.filter(|t| {
-        t.tip.x.is_finite()
-            && t.tip.y.is_finite()
-            && !point_inside_body(&segs, body.to_local(t.tip))
-            && body.to_local(t.tip) != (Point { x: 0.0, y: 0.0 })
-    });
-    let Some(tail) = tail else {
+    let visible: Vec<(usize, LocalTail)> = tails
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            t.tip.x.is_finite()
+                && t.tip.y.is_finite()
+                && !point_inside_body(&segs, body.to_local(t.tip))
+                && body.to_local(t.tip) != (Point { x: 0.0, y: 0.0 })
+        })
+        .map(|(i, t)| {
+            (
+                i,
+                LocalTail {
+                    tip: body.to_local(t.tip),
+                    base_width: t.base_width.max(MIN_BASE_WIDTH),
+                },
+            )
+        })
+        .collect();
+    if visible.is_empty() {
         g.outline = flatten(&segs).into_iter().map(|p| body.to_abs(p)).collect();
-        return g;
-    };
-    let local = LocalTail {
-        tip: body.to_local(tail.tip),
-        base_width: tail.base_width.max(MIN_BASE_WIDTH),
-    };
-    if body.shape == BodyShape::Cloud {
-        let circles = thought_circles(&segs, &local, stroke_width.max(0.0));
-        let first = circles.first().map_or(local.tip, |c| c.0);
-        let bases = thought_base_points(&local, first);
-        g.outline = flatten(&segs).into_iter().map(|p| body.to_abs(p)).collect();
-        g.circles = circles
-            .into_iter()
-            .map(|(c, r)| (body.to_abs(c), r))
-            .collect();
-        g.bases = Some(bases.map(|p| body.to_abs(p)));
         return g;
     }
-    let [left, right] = tail_bases(&segs, &local);
-    let outline = merged_outline(&segs, [left, local.tip, right]);
+    if body.shape == BodyShape::Cloud {
+        g.outline = flatten(&segs).into_iter().map(|p| body.to_abs(p)).collect();
+        for (i, local) in &visible {
+            let circles = thought_circles(&segs, local, stroke_width.max(0.0));
+            let first = circles.first().map_or(local.tip, |c| c.0);
+            let bases = thought_base_points(local, first);
+            g.circles
+                .extend(circles.into_iter().map(|(c, r)| (body.to_abs(c), r)));
+            g.bases[*i] = Some(bases.map(|p| body.to_abs(p)));
+        }
+        return g;
+    }
+    let triangles: Vec<[Point; 3]> = visible
+        .iter()
+        .map(|(_, local)| {
+            let [left, right] = tail_bases(&segs, local);
+            [left, local.tip, right]
+        })
+        .collect();
+    let outline = merged_outline(&segs, &triangles);
     g.outline = flatten(&outline)
         .into_iter()
         .map(|p| body.to_abs(p))
         .collect();
-    g.bases = Some([body.to_abs(left), body.to_abs(right)]);
+    for ((i, _), tri) in visible.iter().zip(&triangles) {
+        g.bases[*i] = Some([body.to_abs(tri[0]), body.to_abs(tri[2])]);
+    }
     g
+}
+
+/// 尖端是否被主体吞掉（严格落在主体轮廓内，或正好在主体中心）。这样的
+/// 尾巴画不出来：用户把尖端拖进主体就删掉它（Snow Shot 同款）。
+pub fn swallows(body: &Body, tip: Point) -> bool {
+    body.contains(tip) || body.to_local(tip) == (Point { x: 0.0, y: 0.0 })
+}
+
+/// 「加尾巴」控制点：默认在主体底边中点再往下 `ADD_TAIL_OFFSET`。
+///
+/// `view` 是宿主里标注实际可见的区域（edit 坐标；截图：选区，贴图：整组
+/// 画布；`None` 不限制）。下方放不下（圆点连同 `ADD_TAIL_MARGIN` 会出界）
+/// 时改放到主体顶边中点上方；上下都放不下时选空间大的一边，并把圆点夹回
+/// 可见区域内，保证总能点到。横向同样夹回可见区域。绘制和命中都走这里，
+/// 两边位置必然一致；单击时新尾巴的尖端就是这个点，放在上方时自然朝上。
+pub fn add_tail_anchor(bounds: Rect, view: Option<Rect>) -> Point {
+    let x = bounds.x + bounds.width * 0.5;
+    let below = bounds.y + bounds.height + ADD_TAIL_OFFSET;
+    let Some(v) = view.filter(|v| v.width > 0.0 && v.height > 0.0) else {
+        return Point { x, y: below };
+    };
+    let (top, bottom) = (v.y + ADD_TAIL_MARGIN, v.y + v.height - ADD_TAIL_MARGIN);
+    let (left, right) = (v.x + ADD_TAIL_MARGIN, v.x + v.width - ADD_TAIL_MARGIN);
+    let clamp = |val: f64, lo: f64, hi: f64| {
+        if lo > hi {
+            (lo + hi) * 0.5
+        } else {
+            val.clamp(lo, hi)
+        }
+    };
+    let above = bounds.y - ADD_TAIL_OFFSET;
+    let y = if below <= bottom {
+        below
+    } else if above >= top {
+        above
+    } else {
+        // 上下都放不下：选主体外空间大的一边，再夹回可见区域。
+        let room_below = v.y + v.height - (bounds.y + bounds.height);
+        let room_above = bounds.y - v.y;
+        let preferred = if room_above > room_below {
+            above
+        } else {
+            below
+        };
+        clamp(preferred, top, bottom)
+    };
+    Point {
+        x: clamp(x, left, right),
+        y,
+    }
+}
+
+/// 控制点是否放在了主体上方（绘制引线时决定从顶边还是底边连出）。
+pub fn add_tail_above(bounds: Rect, anchor: Point) -> bool {
+    anchor.y < bounds.y + bounds.height * 0.5
+}
+
+/// 在 `tip` 处新加的尾巴：基部宽度与新气泡的默认尾巴相同。
+pub fn new_tail_at(bounds: Rect, tip: Point) -> BubbleTail {
+    BubbleTail {
+        tip,
+        base_width: DEFAULT_BASE_WIDTH
+            .min(bounds.width / 4.0)
+            .max(MIN_BASE_WIDTH),
+    }
 }
 
 /// 拖动基部控制点到 `p` 时的新基部宽度（与 Snow Shot 相同：对话尾巴按
@@ -240,11 +330,11 @@ pub fn base_width_from_point(body: &Body, tail: &BubbleTail, p: Point) -> f64 {
 }
 
 /// 点 `p` 是否落在主体 + 尾巴上（填充区、轮廓附近或思考圆点）。
-pub fn hit(body: &Body, tail: Option<&BubbleTail>, p: Point, tolerance: f64) -> bool {
+pub fn hit(body: &Body, tails: &[BubbleTail], p: Point, tolerance: f64) -> bool {
     if body.bounds.contains(p) {
         return true;
     }
-    let g = geometry(body, tail, 0.0);
+    let g = geometry(body, tails, 0.0);
     if point_in_polygon(&g.outline, p) {
         return true;
     }
@@ -1058,19 +1148,34 @@ fn bases_at_angle(body: &[Segment], axis: f64, spread: f64) -> [Point; 2] {
     })
 }
 
-/// 主体轮廓 + 一个尾巴三角合成一条外轮廓：主体上被三角盖住的那段
-/// （两个基部之间）删掉，三角两条腰只保留主体外的部分，按极角排序首尾相接。
-fn merged_outline(body: &[Segment], triangle: [Point; 3]) -> Vec<Segment> {
+/// 主体轮廓 + 若干尾巴三角合成一条外轮廓：主体上被三角盖住的那段
+/// （基部之间）删掉，三角的腰只保留主体外、且不被别的三角盖住的部分，
+/// 按极角排序首尾相接。两条尾巴重叠时，后加的尾巴落在先加的三角里的腰
+/// 不画（端口自 Snow Shot `build_geometry`，用下标代替尾巴 id）。
+fn merged_outline(body: &[Segment], triangles: &[[Point; 3]]) -> Vec<Segment> {
     let mut outline = Vec::new();
-    let mut candidates: Vec<(Segment, bool)> = body.iter().map(|s| (*s, false)).collect();
-    candidates.push((line(triangle[0], triangle[1]), true));
-    candidates.push((line(triangle[1], triangle[2]), true));
-    for (segment, is_tail) in candidates {
+    let mut candidates: Vec<(Segment, Option<usize>)> = body.iter().map(|s| (*s, None)).collect();
+    for (i, triangle) in triangles.iter().enumerate() {
+        candidates.push((line(triangle[0], triangle[1]), Some(i)));
+        candidates.push((line(triangle[1], triangle[2]), Some(i)));
+    }
+    for (segment, owner) in candidates {
         if (segment.start.x - segment.end.x).hypot(segment.start.y - segment.end.y) < 1e-12 {
             continue;
         }
         let mut cuts = vec![0.0, 1.0];
-        if is_tail {
+        for (i, triangle) in triangles.iter().enumerate() {
+            if owner != Some(i) {
+                for k in 0..3 {
+                    cuts.extend(intersections(
+                        segment,
+                        triangle[k],
+                        subtract(triangle[(k + 1) % 3], triangle[k]),
+                    ));
+                }
+            }
+        }
+        if owner.is_some() {
             for edge in body {
                 let delta = subtract(segment.end, segment.start);
                 for t in intersections(*edge, segment.start, delta) {
@@ -1085,14 +1190,6 @@ fn merged_outline(body: &[Segment], triangle: [Point; 3]) -> Vec<Segment> {
                     }
                 }
             }
-        } else {
-            for i in 0..3 {
-                cuts.extend(intersections(
-                    segment,
-                    triangle[i],
-                    subtract(triangle[(i + 1) % 3], triangle[i]),
-                ));
-            }
         }
         cuts.sort_by(f64::total_cmp);
         cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-10);
@@ -1102,29 +1199,68 @@ fn merged_outline(body: &[Segment], triangle: [Point; 3]) -> Vec<Segment> {
             }
             let m = mid(pair[0], pair[1]);
             let middle = segment.eval(m);
-            if is_tail {
+            if owner.is_some() {
                 // 腰在主体里面的部分不要。
                 let radius = ray_radius(body, middle.y.atan2(middle.x));
                 if middle.x.hypot(middle.y) <= radius + 1e-9 * radius.max(1.0) {
                     continue;
                 }
-            } else {
-                // 主体上落在三角形里的那段（尾巴根部）不要：这就是接缝。
-                let tangent = subtract(
-                    segment.eval((m + 1e-6).min(1.0)),
-                    segment.eval((m - 1e-6).max(0.0)),
-                );
-                let outward = pt(tangent.y, -tangent.x);
-                if triangle_covers_outward(triangle, middle, outward) {
-                    continue;
-                }
             }
-            outline.push(segment.interval(pair[0], pair[1]));
+            let tangent = subtract(
+                segment.eval((m + 1e-6).min(1.0)),
+                segment.eval((m - 1e-6).max(0.0)),
+            );
+            let outward = pt(tangent.y, -tangent.x);
+            // 被别的尾巴三角盖住的那段不要：主体上的就是尾巴根部（接缝），
+            // 腰上的就是两条尾巴重叠的部分。
+            let hidden = triangles.iter().enumerate().any(|(i, triangle)| {
+                owner != Some(i)
+                    && (triangle_covers_outward(*triangle, middle, outward)
+                        || owner.is_some_and(|j| i < j) && triangle_contains(*triangle, middle))
+            });
+            if !hidden {
+                outline.push(segment.interval(pair[0], pair[1]));
+            }
         }
     }
     let angle = |p: Point| p.y.atan2(p.x).rem_euclid(std::f64::consts::TAU);
     outline.sort_by(|a, b| angle(a.start).total_cmp(&angle(b.start)));
     outline
+}
+
+/// 点在三角形内或边上（退化三角形算不包含）。
+fn triangle_contains(triangle: [Point; 3], point: Point) -> bool {
+    let a = subtract(triangle[1], triangle[0]);
+    let b = subtract(triangle[2], triangle[0]);
+    let scale =
+        a.x.abs()
+            .max(a.y.abs())
+            .max(b.x.abs())
+            .max(b.y.abs())
+            .max(1.0);
+    if cross(pt(a.x / scale, a.y / scale), pt(b.x / scale, b.y / scale)).abs() <= 1e-14 {
+        return false;
+    }
+    let mut positive = false;
+    let mut negative = false;
+    for i in 0..3 {
+        let edge = subtract(triangle[(i + 1) % 3], triangle[i]);
+        let delta = subtract(point, triangle[i]);
+        let scale = edge
+            .x
+            .abs()
+            .max(edge.y.abs())
+            .max(delta.x.abs())
+            .max(delta.y.abs())
+            .max(1.0);
+        let value = cross(
+            pt(edge.x / scale, edge.y / scale),
+            pt(delta.x / scale, delta.y / scale),
+        );
+        positive |= value > 1e-12;
+        negative |= value < -1e-12;
+    }
+    !(positive && negative)
 }
 
 fn triangle_covers_outward(triangle: [Point; 3], point: Point, outward: Point) -> bool {
@@ -1316,8 +1452,8 @@ mod tests {
                     tip,
                     base_width: 30.0,
                 };
-                let g = geometry(&b, Some(&tail), 2.0);
-                let [l, r] = g.bases.expect("visible tail");
+                let g = geometry(&b, &[tail], 2.0);
+                let [l, r] = g.bases[0].expect("visible tail");
                 let outline = b.outline();
                 assert!(on_outline(&outline, l, 0.6), "{shape:?} {tip:?} {l:?}");
                 assert!(on_outline(&outline, r, 0.6), "{shape:?} {tip:?} {r:?}");
@@ -1338,7 +1474,7 @@ mod tests {
             tip: pt(170.0, 260.0),
             base_width: 32.0,
         };
-        let [l, r] = geometry(&b, Some(&tail), 2.0).bases.unwrap();
+        let [l, r] = geometry(&b, &[tail], 2.0).bases[0].unwrap();
         assert!(((l.x - r.x).hypot(l.y - r.y) - 32.0).abs() < 0.05);
     }
 
@@ -1350,8 +1486,8 @@ mod tests {
                 tip: pt(160.0, 270.0),
                 base_width: 40.0,
             };
-            let g = geometry(&b, Some(&tail), 2.0);
-            let [l, r] = g.bases.unwrap();
+            let g = geometry(&b, &[tail], 2.0);
+            let [l, r] = g.bases[0].unwrap();
             // 基部连线的中点在主体上，但不在合成轮廓上：根部没有横线。
             let m = pt((l.x + r.x) / 2.0, (l.y + r.y) / 2.0);
             assert!(!on_outline(&g.outline, m, 1.0), "{shape:?} seam at {m:?}");
@@ -1383,8 +1519,8 @@ mod tests {
             tip: b.center(),
             base_width: 32.0,
         };
-        let g = geometry(&b, Some(&tail), 2.0);
-        assert!(g.bases.is_none());
+        let g = geometry(&b, &[tail], 2.0);
+        assert!(g.bases[0].is_none());
         assert_eq!(g.outline, b.outline());
     }
 
@@ -1396,7 +1532,7 @@ mod tests {
             base_width: 32.0,
         };
         let stroke = 2.0;
-        let g = geometry(&b, Some(&tail), stroke);
+        let g = geometry(&b, &[tail], stroke);
         assert!(g.circles.len() >= 2, "{:?}", g.circles);
         let last = g.circles.last().unwrap();
         assert!((last.0.x - tail.tip.x).abs() < 1e-9 && (last.0.y - tail.tip.y).abs() < 1e-9);
@@ -1419,7 +1555,7 @@ mod tests {
             tip: pt(200.0, 236.0),
             base_width: 32.0,
         };
-        for (c, r) in geometry(&b, Some(&near), stroke).circles {
+        for (c, r) in geometry(&b, &[near], stroke).circles {
             assert!(!b.contains(c) && r > 0.25);
         }
     }
@@ -1458,7 +1594,7 @@ mod tests {
                 tip: pt(170.0, 280.0),
                 base_width: 20.0,
             };
-            let [l, _] = geometry(&b, Some(&tail), 2.0).bases.unwrap();
+            let [l, _] = geometry(&b, &[tail], 2.0).bases[0].unwrap();
             // 把基部原地拖动：宽度不变。
             let same = base_width_from_point(&b, &tail, l);
             assert!((same - 20.0).abs() < 0.2, "{shape:?} {same}");
@@ -1622,13 +1758,13 @@ mod tests {
             tip: pt(150.0, 260.0),
             base_width: 32.0,
         };
-        assert!(hit(&b, Some(&tail), pt(200.0, 150.0), 2.0));
-        assert!(hit(&b, Some(&tail), pt(150.0, 250.0), 2.0));
-        assert!(!hit(&b, Some(&tail), pt(400.0, 400.0), 2.0));
+        assert!(hit(&b, &[tail], pt(200.0, 150.0), 2.0));
+        assert!(hit(&b, &[tail], pt(150.0, 250.0), 2.0));
+        assert!(!hit(&b, &[tail], pt(400.0, 400.0), 2.0));
         let cloud = body(BodyShape::Cloud, 200.0, 100.0);
-        let g = geometry(&cloud, Some(&tail), 2.0);
+        let g = geometry(&cloud, &[tail], 2.0);
         let (c, _) = g.circles[0];
-        assert!(hit(&cloud, Some(&tail), c, 0.0));
+        assert!(hit(&cloud, &[tail], c, 0.0));
     }
 
     #[test]
@@ -1638,5 +1774,214 @@ mod tests {
         let m = estimate_measure("hello world again", Font::regular(20.0), Some(70.0));
         assert_eq!(m.lines.len(), 3, "{:?}", m.lines);
         assert!((m.min_width - 5.0 * 11.0).abs() < 1e-9);
+    }
+
+    // ---- 多条尾巴 ----
+
+    fn strictly_inside_triangle(tri: [Point; 3], p: Point, margin: f64) -> bool {
+        let orient = cross(subtract(tri[1], tri[0]), subtract(tri[2], tri[0]));
+        (0..3).all(|i| {
+            let a = tri[i];
+            let b = tri[(i + 1) % 3];
+            let e = subtract(b, a);
+            let d = cross(e, subtract(p, a)) / e.x.hypot(e.y).max(1e-12);
+            d * orient.signum() > margin
+        })
+    }
+
+    fn triangles(g: &Geometry, tails: &[BubbleTail]) -> Vec<[Point; 3]> {
+        tails
+            .iter()
+            .zip(&g.bases)
+            .filter_map(|(t, b)| b.map(|[l, r]| [l, t.tip, r]))
+            .collect()
+    }
+
+    #[test]
+    fn two_tails_both_show_up_in_one_outline() {
+        let bounds = Rect::new(0.0, 0.0, 160.0, 90.0);
+        for shape in [BodyShape::Rect, BodyShape::Ellipse, BodyShape::Diamond] {
+            let b = Body::new(bounds, shape, 8.0);
+            let tails = [
+                BubbleTail {
+                    tip: pt(30.0, 150.0),
+                    base_width: 24.0,
+                },
+                BubbleTail {
+                    tip: pt(230.0, 20.0),
+                    base_width: 24.0,
+                },
+            ];
+            let g = geometry(&b, &tails, 2.0);
+            assert_eq!(g.bases.len(), 2, "{shape:?}");
+            assert!(g.bases.iter().all(|b| b.is_some()), "{shape:?}");
+            for t in &tails {
+                assert!(
+                    g.outline
+                        .iter()
+                        .any(|p| (p.x - t.tip.x).hypot(p.y - t.tip.y) < 1e-6),
+                    "{shape:?}: tip {:?} missing from outline",
+                    t.tip
+                );
+            }
+            // 每个基部都落在合成轮廓上（接缝处没有断开）。
+            let n = g.outline.len();
+            for [l, r] in g.bases.iter().flatten() {
+                for q in [*l, *r] {
+                    let d = (0..n)
+                        .map(|i| dist_to_segment(q, g.outline[i], g.outline[(i + 1) % n]))
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(d < 0.5, "{shape:?}: base {q:?} off the outline by {d}");
+                }
+            }
+            // 主体内部一个都不画进轮廓：轮廓点都不在主体严格内部。
+            assert!(g.outline.iter().all(|p| !b.contains(*p)), "{shape:?}");
+            assert!(hit(&b, &tails, pt(230.0, 20.0), 2.0));
+            assert!(hit(&b, &tails, pt(30.0, 150.0), 2.0));
+            assert!(!hit(&b, &tails[..1], pt(230.0, 20.0), 2.0));
+        }
+    }
+
+    #[test]
+    fn overlapping_tails_merge_without_inner_edges() {
+        let bounds = Rect::new(0.0, 0.0, 160.0, 90.0);
+        for shape in [BodyShape::Rect, BodyShape::Ellipse, BodyShape::Diamond] {
+            let b = Body::new(bounds, shape, 8.0);
+            let tails = [
+                BubbleTail {
+                    tip: pt(60.0, 160.0),
+                    base_width: 40.0,
+                },
+                BubbleTail {
+                    tip: pt(95.0, 165.0),
+                    base_width: 40.0,
+                },
+            ];
+            let g = geometry(&b, &tails, 2.0);
+            let tris = triangles(&g, &tails);
+            assert_eq!(tris.len(), 2);
+            // 合成后的外轮廓不会有落在另一条尾巴三角形内部的线段。
+            let n = g.outline.len();
+            for i in 0..n {
+                let m = mix(g.outline[i], g.outline[(i + 1) % n], 0.5);
+                for tri in &tris {
+                    assert!(
+                        !strictly_inside_triangle(*tri, m, 1e-3),
+                        "{shape:?}: outline piece at {m:?} runs inside a tail"
+                    );
+                }
+            }
+            for t in &tails {
+                assert!(g
+                    .outline
+                    .iter()
+                    .any(|p| (p.x - t.tip.x).hypot(p.y - t.tip.y) < 1e-6));
+            }
+        }
+    }
+
+    #[test]
+    fn swallowed_tail_is_skipped_but_keeps_its_slot() {
+        let bounds = Rect::new(0.0, 0.0, 100.0, 60.0);
+        let b = Body::new(bounds, BodyShape::Rect, 0.0);
+        let tails = [
+            BubbleTail {
+                tip: pt(50.0, 30.0),
+                base_width: 20.0,
+            },
+            BubbleTail::default_for(bounds),
+        ];
+        let g = geometry(&b, &tails, 2.0);
+        assert_eq!(g.bases.len(), 2);
+        assert!(g.bases[0].is_none());
+        assert!(g.bases[1].is_some());
+        assert_eq!(g.outline, geometry(&b, &tails[1..], 2.0).outline);
+        assert!(swallows(&b, pt(50.0, 30.0)));
+        assert!(swallows(&b, pt(10.0, 10.0)));
+        assert!(!swallows(&b, pt(50.0, 90.0)));
+    }
+
+    #[test]
+    fn thought_bubble_draws_a_trail_per_tail() {
+        let bounds = Rect::new(0.0, 0.0, 160.0, 100.0);
+        let b = Body::new(bounds, BodyShape::Cloud, 0.0);
+        let one = [BubbleTail {
+            tip: pt(20.0, 170.0),
+            base_width: 24.0,
+        }];
+        let two = [
+            one[0],
+            BubbleTail {
+                tip: pt(240.0, 50.0),
+                base_width: 24.0,
+            },
+        ];
+        let g1 = geometry(&b, &one, 2.0);
+        let g2 = geometry(&b, &two, 2.0);
+        assert!(!g1.circles.is_empty());
+        assert!(g2.circles.len() > g1.circles.len());
+        assert_eq!(g1.outline, g2.outline, "cloud outline ignores tails");
+        assert!(g2.circles.iter().any(|(c, _)| *c == pt(240.0, 50.0)));
+    }
+
+    #[test]
+    fn add_tail_anchor_sits_below_the_body_and_new_tail_matches_default_width() {
+        let bounds = Rect::new(10.0, 20.0, 100.0, 40.0);
+        let a = add_tail_anchor(bounds, None);
+        assert_eq!(a, pt(60.0, 60.0 + ADD_TAIL_OFFSET));
+        assert!(!add_tail_above(bounds, a));
+        let t = new_tail_at(bounds, a);
+        assert_eq!(t.tip, a);
+        assert_eq!(t.base_width, BubbleTail::default_for(bounds).base_width);
+    }
+
+    #[test]
+    fn add_tail_anchor_stays_below_when_it_fits_in_the_view() {
+        let bounds = Rect::new(10.0, 20.0, 100.0, 40.0);
+        // Below: 60 + 22 = 82, + margin 10 = 92 <= 100.
+        let view = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let a = add_tail_anchor(bounds, Some(view));
+        assert_eq!(a, pt(60.0, 60.0 + ADD_TAIL_OFFSET));
+        assert!(!add_tail_above(bounds, a));
+    }
+
+    #[test]
+    fn add_tail_anchor_flips_above_when_below_is_clipped() {
+        let bounds = Rect::new(10.0, 50.0, 100.0, 40.0);
+        let view = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let a = add_tail_anchor(bounds, Some(view));
+        assert_eq!(a, pt(60.0, 50.0 - ADD_TAIL_OFFSET));
+        assert!(add_tail_above(bounds, a));
+        // Exactly at the margin still counts as fitting below.
+        let edge = Rect::new(0.0, 0.0, 200.0, 90.0 + ADD_TAIL_OFFSET + ADD_TAIL_MARGIN);
+        assert_eq!(
+            add_tail_anchor(bounds, Some(edge)),
+            pt(60.0, 90.0 + ADD_TAIL_OFFSET)
+        );
+    }
+
+    #[test]
+    fn add_tail_anchor_clamps_inside_when_neither_side_fits() {
+        let view = Rect::new(0.0, 0.0, 200.0, 100.0);
+        // Body nearly fills the view; more room above (15) than below (5).
+        let bounds = Rect::new(10.0, 15.0, 100.0, 80.0);
+        let a = add_tail_anchor(bounds, Some(view));
+        assert_eq!(a, pt(60.0, ADD_TAIL_MARGIN));
+        assert!(add_tail_above(bounds, a));
+        // More room below: lands at the bottom edge minus the margin.
+        let bounds = Rect::new(10.0, 4.0, 100.0, 80.0);
+        let a = add_tail_anchor(bounds, Some(view));
+        assert_eq!(a, pt(60.0, 100.0 - ADD_TAIL_MARGIN));
+        assert!(!add_tail_above(bounds, a));
+        // Body centre outside the view horizontally: x is clamped too.
+        let bounds = Rect::new(150.0, 10.0, 200.0, 20.0);
+        let a = add_tail_anchor(bounds, Some(view));
+        assert_eq!(a, pt(200.0 - ADD_TAIL_MARGIN, 30.0 + ADD_TAIL_OFFSET));
+        // A degenerate view is ignored.
+        let bounds = Rect::new(10.0, 50.0, 100.0, 40.0);
+        assert_eq!(
+            add_tail_anchor(bounds, Some(Rect::new(0.0, 0.0, 0.0, 0.0))),
+            pt(60.0, 90.0 + ADD_TAIL_OFFSET)
+        );
     }
 }

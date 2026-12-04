@@ -20,11 +20,14 @@ use gpui::{
 };
 
 use crate::geom::{Point, Rect};
-use crate::overlay::composite::{element_coverage, spotlight_dim_mask, CoverageRun, ElementRuns};
+use crate::overlay::composite::{
+    element_coverage, spotlight_dim_mask, stroke_mask, CoverageRun, ElementRuns,
+};
 use crate::overlay::editor::{
-    add_tail_handle, badge_font_size, element_text_argb, spotlight_dim_argb, tail_handles,
-    text_placement, ArrowEnds, ArrowHead, BadgeStyle, Element, LineStyle, PressKind, Session,
-    Shape, SpotlightKind, TextAlign, TextFrame, Tool, TEXT_FONT_SIZE,
+    add_tail_handle, badge_font_size, element_text_argb, rotate_handle, rotated_corners,
+    rotation_center, spotlight_dim_argb, tail_handles, text_placement, ArrowEnds, ArrowHead,
+    BadgeStyle, Element, LineStyle, PressKind, Session, Shape, SpotlightKind, TextAlign, TextFrame,
+    Tool, TEXT_FONT_SIZE,
 };
 use crate::overlay::{text_edit, text_raster, theme, toolbar};
 
@@ -1210,7 +1213,19 @@ fn slider_row<T: 'static, V: 'static>(
 
 /// Identity of a mosaic readback: which elements, where, at what block size, and
 /// how many path points -- extending a stroke inside its own bounds moves nothing else.
-pub type MosaicKey = Vec<(u64, Rect, i32, usize)>;
+/// The last field hashes the path itself: a rotation (e.g. 90° / 180° about the
+/// centre) can move every cell while bounds and point count stay the same.
+pub type MosaicKey = Vec<(u64, Rect, i32, usize, u64)>;
+
+fn points_hash(points: &[Point]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for p in points {
+        p.x.to_bits().hash(&mut h);
+        p.y.to_bits().hash(&mut h);
+    }
+    h.finish()
+}
 
 #[derive(Default)]
 pub struct MosaicTiles {
@@ -1236,9 +1251,13 @@ pub fn mosaic_tiles(
     let key: MosaicKey = marks
         .iter()
         .filter_map(|el| match &el.shape {
-            Shape::Mosaic { points, block_size } => {
-                Some((el.id, el.bounds, *block_size, points.len()))
-            }
+            Shape::Mosaic { points, block_size } => Some((
+                el.id,
+                el.bounds,
+                *block_size,
+                points.len(),
+                points_hash(points),
+            )),
             _ => None,
         })
         .collect();
@@ -1453,6 +1472,74 @@ fn paint_selection(
     let (w, h) = (b.size.width + pad * 2.0, b.size.height + pad * 2.0);
     let mut accent = theme::accent();
     accent.a *= 0.7;
+    // 旋转控制点：引线 + 空心圆，和尾巴 / 「加尾巴」控制点区分开。
+    let s = scale as f64;
+    if let Some(hp) = rotate_handle(el, view) {
+        let c = rotation_center(el);
+        let (dx, dy) = (hp.x - c.x, hp.y - c.y);
+        let len = dx.hypot(dy).max(1e-6);
+        let (ux, uy) = (dx / len, dy / len);
+        // 引线从外框边（含 2px 间距）画到圆的边上。
+        let from = el.bounds.height / 2.0 + 2.0 * s;
+        let to = len - 7.0 * s;
+        if to > from {
+            let seg = [
+                Point {
+                    x: c.x + ux * from,
+                    y: c.y + uy * from,
+                },
+                Point {
+                    x: c.x + ux * to,
+                    y: c.y + uy * to,
+                },
+            ];
+            if let Some(m) = stroke_mask(&seg, s) {
+                paint_mask(window, &m.runs(), offset, scale, accent.to_rgb());
+            }
+        }
+        let hc = point(
+            px((hp.x - offset.x) as f32 / scale),
+            px((hp.y - offset.y) as f32 / scale),
+        );
+        let r = 6.0_f32;
+        window.paint_quad(
+            fill(
+                Bounds {
+                    origin: point(hc.x - px(r), hc.y - px(r)),
+                    size: size(px(r * 2.0), px(r * 2.0)),
+                },
+                theme::accent(),
+            )
+            .corner_radii(px(r)),
+        );
+        let ri = 3.5_f32;
+        window.paint_quad(
+            fill(
+                Bounds {
+                    origin: point(hc.x - px(ri), hc.y - px(ri)),
+                    size: size(px(ri * 2.0), px(ri * 2.0)),
+                },
+                white(),
+            )
+            .corner_radii(px(ri)),
+        );
+    }
+    // 存了角度的元素：选中框跟着转（本地框外扩 2px 后的四个角连成闭合线）。
+    if el.rotation != 0.0 {
+        let p = 2.0 * s;
+        let grown = Rect::new(
+            el.bounds.x - p,
+            el.bounds.y - p,
+            el.bounds.width + p * 2.0,
+            el.bounds.height + p * 2.0,
+        );
+        let corners = rotated_corners(grown, el.rotation);
+        let ring = [corners[0], corners[1], corners[2], corners[3], corners[0]];
+        if let Some(m) = stroke_mask(&ring, s) {
+            paint_mask(window, &m.runs(), offset, scale, accent.to_rgb());
+        }
+        return;
+    }
     for edge in [
         Bounds {
             origin: point(x, y),

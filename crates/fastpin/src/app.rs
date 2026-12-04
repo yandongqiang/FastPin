@@ -28,8 +28,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::capture::{
-    capture_for_action, crop_live_frame, crop_sdr_bgra, drop_gpu_resources, prepare_capture,
-    CapturedDesktop, Gpu, GpuShaders, RestoreGpu, WgcLive,
+    capture_for_action, crop_sdr_bgra, drop_gpu_resources, prepare_capture, CapturedDesktop, Gpu,
+    GpuShaders, RestoreGpu, WgcLive,
 };
 use crate::codec::{set_clipboard_dib, write_image_file};
 use crate::error::{Error, Result};
@@ -271,14 +271,10 @@ pub(crate) fn capture_region_live(
     w: u32,
     h: u32,
 ) -> Result<Option<(Vec<u8>, u32, u32, u32)>> {
-    let outcome = cx.with_gpu_context(|_device, ctx| -> Result<Option<(Vec<u8>, u32, u32, u32)>> {
-        let Some(frame) = live.take_latest(gpu, ctx)? else {
-            return Ok(None);
-        };
-        let cropped = crop_live_frame(
+    let outcome = cx.with_gpu_context(|_device, ctx| {
+        live.read_latest_region(
             gpu,
             ctx,
-            &frame.texture,
             sdr_white,
             // 会话开始后显示器布局若变了，mon_x/mon_y 可能与选区不再匹配；
             // 直接 as u32 会让负值下溢成巨大尺寸，这里与 capture_region_bgra
@@ -287,8 +283,7 @@ pub(crate) fn capture_region_live(
             (abs_y - mon_y).max(0) as u32,
             w,
             h,
-        )?;
-        Ok(Some(cropped))
+        )
     });
     match outcome {
         Some(Ok(Some((px, cw, ch, stride)))) => Ok(Some(repack_tight(px, cw, ch, stride))),

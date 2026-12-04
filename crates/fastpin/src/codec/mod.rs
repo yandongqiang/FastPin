@@ -19,7 +19,9 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::StructuredStorage::{
     CreateStreamOnHGlobal, GetHGlobalFromStream, IPropertyBag2, PROPBAG2,
 };
-use windows::Win32::System::Com::{CoCreateInstance, IStream, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Com::{
+    CoCreateInstance, IStream, CLSCTX_INPROC_SERVER, STATFLAG_NONAME, STATSTG,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
     SetClipboardData,
@@ -57,6 +59,8 @@ pub fn format_available(format: ImageFormat) -> bool {
     if let Some(available) = slot.get() {
         return *available;
     }
+    // SAFETY: `probe_encoder` has no caller preconditions beyond FFI; it handles an
+    // uninitialised COM apartment itself by returning `None`.
     match unsafe { probe_encoder(format) } {
         // A definitive answer (either way) is worth caching.
         Some(available) => {
@@ -72,6 +76,11 @@ pub fn format_available(format: ImageFormat) -> bool {
 
 /// `Some(available)` once COM can answer; `None` when this thread has not
 /// initialized COM, where the failure says nothing about the codec.
+///
+/// # Safety
+///
+/// No caller contract beyond the WIC FFI itself: it only creates and drops COM
+/// objects, and treats CO_E_NOTINITIALIZED as `None`. Could be a safe fn.
 unsafe fn probe_encoder(format: ImageFormat) -> Option<bool> {
     let container = match format {
         ImageFormat::Png => &GUID_ContainerFormatPng,
@@ -168,6 +177,8 @@ struct LockedGlobal(HGLOBAL);
 
 impl Drop for LockedGlobal {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is the HGLOBAL this guard was created for right after a
+        // successful GlobalLock, so exactly one matching unlock runs.
         unsafe {
             let _ = GlobalUnlock(self.0);
         }
@@ -201,6 +212,10 @@ pub fn encode_bgra(
         None
     };
 
+    // SAFETY: `check_image` proved `pixels` holds stride*height bytes (and the BGR copy
+    // width*3*height), which is what WritePixels reads. GlobalLock is null-checked, its
+    // guard unlocks on every exit, and the copy reads the stream's logical size, which
+    // is checked to fit inside the GlobalSize bytes of that block.
     unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -236,6 +251,11 @@ pub fn encode_bgra(
         frame.Commit()?;
         encoder.Commit()?;
 
+        // The stream's logical size is what the encoder wrote. GlobalSize is the
+        // allocation size, which the HGLOBAL stream grows in chunks, so it can
+        // be larger and the tail past the written bytes is not encoder output.
+        let mut stat = STATSTG::default();
+        stream.Stat(&mut stat, STATFLAG_NONAME)?;
         let hg = GetHGlobalFromStream(&stream)?;
         let ptr = GlobalLock(hg);
         if ptr.is_null() {
@@ -243,7 +263,10 @@ pub fn encode_bgra(
         }
         // 之后任何 `?` / 提前返回都由 guard 负责解锁。
         let _unlock = LockedGlobal(hg);
-        let size = GlobalSize(hg);
+        let size = usize::try_from(stat.cbSize)
+            .ok()
+            .filter(|&n| n <= GlobalSize(hg))
+            .ok_or_else(|| Error::new("image stream size exceeds its HGLOBAL"))?;
         // The encoded bytes of an in-budget image fit the budget; the copy out
         // of the HGLOBAL is fallible instead of an aborting `to_vec`.
         budget.checked_len(size as u64)?;
@@ -253,7 +276,8 @@ pub fn encode_bgra(
             .map_err(|_| BudgetError::AllocFailed { bytes: size as u64 })?;
         bytes.extend_from_slice(slice::from_raw_parts(ptr as *const u8, size));
         Ok(match format {
-            // WIC pads PNG to a block boundary with zero bytes past IEND.
+            // Kept as a cheap safety net: with the stream size above there is
+            // normally nothing past IEND left to trim.
             ImageFormat::Png => trim_png(bytes),
             _ => bytes,
         })
@@ -273,6 +297,11 @@ fn wic_quality(quality: u32) -> f32 {
 /// formats declare it: asking a PNG encoder for a quality property is an error
 /// on some WIC builds, and passing a property the encoder does not know is how
 /// `CreateNewFrame` starts failing with `WINCODEC_ERR_UNSUPPORTEDPROPERTY`.
+///
+/// # Safety
+///
+/// `bag` must be the live option bag from `CreateNewFrame` (the reference type
+/// already guarantees that); `name`/`value` outlive the Write. Could be a safe fn.
 unsafe fn set_encoder_quality(bag: &IPropertyBag2, format: ImageFormat, quality: u8) -> Result<()> {
     if !format.honours_quality() {
         return Ok(());
@@ -417,6 +446,7 @@ fn open_clipboard_with_retry() -> windows::core::Result<()> {
     const ATTEMPTS: usize = 5;
     let mut last = None;
     for attempt in 0..ATTEMPTS {
+        // SAFETY: OpenClipboard with a null owner HWND; no pointer arguments.
         match unsafe { OpenClipboard(Some(HWND::default())) } {
             Ok(()) => return Ok(()),
             Err(e) => last = Some(e),
@@ -438,6 +468,9 @@ pub fn set_clipboard_dib(pixels: &[u8], width: u32, height: u32, stride: u32) ->
     let image_size = budget.checked_bytes(width as u64, height as u64, 4)?;
     let total = budget.checked_len(image_size as u64 + header_size as u64)?;
     let image_size = image_size as u32;
+    // SAFETY: the block is header+w*h*4 bytes and GlobalLock is null-checked; each row
+    // copies w*4 bytes from a slice `check_image` proved holds stride*h (stride >= w*4).
+    // Ownership passes to the clipboard on success; otherwise it is freed exactly once.
     unsafe {
         let hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total)?;
         let ptr = GlobalLock(hg) as *mut u8;
@@ -511,10 +544,13 @@ pub fn set_clipboard_dib(pixels: &[u8], width: u32, height: u32, stride: u32) ->
 /// error instead of the app dying on a failed allocation.
 pub fn set_clipboard_png(png: &[u8]) -> Result<()> {
     let wide: Vec<u16> = "PNG".encode_utf16().chain([0]).collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 buffer alive for the call.
     let format = unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) };
     if format == 0 {
         return Err(Error::new("RegisterClipboardFormatW(PNG) failed"));
     }
+    // SAFETY: the block is png.len() bytes and GlobalLock is null-checked before the
+    // copy; ownership passes to the clipboard on success, otherwise freed exactly once.
     unsafe {
         let hg = GlobalAlloc(GMEM_MOVEABLE, png.len())?;
         let ptr = GlobalLock(hg) as *mut u8;
@@ -546,6 +582,8 @@ pub fn set_clipboard_png(png: &[u8]) -> Result<()> {
 pub fn set_clipboard_text(text: &str) -> Result<()> {
     let mut utf16: Vec<u16> = text.encode_utf16().collect();
     utf16.push(0);
+    // SAFETY: the block is utf16.len()*2 bytes (NUL included) and GlobalLock is
+    // null-checked; ownership passes to the clipboard on success, else freed once.
     unsafe {
         let hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, utf16.len() * 2)?;
         let ptr = GlobalLock(hg) as *mut u16;
@@ -629,6 +667,8 @@ fn dropfiles_payload(paths: &[PathBuf]) -> Option<Vec<u8>> {
 /// one critical section and `CloseClipboard` runs before any early return.
 pub fn set_clipboard_files(paths: &[PathBuf]) -> Result<()> {
     let bytes = dropfiles_payload(paths).ok_or_else(|| Error::new("没有可复制的文件"))?;
+    // SAFETY: the block is bytes.len() bytes and GlobalLock is null-checked before the
+    // copy; ownership passes to the clipboard on success, otherwise freed exactly once.
     unsafe {
         let hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len())?;
         let ptr = GlobalLock(hg) as *mut u8;
@@ -661,6 +701,8 @@ pub fn set_clipboard_files(paths: &[PathBuf]) -> Result<()> {
 
 /// 从剪贴板读取文本（仅 CF_UNICODETEXT）。失败/无内容返回 None。
 pub fn clipboard_text() -> Option<String> {
+    // SAFETY: the clipboard is open while its handle is used; the locked block is read
+    // only within GlobalSize bytes (capped at 1 MiB) and unlocked before closing.
     unsafe {
         if OpenClipboard(None).is_err() {
             return None;
@@ -694,6 +736,8 @@ pub fn clipboard_text() -> Option<String> {
 
 /// 从剪贴板读取 CF_HDROP 文件列表。
 pub fn clipboard_files() -> Option<Vec<PathBuf>> {
+    // SAFETY: the clipboard is open while the HDROP is used; each DragQueryFileW buffer
+    // is sized from the length the previous call reported, plus the NUL.
     unsafe {
         if OpenClipboard(None).is_err() {
             return None;
@@ -724,6 +768,10 @@ pub fn clipboard_files() -> Option<Vec<PathBuf>> {
 
 /// 从剪贴板读取 32bpp/24bpp CF_DIB，返回紧致 BGRA 与尺寸。
 pub fn clipboard_bgra() -> Option<(Vec<u8>, u32, u32, u32)> {
+    // SAFETY: the clipboard is open; the header is read unaligned after checking the
+    // block holds one, and the pixel slice is only taken once offset+stride*h <= size.
+    // The lock is released by a LockedGlobal guard on every exit (incl. the `?`s), and
+    // the pixel slice is only used while that guard is alive.
     unsafe {
         if OpenClipboard(None).is_err() {
             return None;
@@ -735,23 +783,22 @@ pub fn clipboard_bgra() -> Option<(Vec<u8>, u32, u32, u32)> {
             if base.is_null() {
                 return None;
             }
+            // Every `return None` / `?` below unlocks through this guard.
+            let _unlock = LockedGlobal(hg);
             let total = GlobalSize(hg) as u64;
             if total < size_of::<BITMAPINFOHEADER>() as u64 {
-                let _ = GlobalUnlock(hg);
                 return None;
             }
             let header = ptr::read_unaligned(base as *const BITMAPINFOHEADER);
             let header_size = header.biSize as u64;
             // 只接受标准 40 字节头与常见 V4/V5 扩展头；未知布局不能猜像素偏移。
             if !matches!(header_size, 40 | 108 | 124) {
-                let _ = GlobalUnlock(hg);
                 return None;
             }
             let w = header.biWidth.unsigned_abs() as u64;
             let h = header.biHeight.unsigned_abs() as u64;
             let bpp = (header.biPlanes as u64).checked_mul(header.biBitCount as u64)?;
             if w == 0 || h == 0 || header.biCompression != BI_RGB.0 || !(bpp == 24 || bpp == 32) {
-                let _ = GlobalUnlock(hg);
                 return None;
             }
             // 所有尺寸先过统一预算：越界乘法与超大分配在这里一并拒绝。
@@ -766,7 +813,6 @@ pub fn clipboard_bgra() -> Option<(Vec<u8>, u32, u32, u32)> {
                 || usize::try_from(offset).is_err()
                 || usize::try_from(data_len).is_err()
             {
-                let _ = GlobalUnlock(hg);
                 return None;
             }
             let offset = offset as usize;
@@ -782,10 +828,7 @@ pub fn clipboard_bgra() -> Option<(Vec<u8>, u32, u32, u32)> {
                     let s = x * (bpp as usize / 8);
                     let d = (y * w_usize + x) * 4;
                     // 用 get_mut 保证任何算术意外都不会写成越界索引。
-                    let Some(pixel) = out.get_mut(d..d + 4) else {
-                        let _ = GlobalUnlock(hg);
-                        return None;
-                    };
+                    let pixel = out.get_mut(d..d + 4)?;
                     pixel.copy_from_slice(&[
                         line[s],
                         line[s + 1],
@@ -794,7 +837,6 @@ pub fn clipboard_bgra() -> Option<(Vec<u8>, u32, u32, u32)> {
                     ]);
                 }
             }
-            let _ = GlobalUnlock(hg);
             Some((out, w as u32, h as u32, (w as u32).saturating_mul(4)))
         });
         let _ = CloseClipboard();
@@ -837,6 +879,7 @@ mod tests {
 
     #[test]
     fn encode_png_has_signature_and_iend() {
+        // SAFETY: COM init on the test thread; no pointer arguments.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -864,6 +907,7 @@ mod tests {
 
     #[test]
     fn jpeg_and_webp_encoders_produce_their_own_containers() {
+        // SAFETY: COM init on the test thread; no pointer arguments.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -877,6 +921,10 @@ mod tests {
         let jpg = encode_bgra(ImageFormat::Jpeg, 85, &pixels, 16, 16, 64).expect("jpeg");
         assert_eq!(&jpg[..2], &[0xFF, 0xD8], "JPEG SOI");
         assert_eq!(&jpg[jpg.len() - 2..], &[0xFF, 0xD9], "JPEG EOI");
+        // The output is exactly the stream's bytes: a second encode of the same
+        // input is byte-identical (no uninitialised allocation tail).
+        let jpg2 = encode_bgra(ImageFormat::Jpeg, 85, &pixels, 16, 16, 64).expect("jpeg");
+        assert_eq!(jpg, jpg2);
 
         let png = encode_bgra(ImageFormat::Png, 85, &pixels, 16, 16, 64).expect("png");
         assert_eq!(&png[..8], SIG);
@@ -887,6 +935,9 @@ mod tests {
             let webp = encode_bgra(ImageFormat::Webp, 85, &pixels, 16, 16, 64).expect("webp");
             assert_eq!(&webp[..4], b"RIFF");
             assert_eq!(&webp[8..12], b"WEBP");
+            // RIFF size + 8 header bytes is the whole file: nothing trails it.
+            let riff = u32::from_le_bytes(webp[4..8].try_into().unwrap()) as usize;
+            assert_eq!(webp.len(), riff + 8, "no bytes past the RIFF chunk");
         } else {
             assert_eq!(
                 effective_format(ImageFormat::Webp),
@@ -931,6 +982,8 @@ mod tests {
         let pixels: Vec<u8> = vec![1, 2, 3, 0, 5, 6, 7, 0, 9, 10, 11, 0, 13, 14, 15, 0];
         set_clipboard_dib(&pixels, 2, 2, 8).expect("set_clipboard_dib");
 
+        // SAFETY: test-only; the clipboard is open, GlobalLock is asserted non-null, and
+        // the slice covers GlobalSize bytes of the block set just above (header + 16).
         unsafe {
             OpenClipboard(Some(HWND::default())).expect("OpenClipboard");
             let h = GetClipboardData(CF_DIB.0 as u32).expect("GetClipboardData(CF_DIB)");
@@ -983,6 +1036,8 @@ mod tests {
         assert!(bytes.len() >= header_size);
 
         let header: DROPFILES =
+            // SAFETY: `bytes` holds at least size_of::<DROPFILES>() bytes (asserted above);
+            // read_unaligned copes with the packed layout.
             unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const DROPFILES) };
         assert_eq!(
             header.pFiles as usize, header_size,

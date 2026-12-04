@@ -1727,18 +1727,21 @@ pub struct TextLayer<'a> {
     pub draft: Option<&'a TextDraft>,
 }
 
-/// The eight integer-pixel neighbours used for a glyph outline. Same order in
-/// the preview and in the CPU export so both paths paint the same ring.
+/// Eight copies around a circle of radius `r` used for the live glyph outline.
+/// GPUI text has no stroke or shadow, so the preview keeps eight offset copies;
+/// the diagonals sit on the circle (`r/√2`) rather than the square's corners so
+/// the ring approximates the export's round dilation (`text_outline`).
 fn text_outline_offsets(r: f32) -> [(f32, f32); 8] {
+    let d = r * std::f32::consts::FRAC_1_SQRT_2;
     [
         (r, 0.0),
         (-r, 0.0),
         (0.0, r),
         (0.0, -r),
-        (r, r),
-        (r, -r),
-        (-r, r),
-        (-r, -r),
+        (d, d),
+        (d, -d),
+        (-d, d),
+        (-d, -d),
     ]
 }
 
@@ -1746,8 +1749,8 @@ fn text_outline_offsets(r: f32) -> [(f32, f32); 8] {
 /// (`editor::text_placement`): framed text and bubbles centre each wrapped line
 /// in the body's content box, plain text is left-aligned. The element being
 /// typed into already holds the live buffer (`sync_text_draft`), so the draft
-/// only adds a caret. An optional outline is painted first at eight offsets,
-/// then the fill on top, mirroring `composite::draw_text`.
+/// only adds a caret. An optional outline is painted first at eight offsets
+/// around a circle, then the fill on top (the export dilates instead).
 pub fn text_layer(layer: TextLayer<'_>) -> impl IntoElement {
     let TextLayer {
         frame,

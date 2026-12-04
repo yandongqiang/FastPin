@@ -237,6 +237,8 @@ pub fn is_insecure_http(base_url: &str) -> bool {
         dwExtraInfoLength: u32::MAX,
         ..Default::default()
     };
+    // SAFETY: `parts.dwStructSize` is set and the length fields are u32::MAX, so
+    // WinHTTP stores pointers into `wide` (NUL-terminated, alive for this fn).
     if unsafe { WinHttpCrackUrl(&wide, 0, &mut parts) }.is_ok() {
         return parts.nScheme != WINHTTP_INTERNET_SCHEME_HTTPS;
     }
@@ -504,6 +506,8 @@ struct Handle(*mut c_void);
 
 impl Drop for Handle {
     fn drop(&mut self) {
+        // SAFETY: `self.0` came from WinHttpOpen/Connect/OpenRequest and `Handle` owns it
+        // alone. It may be null (failed open); WinHttpCloseHandle(NULL) just fails.
         unsafe {
             let _ = WinHttpCloseHandle(self.0);
         }
@@ -588,6 +592,8 @@ fn post_json_with(
         ..Default::default()
     };
     // 与设置页的「接口地址」保持同一术语；地址里的用户名密码须脱敏后再回显。
+    // SAFETY: `parts.dwStructSize` is set and the length fields are u32::MAX, so
+    // WinHTTP stores pointers into `wide` (NUL-terminated, alive for this fn).
     unsafe { WinHttpCrackUrl(&wide, 0, &mut parts) }.map_err(|_| {
         Error::new(format!(
             "接口地址无效，请在 设置 → 云服务 中检查地址：{}",
@@ -595,8 +601,14 @@ fn post_json_with(
         ))
     })?;
 
+    // SAFETY: on success `lpszHostName` and its length point into `wide`, which is still
+    // alive; `slice_of` returns empty for a null/zero pair.
     let host = unsafe { slice_of(parts.lpszHostName, parts.dwHostNameLength) };
+    // SAFETY: on success `lpszUrlPath` and its length point into `wide`, which is still
+    // alive; `slice_of` returns empty for a null/zero pair.
     let mut path = unsafe { slice_of(parts.lpszUrlPath, parts.dwUrlPathLength) };
+    // SAFETY: on success `lpszExtraInfo` and its length point into `wide`, which is still
+    // alive; `slice_of` returns empty for a null/zero pair.
     path.extend_from_slice(&unsafe { slice_of(parts.lpszExtraInfo, parts.dwExtraInfoLength) });
     let secure = parts.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS;
 
@@ -610,6 +622,9 @@ fn post_json_with(
         }
     }
 
+    // SAFETY: each WinHTTP handle is null-checked before use and owned by a `Handle`.
+    // `host_w`/`verb`/`path_w`/`header_w` are locals alive to the end; the body pointer
+    // and length come from the same `&str`; `status`/`size` describe a 4-byte local.
     unsafe {
         let session = Handle(WinHttpOpen(
             PCWSTR(nul_terminated("FastPin").as_ptr()),
@@ -701,7 +716,15 @@ fn post_json_with(
     }
 }
 
+/// Copies one `lpszX`/`dwXLength` pair out of a cracked URL.
+///
+/// # Safety
+///
+/// `p` must be null or point to at least `len` initialized `u16`s that stay valid
+/// for this call (the buffer that was passed to `WinHttpCrackUrl`).
 unsafe fn slice_of(p: PWSTR, len: u32) -> Vec<u16> {
+    // SAFETY: null/zero pairs return early; otherwise, per the contract, `p` points
+    // to `len` valid u16s, which are copied out before returning.
     unsafe {
         if p.is_null() || len == 0 {
             return Vec::new();
@@ -732,6 +755,8 @@ fn cracked_scheme(url: &str) -> Option<u16> {
         dwExtraInfoLength: u32::MAX,
         ..Default::default()
     };
+    // SAFETY: `parts.dwStructSize` is set and the length fields are u32::MAX, so
+    // WinHTTP stores pointers into `wide` (NUL-terminated, alive for this fn).
     if unsafe { WinHttpCrackUrl(&wide, 0, &mut parts) }.is_ok() {
         Some(parts.nScheme.0 as u16)
     } else {

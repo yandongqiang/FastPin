@@ -68,6 +68,8 @@ pub fn start_recording() {
     // 执行截图 / 写剪贴板。录制期间必须把整条动作通路断开，id 9（紧急退出）
     // 不在这里，仍然保持可用；stop_recording() 负责对称恢复。
     unregister_fallback_bindings(hook_target());
+    // SAFETY: FFI only. `record_proc` has the HOOKPROC ABI; a WH_KEYBOARD_LL hook may pass
+    // a null hMod with thread id 0. The returned handle is owned via RECORD_HOOK.
     unsafe {
         match SetWindowsHookExW(WH_KEYBOARD_LL, Some(record_proc), None, 0) {
             Ok(h) => {
@@ -124,6 +126,8 @@ fn unhook_recorder() -> bool {
     if h == 0 {
         return false;
     }
+    // SAFETY: `h` was swapped out of RECORD_HOOK (nonzero, set from a successful
+    // SetWindowsHookExW), so this handle is unhooked exactly once.
     unsafe {
         let _ = UnhookWindowsHookEx(HHOOK(h as *mut _));
     }
@@ -133,8 +137,14 @@ fn unhook_recorder() -> bool {
 /// ponytail: swallows only the key it is about to bind, never modifiers and
 /// never Escape. A recorder that swallowed everything would leave the keyboard
 /// dead if the window ever got stuck in this mode.
+///
+/// # Safety
+/// WH_KEYBOARD_LL callback, called only by the OS on the installing thread. For
+/// `code >= 0` (HC_ACTION) `lparam` points to a KBDLLHOOKSTRUCT valid for this call.
 unsafe extern "system" fn record_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam.0 != 0 {
+        // SAFETY: `code >= 0` and non-null were checked above; for HC_ACTION the OS passes a
+        // valid KBDLLHOOKSTRUCT that lives for the duration of this callback; we only read it.
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let msg = wparam.0 as u32;
         let key_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
@@ -165,6 +175,8 @@ unsafe extern "system" fn record_proc(code: i32, wparam: WPARAM, lparam: LPARAM)
             let valid = hotkey.is_bindable();
             // 裸键不投递也不吞：无效绑定不该被保存，也不该吃掉普通输入。
             if complete && valid {
+                // SAFETY: FFI only; PostMessageW takes any HWND value and fails harmlessly if the
+                // hidden target window is gone. WPARAM is a plain packed integer, no pointers.
                 unsafe {
                     let _ = PostMessageW(
                         Some(hook_target()),
@@ -181,6 +193,7 @@ unsafe extern "system" fn record_proc(code: i32, wparam: WPARAM, lparam: LPARAM)
             }
         }
     }
+    // SAFETY: forwards the unmodified OS-supplied args to the next hook (hhk is ignored).
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
@@ -225,6 +238,9 @@ pub fn unpack_hotkey(packed: usize) -> Hotkey {
 }
 
 pub fn install_ll_hook() -> windows::core::Result<HHOOK> {
+    // SAFETY: FFI only. `hook_proc` has the HOOKPROC ABI; a WH_KEYBOARD_LL hook may pass
+    // a null hMod with thread id 0. Assumes HOOK is 0 here: an old handle would be
+    // overwritten without being unhooked.
     unsafe {
         let h = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), None, 0)?;
         HOOK.store(h.0 as isize, Ordering::SeqCst);
@@ -235,12 +251,19 @@ pub fn install_ll_hook() -> windows::core::Result<HHOOK> {
 pub fn uninstall_ll_hook() {
     let h = HOOK.swap(0, Ordering::SeqCst);
     if h != 0 {
+        // SAFETY: `h` was swapped out of HOOK (nonzero, from a successful SetWindowsHookExW),
+        // so it is unhooked exactly once.
         unsafe {
             let _ = UnhookWindowsHookEx(HHOOK(h as *mut _));
         }
     }
 }
 
+/// Action hook for the capture hotkeys.
+///
+/// # Safety
+/// WH_KEYBOARD_LL callback, called only by the OS on the installing thread. For
+/// `code >= 0` (HC_ACTION) `lparam` points to a KBDLLHOOKSTRUCT valid for this call.
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam.0 != 0 {
         let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
@@ -289,10 +312,12 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             }
         }
     }
+    // SAFETY: forwards the unmodified OS-supplied args to the next hook (hhk is ignored).
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 fn down(vk: u16) -> bool {
+    // SAFETY: FFI only; GetAsyncKeyState takes a plain virtual-key code and has no pointers.
     unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 }
 }
 
@@ -329,6 +354,7 @@ pub fn register_fallback_hotkeys(hwnd: HWND, bindings: &HotkeyBindings) {
     // 每次（重）注册都从干净状态开始：只有本次的失败才该显示给用户。
     crate::hotkey::clear_fallback_register_failure();
     crate::hotkey::clear_fallback_screenshot_failure();
+    // SAFETY: FFI only; unregistering an id that is not registered just fails, which we ignore.
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd), 1);
         let _ = UnregisterHotKey(Some(hwnd), 2);
@@ -359,6 +385,7 @@ fn register_one(hwnd: HWND, id: i32, hotkey: Hotkey) -> windows::core::Result<()
     } else {
         hotkey.vk
     };
+    // SAFETY: FFI only; `hwnd` is our hidden message window and the args are plain integers.
     unsafe { RegisterHotKey(Some(hwnd), id, mods, vk as u32) }
 }
 
@@ -369,6 +396,7 @@ pub fn register_emergency_quit(hwnd: HWND) {
     const VK_Q: u32 = 0x51;
     let mods = MOD_CONTROL | MOD_ALT | HOT_KEY_MODIFIERS(0x0004) | MOD_NOREPEAT;
     // 这里本身就是 RegisterHotKey 兜底（LL 钩子不处理退出键），无需再套一层。
+    // SAFETY: FFI only; `hwnd` is our hidden message window and the args are plain integers.
     let result = unsafe { RegisterHotKey(Some(hwnd), EMERGENCY_QUIT_ID, mods, VK_Q) };
     let ok = result.is_ok();
     // 成败写入独立的 AtomicBool：失败文案会被重注册 / 新录制会话清空，
@@ -384,6 +412,7 @@ pub fn register_emergency_quit(hwnd: HWND) {
 
 /// 只注销 1..3 的绑定兜底热键，保留托盘不可用模式注册的紧急退出热键。
 fn unregister_fallback_bindings(hwnd: HWND) {
+    // SAFETY: FFI only; unregistering an id that is not registered just fails, which we ignore.
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd), 1);
         let _ = UnregisterHotKey(Some(hwnd), 2);
@@ -393,6 +422,7 @@ fn unregister_fallback_bindings(hwnd: HWND) {
 
 pub fn unregister_fallback_hotkeys(hwnd: HWND) {
     unregister_fallback_bindings(hwnd);
+    // SAFETY: FFI only; unregistering an id that is not registered just fails, which we ignore.
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd), EMERGENCY_QUIT_ID);
     }

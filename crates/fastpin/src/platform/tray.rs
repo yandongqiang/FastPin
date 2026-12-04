@@ -45,6 +45,7 @@ pub enum TrayCommand {
 /// has to be re-added, otherwise the tray entry disappears for the process lifetime.
 pub fn taskbar_created_message() -> u32 {
     static MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    // SAFETY: FFI only; `name` is a NUL-terminated local that outlives the call.
     *MSG.get_or_init(|| unsafe {
         let name: Vec<u16> = "TaskbarCreated"
             .encode_utf16()
@@ -59,6 +60,8 @@ pub fn taskbar_created_message() -> u32 {
 // is not a dereferenceable address, which is exactly what the lint assumes.
 #[allow(clippy::manual_dangling_ptr)]
 pub fn load_app_icon() -> Result<HICON> {
+    // SAFETY: FFI only. GetModuleHandleW(None) is our own exe module; resource id 1
+    // is passed as MAKEINTRESOURCE, which LoadImageW accepts in the name slot.
     unsafe {
         let module = GetModuleHandleW(None)?;
         let handle = LoadImageW(
@@ -113,6 +116,8 @@ fn make_nid(hwnd: HWND, icon: HICON, cb_size: u32, use_guid: bool) -> NOTIFYICON
 
 /// Best-effort `NIM_DELETE` under one identity. Returns the HRESULT (0 = ok).
 fn delete_icon(hwnd: HWND, use_guid: bool) -> u32 {
+    // SAFETY: `nid` is a fully initialised local with cbSize = full struct size; the
+    // shell only reads it during this synchronous call.
     unsafe {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -135,6 +140,8 @@ fn delete_icon(hwnd: HWND, use_guid: bool) -> u32 {
 /// word of the callback lParam is the mouse message, so `handle_tray` keeps
 /// working. Best-effort; returns the HRESULT (0 = ok).
 fn set_version(hwnd: HWND, icon: HICON, use_guid: bool) -> u32 {
+    // SAFETY: `make_nid` returns a full-size, initialised NOTIFYICONDATAW; the shell
+    // only reads `nid` during this call. uVersion is a plain u32 union field.
     unsafe {
         let mut nid = make_nid(
             hwnd,
@@ -151,6 +158,9 @@ fn set_version(hwnd: HWND, icon: HICON, use_guid: bool) -> u32 {
 }
 
 pub fn add_tray_icon(hwnd: HWND) -> Result<()> {
+    // SAFETY: `hwnd` is our live hidden window; every NOTIFYICONDATAW passed is a
+    // local built by `make_nid` with a cbSize no larger than the struct (V1/V3/full)
+    // and GUID only with full size, so the shell never reads past it.
     unsafe {
         let icon = load_app_icon()?;
         let cb_full = std::mem::size_of::<NOTIFYICONDATAW>() as u32;

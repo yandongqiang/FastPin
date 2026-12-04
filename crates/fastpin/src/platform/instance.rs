@@ -17,6 +17,9 @@ pub struct SingleInstance {
 
 impl SingleInstance {
     pub fn acquire() -> Result<Self> {
+        // SAFETY: NAME ends in \0, so `wide` is NUL-terminated and outlives CreateMutexW.
+        // Last-error is thread-local and cleared right before the call. The handle is
+        // closed on the already-running path, otherwise owned by `Self`.
         unsafe {
             let mut wide: Vec<u16> = NAME.encode_utf16().collect();
             // CreateMutexW 只在「已存在」时把 last-error 置为
@@ -35,6 +38,8 @@ impl SingleInstance {
 
 impl Drop for SingleInstance {
     fn drop(&mut self) {
+        // SAFETY: `self.handle` is the mutex created and initially owned in `acquire`;
+        // HANDLE is !Send, so this drop runs on the owning thread, exactly once.
         unsafe {
             let _ = ReleaseMutex(self.handle);
             let _ = CloseHandle(self.handle);

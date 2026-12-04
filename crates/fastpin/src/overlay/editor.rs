@@ -818,7 +818,7 @@ pub fn tail_drag_at(el: &Element, p: Point, tol: f64, view: Option<Rect>) -> Opt
     if let Some(i) = tails.iter().rposition(|t| near(t.tip)) {
         return drag(BubbleDragKind::TailTip, i);
     }
-    let bases = text_geometry(el).map(|g| g.bases).unwrap_or_default();
+    let bases = tail_bases(el);
     if let Some(i) = bases
         .iter()
         .rposition(|b| b.is_some_and(|[b1, b2]| near(b1) || near(b2)))
@@ -831,11 +831,34 @@ pub fn tail_drag_at(el: &Element, p: Point, tol: f64, view: Option<Rect>) -> Opt
     None
 }
 
+/// 尾巴基部（`text_geometry(el).bases`），按元素内容缓存一份（B11）：选中
+/// 气泡时每帧都要画控制点，整套气泡几何（轮廓合并、云朵弧）不必每帧重算。
+/// 键是元素本身，任何改动（文字、样式、尾巴、移动）都让它失效；每线程一份，
+/// 只存最近一个元素（同一时刻只有一个选中气泡）。
+type TailBases = Vec<Option<[Point; 2]>>;
+
+fn tail_bases(el: &Element) -> TailBases {
+    thread_local! {
+        static BASES: std::cell::RefCell<Option<(Element, TailBases)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    BASES.with(|slot| {
+        if let Some((key, bases)) = slot.borrow().as_ref() {
+            if key == el {
+                return bases.clone();
+            }
+        }
+        let bases = text_geometry(el).map(|g| g.bases).unwrap_or_default();
+        *slot.borrow_mut() = Some((el.clone(), bases.clone()));
+        bases
+    })
+}
+
 /// 选中气泡的尾巴控制点位置（每条尾巴的尖端 + 两个基部；尾巴藏进主体时
 /// 没有基部）。
 pub fn tail_handles(el: &Element) -> Vec<Point> {
     let tails = visible_tails(el);
-    let bases = text_geometry(el).map(|g| g.bases).unwrap_or_default();
+    let bases = tail_bases(el);
     let mut pts = Vec::with_capacity(tails.len() * 3);
     for (t, b) in tails.iter().zip(bases) {
         pts.push(t.tip);
@@ -3976,6 +3999,50 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// B11：尾巴基部按元素内容缓存。缓存命中与直接重算一致；元素一变
+    /// （移动 / 换框）就重算，不会拿到旧元素的基部。
+    #[test]
+    fn cached_tail_bases_follow_every_element_change() {
+        let bounds = Rect::new(10.0, 10.0, 100.0, 50.0);
+        let el = Element {
+            id: 9,
+            bounds,
+            stroke: 0xFFFF_FFFF,
+            stroke_width: 2.0,
+            line_style: LineStyle::Solid,
+            shape: Shape::Text {
+                text: "hi".to_string(),
+                font_size: TEXT_FONT_SIZE,
+                frame: TextFrame::Rect,
+                tails: Some(vec![BubbleTail::default_for(bounds)]),
+                corner_radius: DEFAULT_CORNER_RADIUS,
+                outline_width: 0.0,
+                outline_color: 0xFF00_0000,
+                layout: Default::default(),
+                attrs: Default::default(),
+            },
+            stroke_enabled: true,
+            fill: None,
+            arrow_ends: ArrowEnds::End,
+            arrow_head: ArrowHead::Filled,
+            rotation: 0.0,
+        };
+        let direct = |e: &Element| text_geometry(e).map(|g| g.bases).unwrap_or_default();
+        assert_eq!(tail_bases(&el), direct(&el));
+        assert_eq!(tail_bases(&el), direct(&el), "cache hit must match");
+        let mut moved = el.clone();
+        moved.bounds.x += 15.0;
+        moved.bounds.y += 5.0;
+        assert_ne!(direct(&moved), direct(&el));
+        assert_eq!(tail_bases(&moved), direct(&moved));
+        let mut diamond = el.clone();
+        if let Shape::Text { frame, .. } = &mut diamond.shape {
+            *frame = TextFrame::Diamond;
+        }
+        assert_eq!(tail_bases(&diamond), direct(&diamond));
+        assert_eq!(tail_bases(&el), direct(&el));
     }
 
     #[test]

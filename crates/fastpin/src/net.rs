@@ -50,6 +50,8 @@ pub(crate) fn read_response(request: *mut c_void, cap: usize) -> Result<Vec<u8>>
     let mut payload = Vec::new();
     loop {
         let mut available = 0u32;
+        // SAFETY: `request` is the caller's live WinHTTP request handle (crate-private
+        // contract above); `available` is a valid &mut u32.
         unsafe {
             WinHttpQueryDataAvailable(request, &mut available).map_err(|e| winhttp_error(&e))?
         };
@@ -66,6 +68,8 @@ pub(crate) fn read_response(request: *mut c_void, cap: usize) -> Result<Vec<u8>>
         }
         payload.resize(at + extra, 0u8);
         let mut read = 0u32;
+        // SAFETY: `payload` was just resized to `at + available`, so the destination has
+        // exactly `available` writable bytes; `request` is the caller's live handle.
         unsafe {
             WinHttpReadData(
                 request,
@@ -242,6 +246,8 @@ pub(crate) fn stream_body_to_file(
 
     loop {
         let mut available = 0u32;
+        // SAFETY: `request` must be the caller's live WinHTTP request handle (same
+        // contract as `read_response`, not stated here); `available` is a valid &mut.
         unsafe {
             WinHttpQueryDataAvailable(request, &mut available).map_err(|e| winhttp_error(&e))?
         };
@@ -250,6 +256,8 @@ pub(crate) fn stream_body_to_file(
         }
         let to_read = available.min(DOWNLOAD_CHUNK_BYTES);
         let mut read = 0u32;
+        // SAFETY: `buf` holds DOWNLOAD_CHUNK_BYTES bytes and `to_read` is capped to that,
+        // so the write fits; `request` is the caller's live handle.
         unsafe {
             WinHttpReadData(request, buf.as_mut_ptr() as *mut c_void, to_read, &mut read)
                 .map_err(|e| winhttp_error(&e))?;

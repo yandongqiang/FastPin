@@ -10,13 +10,14 @@ use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext, ID3D11Texture2D};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
 use crate::error::{Error, Result};
 
-use super::d3d::Gpu;
+use super::d3d::{texture_desc, Gpu, RestoreGpu, TextureSlot};
 use super::monitors::MonitorInfo;
 use super::FRAME_WAIT;
 
@@ -109,6 +110,8 @@ impl WgcReady {
         };
         let surface = frame.Surface()?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+        // SAFETY: `access` is a live IDirect3DDxgiInterfaceAccess cast from the frame's
+        // surface; `frame` (and so the texture) stays alive until after the copy below.
         let src: ID3D11Texture2D = unsafe { access.GetInterface()? };
         let owned = gpu.copy_to_owned(ctx, &src)?;
         drop(frame);
@@ -149,11 +152,21 @@ pub struct WgcLive {
     session: Option<GraphicsCaptureSession>,
     token: i64,
     latest: Arc<Mutex<Option<Direct3D11CaptureFrame>>>,
-    hdr: bool,
     /// Device generation the WinRT device was created on. After a reset the
-    /// session must be restarted; `take_latest` fails fast instead of handing
+    /// session must be restarted; `read_latest_region` fails fast instead of handing
     /// old-device frames to the new device.
     generation: u64,
+    /// Full-frame textures reused by the non-BGRA8 (HDR) tick.
+    scratch: Mutex<LiveScratch>,
+}
+
+/// Tight-or-strided BGRA8 crop: pixels, width, height, row stride.
+pub type Region = (Vec<u8>, u32, u32, u32);
+
+#[derive(Default)]
+struct LiveScratch {
+    owned: TextureSlot,
+    sdr: TextureSlot,
 }
 
 /// Starts a persistent session on `mon`, same pool/session setup as
@@ -202,8 +215,8 @@ pub fn start_live(
         session: Some(session),
         token,
         latest,
-        hdr: mon.hdr && want_hdr,
         generation: gpu.generation(),
+        scratch: Mutex::new(LiveScratch::default()),
     })
 }
 
@@ -227,9 +240,26 @@ impl WgcLive {
         }
     }
 
-    /// Takes the newest frame if one arrived since the last call. `None`
-    /// means nothing on screen changed -- not an error.
-    pub fn take_latest(&self, gpu: &Gpu, ctx: &ID3D11DeviceContext) -> Result<Option<WgcFrame>> {
+    /// Long-capture tick: crops the newest frame (if one arrived since the
+    /// last call) to `(x, y, w, h)` as BGRA8. `Ok(None)` means nothing on
+    /// screen changed -- not an error.
+    ///
+    /// SDR (BGRA8) frames: only the region is copied off the frame surface
+    /// and alpha is forced opaque on the CPU, which is what the old
+    /// full-frame copy + `ps_copy` blit produced. Other formats (FP16) still
+    /// go through a full-frame copy and tonemap, but into two textures kept
+    /// for the whole session instead of two new ones per tick.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_latest_region(
+        &self,
+        gpu: &Gpu,
+        ctx: &ID3D11DeviceContext,
+        sdr_white_nits: f32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<Option<Region>> {
         if self.generation != gpu.generation() || !crate::gpu_lifecycle::is_usable(self.generation)
         {
             return Err(Error::new(format!(
@@ -243,13 +273,23 @@ impl WgcLive {
         };
         let surface = frame.Surface()?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+        // SAFETY: `access` is a live IDirect3DDxgiInterfaceAccess cast from the frame's
+        // surface; `frame` is only dropped after the texture has been read or copied.
         let src: ID3D11Texture2D = unsafe { access.GetInterface()? };
-        let owned = gpu.copy_to_owned(ctx, &src)?;
+        let _restore = RestoreGpu::new(ctx);
+        if texture_desc(&src).Format == DXGI_FORMAT_B8G8R8A8_UNORM {
+            // The readback maps the staging copy before returning, so the
+            // region is off the surface before the frame goes back to the pool.
+            let cropped = gpu.read_bgra_region_opaque(ctx, &src, x, y, w, h)?;
+            drop(frame);
+            return Ok(Some(cropped));
+        }
+        let mut scratch = self.scratch.lock().unwrap_or_else(|p| p.into_inner());
+        let LiveScratch { owned, sdr } = &mut *scratch;
+        let owned = gpu.copy_to_slot(ctx, &src, owned)?;
         drop(frame);
-        Ok(Some(WgcFrame {
-            texture: owned,
-            hdr: self.hdr,
-        }))
+        let display = gpu.to_sdr_bgra_reusing(ctx, &owned, sdr, sdr_white_nits)?;
+        gpu.read_bgra_region(ctx, &display, x, y, w, h).map(Some)
     }
 }
 
@@ -265,6 +305,8 @@ impl Drop for WgcLive {
 
 fn create_item_for_monitor(monitor: HMONITOR) -> Result<GraphicsCaptureItem> {
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    // SAFETY: `interop` is a live activation factory; an invalid HMONITOR makes
+    // CreateForMonitor return an error, not UB.
     unsafe { interop.CreateForMonitor(monitor).map_err(Into::into) }
 }
 

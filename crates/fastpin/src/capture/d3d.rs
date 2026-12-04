@@ -112,6 +112,8 @@ impl GpuShaders {
         let ps_tonemap = compile_ps(device, "ps_main")?;
         let ps_copy = compile_ps(device, "ps_copy")?;
         let ps_white_lift = compile_ps(device, "ps_white_lift")?;
+        // SAFETY: `device` is a live ID3D11Device borrowed from the caller; `desc` is a fully
+        // initialised local and `s` an out-param local that outlives the synchronous call.
         let sampler = unsafe {
             let desc = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -155,6 +157,9 @@ impl<'a> RestoreGpu<'a> {
     pub fn new(ctx: &'a ID3D11DeviceContext) -> Self {
         let mut target: Option<ID3D11RenderTargetView> = None;
         let mut srv: Option<ID3D11ShaderResourceView> = None;
+        // SAFETY: `ctx` is a live context borrowed for 'a (the GPUI immediate context, used
+        // inside `with_gpu_context`). Each getter gets a one-element slice over a local
+        // `Option`, matching the single slot it fills.
         unsafe {
             ctx.OMGetRenderTargets(Some(std::slice::from_mut(&mut target)), None);
             ctx.PSGetShaderResources(0, Some(std::slice::from_mut(&mut srv)));
@@ -165,6 +170,8 @@ impl<'a> RestoreGpu<'a> {
 
 impl Drop for RestoreGpu<'_> {
     fn drop(&mut self) {
+        // SAFETY: `self.ctx` is still borrowed for 'a, so the context is alive; the slices
+        // hold one view each (or `None`) for the single slot being restored.
         unsafe {
             self.ctx
                 .PSSetShaderResources(0, Some(&[None::<ID3D11ShaderResourceView>]));
@@ -187,6 +194,15 @@ struct Staging {
     /// only be copied into by a context on the same device, and that copy fails
     /// silently, so a cached staging texture must never outlive its device.
     device: usize,
+}
+
+/// One reusable GPU texture (shader resource + render target, default usage),
+/// recreated only when the size, format or device changes. Long capture keeps
+/// two of these for its HDR tick instead of allocating two full-screen
+/// textures every 150 ms.
+#[derive(Default)]
+pub(crate) struct TextureSlot {
+    tex: Option<(ID3D11Texture2D, u32, u32, DXGI_FORMAT, usize)>,
 }
 
 // TEMP-DIAG (remove): one-shot device-identity log plus a 1 s throttle for the
@@ -254,6 +270,8 @@ impl Gpu {
 
     pub fn winrt_device(&self) -> Result<windows::Graphics::DirectX::Direct3D11::IDirect3DDevice> {
         let dxgi: IDXGIDevice = self.device.cast()?;
+        // SAFETY: `dxgi` is a valid IDXGIDevice just obtained by `cast()` from our live
+        // D3D11 device; the WinRT wrapper takes its own reference.
         let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? };
         inspectable.cast().map_err(Into::into)
     }
@@ -280,6 +298,8 @@ impl Gpu {
                 return Err(e);
             }
         };
+        // SAFETY: `owned` was just created on `self.device` with `src`'s size and format,
+        // as CopyResource requires; `ctx` is the caller's live context for that device.
         unsafe {
             ctx.CopyResource(&owned, src);
         }
@@ -310,6 +330,87 @@ impl Gpu {
                 return Err(e);
             }
         };
+        self.sdr_blit(ctx, src, &dest, sdr_white_nits)?;
+        Ok(dest)
+    }
+
+    /// `to_sdr_bgra` into a reused destination: the texture in `slot` is kept
+    /// across calls and only recreated when the source size changes.
+    pub(crate) fn to_sdr_bgra_reusing(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        src: &ID3D11Texture2D,
+        slot: &mut TextureSlot,
+        sdr_white_nits: f32,
+    ) -> Result<ID3D11Texture2D> {
+        self.ensure_current()?;
+        let desc = texture_desc(src);
+        let dest = self.slot_texture(slot, desc.Width, desc.Height, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+        self.sdr_blit(ctx, src, &dest, sdr_white_nits)?;
+        Ok(dest)
+    }
+
+    /// `copy_to_owned` into a reused texture (see `TextureSlot`).
+    pub(crate) fn copy_to_slot(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        src: &ID3D11Texture2D,
+        slot: &mut TextureSlot,
+    ) -> Result<ID3D11Texture2D> {
+        self.ensure_current()?;
+        let desc = texture_desc(src);
+        let owned = self.slot_texture(slot, desc.Width, desc.Height, desc.Format)?;
+        // SAFETY: `slot_texture` returns a texture on `self.device` matching `src`'s
+        // width, height and format, so CopyResource's same-size/format rule holds.
+        unsafe {
+            ctx.CopyResource(&owned, src);
+        }
+        Ok(owned)
+    }
+
+    fn slot_texture(
+        &self,
+        slot: &mut TextureSlot,
+        w: u32,
+        h: u32,
+        format: DXGI_FORMAT,
+    ) -> Result<ID3D11Texture2D> {
+        let device = self.device.as_raw() as usize;
+        if let Some((tex, sw, sh, sf, sd)) = &slot.tex {
+            if (*sw, *sh, *sf, *sd) == (w, h, format, device) {
+                return Ok(tex.clone());
+            }
+        }
+        slot.tex = None;
+        let tex = match create_texture(
+            &self.device,
+            w,
+            h,
+            format,
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
+            D3D11_USAGE_DEFAULT,
+            0,
+        ) {
+            Ok(tex) => tex,
+            Err(e) => {
+                self.note_failure();
+                return Err(e);
+            }
+        };
+        slot.tex = Some((tex.clone(), w, h, format, device));
+        Ok(tex)
+    }
+
+    /// Full-size blit of `src` into the BGRA8 `dest`: tonemap for FP16,
+    /// opaque copy (`ps_copy`) otherwise.
+    fn sdr_blit(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        src: &ID3D11Texture2D,
+        dest: &ID3D11Texture2D,
+        sdr_white_nits: f32,
+    ) -> Result<()> {
+        let desc = texture_desc(src);
         let hdr = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
         let mode = if hdr {
             BlitMode::Tonemap
@@ -319,7 +420,7 @@ impl Gpu {
         self.blit(
             ctx,
             src,
-            &dest,
+            dest,
             (0, 0, desc.Width, desc.Height),
             mode,
             sdr_white_nits,
@@ -334,7 +435,7 @@ impl Gpu {
             desc.Width,
             desc.Height
         ));
-        Ok(dest)
+        Ok(())
     }
 
     /// Draw SDR BGRA8 (or FP16 SDR) into an FP16 composite with `rgb * (sdrWhite/80)`.
@@ -371,6 +472,9 @@ impl Gpu {
     ) -> Result<()> {
         let _restore = RestoreGpu::new(ctx);
         let (dst_x, dst_y, w, h) = dest_rect;
+        // SAFETY: `src`/`dest` are live textures and every view/state is created on
+        // `self.device` and checked before use. The cbuffer is 16 bytes and Map succeeded,
+        // so writing one f32 to `pData` is in bounds. `_restore` puts GPUI's slots back.
         unsafe {
             let mut srv = None;
             if let Err(e) = self
@@ -565,11 +669,14 @@ impl Gpu {
         if DIAG_DEVICE_LOGGED.swap(true, Ordering::Relaxed) {
             return;
         }
+        // SAFETY: `ctx` is a live context borrowed from the caller; GetDevice only
+        // returns an AddRef'd interface.
         let ctx_ptr = match unsafe { ctx.GetDevice() } {
             Ok(dev) => dev.as_raw() as usize,
             Err(_) => 0,
         };
         let self_ptr = self.device.as_raw() as usize;
+        // SAFETY: plain query on the live `ctx`; no pointer arguments.
         let ctx_type = unsafe { ctx.GetType() };
         crate::perf::log_diag(&format!(
             "[diag] readback devices: ctx_dev=0x{ctx_ptr:x} self_dev=0x{self_ptr:x} same={} ctx_type={:?}",
@@ -605,6 +712,8 @@ impl Gpu {
             }
             *last = Some(now);
         }
+        // SAFETY: `ctx` is a live context borrowed from the caller; GetDevice only
+        // returns an AddRef'd interface.
         let device = unsafe { ctx.GetDevice() }.ok()?;
         let bpp = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
             8
@@ -621,6 +730,9 @@ impl Gpu {
             D3D11_CPU_ACCESS_READ.0 as u32,
         )
         .ok()?;
+        // SAFETY: `staging` was created on `ctx`'s own device with `src`'s size/format.
+        // The mapped slice is RowPitch*Height bytes (null/zero checked), each row read is
+        // bounds-checked against it, and Unmap runs on every path after a successful Map.
         unsafe {
             ctx.CopyResource(&staging, src);
             ctx.Flush();
@@ -752,6 +864,9 @@ impl Gpu {
         h: u32,
         bpp: usize,
     ) -> Result<(Vec<u8>, bool)> {
+        // SAFETY: the caller checked the box with `readback_region_fits` and `staging` is
+        // w x h in `src`'s format. The mapped slice covers RowPitch*h bytes and is null/size
+        // checked; rows of w*bpp <= RowPitch are copied, and every exit after Map unmaps.
         unsafe {
             let src_box = D3D11_BOX {
                 left: x,
@@ -851,6 +966,31 @@ impl Gpu {
         }
         self.read_raw_region(ctx, src, x, y, w, h)
     }
+
+    /// `read_bgra_region` with alpha forced to 255 on the CPU: the same pixels
+    /// `to_sdr_bgra` (`ps_copy`) + `read_bgra_region` produce for a BGRA8
+    /// source, without the full-frame GPU copy in between. Only the region is
+    /// copied off `src`.
+    pub(crate) fn read_bgra_region_opaque(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        src: &ID3D11Texture2D,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<(Vec<u8>, u32, u32, u32)> {
+        let (mut px, w, h, stride) = self.read_bgra_region(ctx, src, x, y, w, h)?;
+        force_opaque(&mut px);
+        Ok((px, w, h, stride))
+    }
+}
+
+/// Sets every pixel's alpha byte (BGRA, tight 4-byte pixels) to 255.
+fn force_opaque(px: &mut [u8]) {
+    for a in px.iter_mut().skip(3).step_by(4) {
+        *a = 255;
+    }
 }
 
 /// 只读回弹必须完整落在纹理内；任何越界、零尺寸或加法溢出都拒绝，绝不
@@ -865,6 +1005,7 @@ fn readback_region_fits(x: u32, y: u32, w: u32, h: u32, tex_w: u32, tex_h: u32) 
 
 pub fn texture_desc(tex: &ID3D11Texture2D) -> D3D11_TEXTURE2D_DESC {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: `tex` is a live texture reference; `desc` is a local out-param.
     unsafe { tex.GetDesc(&mut desc) };
     desc
 }
@@ -894,6 +1035,8 @@ pub fn create_texture(
         MiscFlags: 0,
     };
     let mut tex = None;
+    // SAFETY: `device` is live; `desc` is a fully initialised local, no initial data
+    // is passed, and `tex` is a local out-param.
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex))? };
     tex.ok_or_else(|| Error::new("CreateTexture2D"))
 }
@@ -901,6 +1044,8 @@ pub fn create_texture(
 fn compile_vs(device: &ID3D11Device) -> Result<ID3D11VertexShader> {
     let blob = compile("vs_main", "vs_5_0")?;
     let mut vs = None;
+    // SAFETY: `blob` is a live ID3DBlob from D3DCompile, so pointer+size describe its
+    // buffer; `blob` is kept alive until after CreateVertexShader has copied the bytecode.
     unsafe {
         let slice =
             std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize());
@@ -913,6 +1058,8 @@ fn compile_vs(device: &ID3D11Device) -> Result<ID3D11VertexShader> {
 fn compile_ps(device: &ID3D11Device, entry: &str) -> Result<ID3D11PixelShader> {
     let blob = compile(entry, "ps_5_0")?;
     let mut ps = None;
+    // SAFETY: `blob` is a live ID3DBlob from D3DCompile, so pointer+size describe its
+    // buffer; `blob` is kept alive until after CreatePixelShader has copied the bytecode.
     unsafe {
         let slice =
             std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize());
@@ -927,6 +1074,9 @@ fn compile(entry: &str, target: &str) -> Result<windows::Win32::Graphics::Direct
     let mut err = None;
     let entry_z = std::ffi::CString::new(entry).unwrap();
     let target_z = std::ffi::CString::new(target).unwrap();
+    // SAFETY: the source pointer/len come from the 'static HLSL str; entry/target are
+    // NUL-terminated CStrings alive for the call; the error blob's pointer+size describe
+    // its own buffer while `err` is alive.
     unsafe {
         D3DCompile(
             TONEMAP_HLSL.as_ptr() as *const _,
@@ -978,12 +1128,15 @@ fn create_cbuffer(
         SysMemSlicePitch: 0,
     };
     let mut buf = None;
+    // SAFETY: `srd.pSysMem` points at `data`, a 16-byte `[f32; 4]` matching
+    // ByteWidth, borrowed for the whole call; `buf` is a local out-param.
     unsafe { device.CreateBuffer(&desc, Some(&srd), Some(&mut buf))? };
     buf.ok_or_else(|| Error::new("cbuffer"))
 }
 
 pub fn dxgi_factory() -> Result<IDXGIFactory1> {
     use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
+    // SAFETY: FFI factory constructor with no arguments.
     unsafe { CreateDXGIFactory1().map_err(Into::into) }
 }
 
@@ -1001,6 +1154,8 @@ mod golden {
     fn try_warp_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
         let mut device = None;
         let mut ctx = None;
+        // SAFETY: test-only WARP device creation; the feature-level slice and out-params
+        // are locals that outlive the synchronous call.
         unsafe {
             D3D11CreateDevice(
                 None::<&IDXGIAdapter>,
@@ -1041,6 +1196,8 @@ mod golden {
             SysMemSlicePitch: 0,
         };
         let mut tex = None;
+        // SAFETY: `pixels` is a live 4-byte local matching the 1x1 BGRA desc and
+        // SysMemPitch 4; `tex` is a local out-param.
         unsafe { device.CreateTexture2D(&desc, Some(&srd), Some(&mut tex))? };
         tex.ok_or_else(|| Error::new("CreateTexture2D"))
     }
@@ -1091,6 +1248,111 @@ mod golden {
                 expected[i]
             );
         }
+    }
+
+    /// 37×23 BGRA8 texture with varied colours and alpha (including 0), so a
+    /// copy that dropped, shifted or kept alpha would show.
+    fn pattern_bgra(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                pixels.extend_from_slice(&[
+                    (x * 7 + y) as u8,
+                    (y * 11 + 3) as u8,
+                    (x * y + 5) as u8,
+                    ((x + y) * 29 % 256) as u8,
+                ]);
+            }
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let srd = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr() as *const _,
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut tex = None;
+        // SAFETY: `pixels` holds w*h*4 bytes, matching the w x h BGRA desc with
+        // SysMemPitch w*4, and outlives the call; `tex` is a local out-param.
+        unsafe { device.CreateTexture2D(&desc, Some(&srd), Some(&mut tex))? };
+        tex.ok_or_else(|| Error::new("CreateTexture2D"))
+    }
+
+    /// C6: the long-capture SDR tick now reads the region straight off the
+    /// frame and forces alpha on the CPU. It must return exactly what the old
+    /// full-frame `ps_copy` + region readback returned.
+    #[test]
+    fn opaque_region_read_matches_the_full_frame_copy() {
+        let (device, ctx) = try_warp_device().expect("WARP device unavailable");
+        let shaders = GpuShaders::compile(0, &device).expect("compile shaders");
+        let gpu = Gpu::bind(&device, &shaders);
+        let src = pattern_bgra(&device, 37, 23).expect("src");
+        for (x, y, w, h) in [(0, 0, 37, 23), (5, 3, 20, 11), (36, 22, 1, 1)] {
+            let display = gpu.to_sdr_bgra(&ctx, &src, 80.0).expect("old copy");
+            let old = gpu
+                .read_bgra_region(&ctx, &display, x, y, w, h)
+                .expect("old read");
+            let new = gpu
+                .read_bgra_region_opaque(&ctx, &src, x, y, w, h)
+                .expect("new read");
+            assert_eq!(old, new, "region ({x},{y},{w},{h})");
+            assert!(new.0.chunks(4).all(|p| p[3] == 255));
+        }
+    }
+
+    /// C6: reused textures give the same result as fresh ones and are only
+    /// recreated when the size changes.
+    #[test]
+    fn texture_slots_are_reused_until_the_size_changes() {
+        let (device, ctx) = try_warp_device().expect("WARP device unavailable");
+        let shaders = GpuShaders::compile(0, &device).expect("compile shaders");
+        let gpu = Gpu::bind(&device, &shaders);
+        let src = pattern_bgra(&device, 37, 23).expect("src");
+        let mut owned_slot = TextureSlot::default();
+        let mut sdr_slot = TextureSlot::default();
+        let fresh = gpu.to_sdr_bgra(&ctx, &src, 80.0).expect("fresh");
+        let want = gpu.read_bgra(&ctx, &fresh).expect("fresh read");
+        let mut raws = Vec::new();
+        for _ in 0..3 {
+            let owned = gpu.copy_to_slot(&ctx, &src, &mut owned_slot).expect("copy");
+            let sdr = gpu
+                .to_sdr_bgra_reusing(&ctx, &owned, &mut sdr_slot, 80.0)
+                .expect("reuse");
+            assert_eq!(gpu.read_bgra(&ctx, &sdr).expect("read"), want);
+            raws.push((owned.as_raw() as usize, sdr.as_raw() as usize));
+        }
+        assert!(
+            raws.windows(2).all(|w| w[0] == w[1]),
+            "slots must be reused"
+        );
+        let smaller = pattern_bgra(&device, 10, 9).expect("smaller");
+        let owned = gpu
+            .copy_to_slot(&ctx, &smaller, &mut owned_slot)
+            .expect("copy");
+        assert_eq!(
+            (texture_desc(&owned).Width, texture_desc(&owned).Height),
+            (10, 9)
+        );
+        let sdr = gpu
+            .to_sdr_bgra_reusing(&ctx, &owned, &mut sdr_slot, 80.0)
+            .expect("reuse");
+        assert_eq!(
+            (texture_desc(&sdr).Width, texture_desc(&sdr).Height),
+            (10, 9)
+        );
     }
 
     #[test]

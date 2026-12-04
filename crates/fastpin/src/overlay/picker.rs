@@ -297,6 +297,8 @@ pub(super) fn detect_windows(self_hwnd: HWND, ox: i32, oy: i32) -> Vec<Rect> {
         oy,
         rects: Vec::new(),
     };
+    // SAFETY: `ctx` is a local that outlives the synchronous EnumWindows call; `enum_win`
+    // casts lparam back to `*mut WinCtx` and is the only user of the pointer meanwhile.
     unsafe {
         let _ = EnumWindows(Some(enum_win), LPARAM(&mut ctx as *mut _ as isize));
     }
@@ -357,6 +359,8 @@ pub(super) fn detect_candidates(
                 bounds,
                 rects: Vec::new(),
             };
+            // SAFETY: `ctx` is a local ChildCtx that outlives the synchronous EnumChildWindows
+            // call; `enum_child_window_proc` is the only user of the pointer meanwhile.
             unsafe {
                 let _ = EnumChildWindows(
                     Some(top),
@@ -418,7 +422,12 @@ pub(super) fn window_under_point(self_hwnd: HWND, pt: POINT) -> Option<HWND> {
         pt: POINT,
         found: HWND,
     }
+    /// # Safety
+    /// EnumWindows callback; called by the OS synchronously inside `window_under_point`
+    /// with `lparam` = pointer to the `Ctx` local there, which is exclusively ours.
     unsafe extern "system" fn walk(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        // SAFETY: lparam is the `&mut Ctx` passed to EnumWindows below, alive and unaliased
+        // for the whole enumeration; `hwnd` comes from the OS enumerator.
         unsafe {
             let ctx = &mut *(lparam.0 as *mut Ctx);
             if hwnd == ctx.exclude {
@@ -443,6 +452,8 @@ pub(super) fn window_under_point(self_hwnd: HWND, pt: POINT) -> Option<HWND> {
         pt,
         found: HWND::default(),
     };
+    // SAFETY: `ctx` is a local that outlives the synchronous EnumWindows call; `walk`
+    // casts lparam back to `*mut Ctx` and is the only user of the pointer meanwhile.
     unsafe {
         let _ = EnumWindows(Some(walk), LPARAM(&mut ctx as *mut _ as isize));
     }
@@ -467,10 +478,16 @@ struct ChildCtx {
 /// on the other side of the window is still a legitimate snap boundary once the
 /// user moves there, and enumerating it up front removes the per-pixel HWND
 /// walk and makes classic Win32 apps expose as many candidates as snow-shot.
+///
+/// # Safety
+/// EnumChildWindows callback; called by the OS synchronously inside `detect_candidates`
+/// with `lparam` = pointer to a live, exclusively borrowed `ChildCtx`.
 unsafe extern "system" fn enum_child_window_proc(
     hwnd: HWND,
     lparam: LPARAM,
 ) -> windows::core::BOOL {
+    // SAFETY: lparam is the `&mut ChildCtx` passed by `detect_candidates`, alive for the
+    // enumeration; `rect` is a valid &mut local and `hwnd` comes from the OS enumerator.
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
             return windows::core::BOOL(1);
@@ -505,6 +522,8 @@ unsafe extern "system" fn enum_child_window_proc(
 /// full-screen), not a passive tool window, not a sliver. Both the snap
 /// detection and the long-capture focus hand-off need exactly this set.
 pub(super) fn real_window_rect(hwnd: HWND) -> Option<RECT> {
+    // SAFETY: FFI only; a stale HWND makes these calls fail, not UB. Out-buffers are &mut
+    // locals whose sizes match the size passed (DWMWA_CLOAKED is a 4-byte BOOL/i32).
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return None;
@@ -537,7 +556,12 @@ pub(super) fn real_window_rect(hwnd: HWND) -> Option<RECT> {
     }
 }
 
+/// # Safety
+/// EnumWindows callback; called by the OS synchronously inside `detect_windows` with
+/// `lparam` = pointer to the live, exclusively borrowed `WinCtx` local there.
 unsafe extern "system" fn enum_win(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+    // SAFETY: lparam is the `&mut WinCtx` passed by `detect_windows`, alive and unaliased
+    // for the whole enumeration; `hwnd` comes from the OS enumerator.
     unsafe {
         let ctx = &mut *(lparam.0 as *mut WinCtx);
         if hwnd == ctx.self_hwnd {
@@ -573,6 +597,8 @@ pub(super) fn window_rect_for_client_area(hwnd: HWND, desired: RECT) -> RECT {
     let mut window = RECT::default();
     let mut client = RECT::default();
     let mut origin = POINT::default();
+    // SAFETY: FFI only; `window`, `client` and `origin` are valid &mut locals. A bad `hwnd`
+    // makes the calls fail, and we fall back to `desired`.
     unsafe {
         if GetWindowRect(hwnd, &mut window).is_err()
             || GetClientRect(hwnd, &mut client).is_err()

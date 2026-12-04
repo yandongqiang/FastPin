@@ -1,3 +1,5 @@
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 // The gpui-kit facade re-exports GPUI verbatim (`pub use ::gpui::*`), and the
 // gpui-kit docs sanction aliasing the kit as `gpui` so existing `gpui::` paths
 // keep resolving. This is a crate alias, not a glob import.

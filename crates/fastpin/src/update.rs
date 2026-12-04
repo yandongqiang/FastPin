@@ -15,9 +15,10 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::ERROR_CANCELLED;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryHeaders, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-    URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
+    WinHttpQueryHeaders, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+    WinHttpSetTimeouts, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
     WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -39,6 +40,14 @@ const TIMEOUT_SECONDS: u32 = 15;
 const CHECKSUMS_FILE_NAME: &str = "SHA256SUMS.txt";
 /// The manifest is a few lines of ASCII, not a download-sized blob.
 const MAX_CHECKSUM_BYTES: u64 = 8 * 1024;
+
+/// Authenticode policy for the downloaded installer. Releases are not code
+/// signed yet (`release.yml` has no signing step), so an installer without
+/// any signature is still accepted — the SHA-256 manifest is the check that
+/// applies to it. A signature that is present but invalid (tampered, untrusted
+/// root, revoked/expired without timestamp) is always refused. Flip this to
+/// `true` once releases are signed, so an unsigned exe is refused too.
+const REQUIRE_AUTHENTICODE: bool = false;
 
 pub struct Release {
     pub version: String,
@@ -188,6 +197,8 @@ pub fn open_external_url(url: &str) -> Result<()> {
     }
     let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
     let target: Vec<u16> = trimmed.encode_utf16().chain([0]).collect();
+    // SAFETY: FFI only. `verb`/`target` are NUL-terminated locals that outlive the
+    // call; a null HWND and null params/dir are allowed by ShellExecuteW.
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -210,6 +221,8 @@ pub fn open_release_page(url: &str) -> Result<()> {
     }
     let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
     let target: Vec<u16> = url.encode_utf16().chain([0]).collect();
+    // SAFETY: FFI only. `verb`/`target` are NUL-terminated locals that outlive the
+    // call; a null HWND and null params/dir are allowed by ShellExecuteW.
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -231,7 +244,43 @@ pub fn open_release_page(url: &str) -> Result<()> {
 /// can distinguish "no releases yet" from a real failure. Mirrors
 /// `translate::post_json` minus the request body and auth header; GitHub only
 /// insists on a User-Agent, which `WinHttpOpen`'s agent string supplies.
+///
+/// WinHTTP's own redirect following is off (`disable_auto_redirects`); a 3xx
+/// (e.g. after a repository rename) is followed here, at most
+/// `MAX_API_REDIRECTS` hops and only to `https://api.github.com`.
 fn get_raw(url: &str) -> Result<Option<String>> {
+    let mut current = url.to_string();
+    let mut hops = 0usize;
+    loop {
+        let (status, location, payload) = get_raw_once(&current)?;
+        if is_redirect(status) {
+            let location = location.ok_or_else(|| Error::new("检查更新重定向缺少地址"))?;
+            current = resolve_redirect_with(&current, &location, trusted_api_authority)
+                .ok_or_else(|| Error::new("检查更新重定向地址不可信"))?;
+            hops += 1;
+            if hops > MAX_API_REDIRECTS {
+                return Err(Error::new("检查更新重定向次数过多"));
+            }
+            continue;
+        }
+        if status == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            return Err(Error::new(format!("检查更新失败（HTTP {status}）")));
+        }
+        let text =
+            String::from_utf8(payload).map_err(|_| Error::new("发布信息不是有效的 UTF-8"))?;
+        return Ok(Some(text));
+    }
+}
+
+/// The release API only ever redirects within itself.
+const MAX_API_REDIRECTS: usize = 3;
+
+/// One GET without following redirects: status, `Location`, body (empty for
+/// a redirect). The cracked host is re-checked against the API allowlist.
+fn get_raw_once(url: &str) -> Result<(u32, Option<String>, Vec<u8>)> {
     let wide: Vec<u16> = url.encode_utf16().chain([0]).collect();
     let mut parts = URL_COMPONENTS {
         dwStructSize: std::mem::size_of::<URL_COMPONENTS>() as u32,
@@ -242,14 +291,28 @@ fn get_raw(url: &str) -> Result<Option<String>> {
         dwExtraInfoLength: u32::MAX,
         ..Default::default()
     };
+    // SAFETY: `parts.dwStructSize` is set and the length fields are u32::MAX, so
+    // WinHTTP stores pointers into `wide` (NUL-terminated, alive for this fn).
     unsafe { WinHttpCrackUrl(&wide, 0, &mut parts) }
         .map_err(|_| Error::new(format!("更新地址无效：{}", crate::net::redact_url(url))))?;
 
+    // SAFETY: on success `lpszHostName` and its length point into `wide`, which is still
+    // alive; `slice_of` returns empty for a null/zero pair.
     let host = unsafe { slice_of(parts.lpszHostName, parts.dwHostNameLength) };
+    // SAFETY: on success `lpszUrlPath` and its length point into `wide`, which is still
+    // alive; `slice_of` returns empty for a null/zero pair.
     let mut path = unsafe { slice_of(parts.lpszUrlPath, parts.dwUrlPathLength) };
+    // SAFETY: on success `lpszExtraInfo` and its length point into `wide`, which is still
+    // alive; `slice_of` returns empty for a null/zero pair.
     path.extend_from_slice(&unsafe { slice_of(parts.lpszExtraInfo, parts.dwExtraInfoLength) });
     let secure = parts.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS;
+    if !secure || !trusted_api_authority(&String::from_utf16_lossy(&host)) {
+        return Err(Error::new("检查更新地址不可信，已拒绝"));
+    }
 
+    // SAFETY: each WinHTTP handle is null-checked before use and owned by a `Handle`
+    // (dropped request -> connect -> session). PCWSTR temporaries live until the end of
+    // their call statement; `status`/`size` describe a 4-byte local (FLAG_NUMBER).
     unsafe {
         let session = Handle(WinHttpOpen(
             PCWSTR(nul_terminated("FastPin").as_ptr()),
@@ -264,6 +327,7 @@ fn get_raw(url: &str) -> Result<Option<String>> {
         }
         let ms = (TIMEOUT_SECONDS * 1000) as i32;
         WinHttpSetTimeouts(session.0, ms, ms, ms, ms).map_err(|e| crate::net::winhttp_error(&e))?;
+        disable_auto_redirects(session.0)?;
 
         let connect = Handle(WinHttpConnect(
             session.0,
@@ -311,17 +375,12 @@ fn get_raw(url: &str) -> Result<Option<String>> {
         )
         .map_err(|e| crate::net::winhttp_error(&e))?;
 
+        if is_redirect(status) {
+            let location = query_string_header(request.0, WINHTTP_QUERY_LOCATION);
+            return Ok((status, location, Vec::new()));
+        }
         let payload = crate::net::read_response(request.0, crate::net::MAX_RESPONSE_BYTES)?;
-
-        if status == 404 {
-            return Ok(None);
-        }
-        if !(200..300).contains(&status) {
-            return Err(Error::new(format!("检查更新失败（HTTP {status}）")));
-        }
-        let text =
-            String::from_utf8(payload).map_err(|_| Error::new("发布信息不是有效的 UTF-8"))?;
-        Ok(Some(text))
+        Ok((status, None, payload))
     }
 }
 
@@ -401,6 +460,8 @@ fn open_release_asset(
         Some(tag) if valid_version(tag) => release_asset_url_with_tag(tag, file_name),
         _ => release_asset_url(version, file_name),
     };
+    // SAFETY: `begin_download` has no pointer preconditions; it creates, null-checks
+    // and returns ownership of every handle it uses.
     let (mut session, mut head) = unsafe { begin_download(&current)? };
     let mut hops = 0usize;
     while is_redirect(head.status) {
@@ -414,6 +475,7 @@ fn open_release_asset(
         if hops > MAX_DOWNLOAD_REDIRECTS {
             return Err(Error::new("更新包重定向次数过多"));
         }
+        // SAFETY: as above; the previous session is dropped only after reassignment.
         let (next_session, next_head) = unsafe { begin_download(&current)? };
         session = next_session;
         head = next_head;
@@ -530,6 +592,7 @@ pub fn launch_installer(path: &Path, scope: InstallScope) -> Result<()> {
     if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("exe") {
         return Err(Error::new("安装程序不存在或已失效，请重新下载"));
     }
+    verify_authenticode(path)?;
     let (verb, params) = match scope {
         InstallScope::CurrentUser => ("open", "/CURRENTUSER"),
         InstallScope::AllUsers => ("runas", "/ALLUSERS"),
@@ -537,6 +600,8 @@ pub fn launch_installer(path: &Path, scope: InstallScope) -> Result<()> {
     let wide_verb = nul_terminated(verb);
     let target = nul_terminated(&path.to_string_lossy());
     let wide_params = nul_terminated(params);
+    // SAFETY: FFI only. `wide_verb`/`target`/`wide_params` are NUL-terminated
+    // locals that outlive the call; a null HWND and null dir are allowed.
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -559,6 +624,106 @@ pub fn launch_installer(path: &Path, scope: InstallScope) -> Result<()> {
     Ok(())
 }
 
+/// Outcome of the WinVerifyTrust check, separated from the FFI so the policy
+/// is unit-testable.
+#[derive(Debug, PartialEq, Eq)]
+enum SignatureCheck {
+    /// Valid Authenticode signature chaining to a trusted root.
+    Trusted,
+    /// No signature at all (or a file type WinVerifyTrust cannot sign).
+    Unsigned,
+    /// Signed, but the signature or its chain does not verify.
+    Invalid(i32),
+}
+
+fn classify_trust_status(status: i32) -> SignatureCheck {
+    use windows::Win32::Foundation::{
+        TRUST_E_NOSIGNATURE, TRUST_E_PROVIDER_UNKNOWN, TRUST_E_SUBJECT_FORM_UNKNOWN,
+    };
+    if status == 0 {
+        SignatureCheck::Trusted
+    } else if [
+        TRUST_E_NOSIGNATURE.0,
+        TRUST_E_SUBJECT_FORM_UNKNOWN.0,
+        TRUST_E_PROVIDER_UNKNOWN.0,
+    ]
+    .contains(&status)
+    {
+        SignatureCheck::Unsigned
+    } else {
+        SignatureCheck::Invalid(status)
+    }
+}
+
+/// Whether `check` may launch under `require_signature` (`REQUIRE_AUTHENTICODE`).
+fn signature_allows_launch(check: &SignatureCheck, require_signature: bool) -> Result<()> {
+    match check {
+        SignatureCheck::Trusted => Ok(()),
+        SignatureCheck::Unsigned if !require_signature => Ok(()),
+        SignatureCheck::Unsigned => Err(Error::new(
+            "安装包没有数字签名，出于安全考虑拒绝安装；请到发布页手动下载",
+        )),
+        SignatureCheck::Invalid(code) => Err(Error::new(format!(
+            "安装包数字签名无效（0x{:08X}），已拒绝安装",
+            *code as u32
+        ))),
+    }
+}
+
+/// Authenticode check of the installer right before it is launched.
+/// Revocation is not checked online (`WTD_REVOKE_NONE`): an offline machine
+/// must still be able to update, and the SHA-256 manifest already pins the
+/// exact file.
+fn verify_authenticode(path: &Path) -> Result<()> {
+    let check = authenticode_status(path);
+    if check == SignatureCheck::Unsigned {
+        crate::perf::log_app(
+            "installer has no Authenticode signature (allowed: releases are unsigned)",
+        );
+    }
+    signature_allows_launch(&check, REQUIRE_AUTHENTICODE)
+}
+
+/// Raw WinVerifyTrust result for `path`, classified.
+fn authenticode_status(path: &Path) -> SignatureCheck {
+    use windows::Win32::Foundation::{HANDLE, HWND};
+    use windows::Win32::Security::WinTrust::{
+        WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+        WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+        WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    };
+    let wide = nul_terminated(&path.to_string_lossy());
+    let mut file = WINTRUST_FILE_INFO {
+        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: PCWSTR(wide.as_ptr()),
+        hFile: HANDLE::default(),
+        pgKnownSubject: std::ptr::null_mut(),
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 { pFile: &mut file },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        ..Default::default()
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let data_ptr: *mut WINTRUST_DATA = &mut data;
+    let hwnd = HWND(-1isize as *mut c_void);
+    // SAFETY: `data` (cbStruct set, union = pFile) points at `file`, whose path is
+    // the NUL-terminated `wide`; all outlive both calls. HWND -1 = no UI.
+    let status = unsafe { WinVerifyTrust(hwnd, &mut action, data_ptr.cast()) };
+    // VERIFY allocates state that must be released with CLOSE whatever the result.
+    // SAFETY: `data_ptr` still points at the live local `data` (no other borrow is
+    // used meanwhile); CLOSE frees the state VERIFY left in hWVTStateData.
+    unsafe {
+        (*data_ptr).dwStateAction = WTD_STATEACTION_CLOSE;
+        let _ = WinVerifyTrust(hwnd, &mut action, data_ptr.cast());
+    }
+    classify_trust_status(status)
+}
+
 fn is_redirect(status: u32) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
@@ -566,39 +731,69 @@ fn is_redirect(status: u32) -> bool {
 /// Resolve a `Location` header. Only HTTPS is allowed, and the host must be
 /// GitHub or its asset CDN, so a redirect cannot downgrade or exfiltrate.
 fn resolve_redirect(base: &str, location: &str) -> Option<String> {
+    resolve_redirect_with(base, location, trusted_asset_authority)
+}
+
+/// `resolve_redirect` with the allowlist as a parameter. Absolute targets
+/// must pass `trusted`; a path-only target keeps the (already checked) host
+/// of `base`.
+fn resolve_redirect_with(base: &str, location: &str, trusted: fn(&str) -> bool) -> Option<String> {
     let loc = location.trim();
     if loc.is_empty() {
         return None;
     }
     if let Some(rest) = loc.strip_prefix("https://") {
-        return trusted_asset_authority(rest).then(|| loc.to_string());
+        return trusted(rest).then(|| loc.to_string());
     }
     if loc.starts_with("http://") {
+        return None;
+    }
+    // `//host/...` is scheme-relative (another host), not a path.
+    if loc.starts_with("//") {
         return None;
     }
     if let Some(path) = loc.strip_prefix('/') {
         let host = base
             .strip_prefix("https://")
             .and_then(|rest| rest.split(['/', '?', '#']).next())
-            .filter(|host| !host.is_empty() && !host.contains('@'));
+            .filter(|host| trusted(host));
         return host.map(|host| format!("https://{host}/{path}"));
     }
     None
 }
 
-fn trusted_asset_authority(authority_and_path: &str) -> bool {
+/// Host part of `authority[/path...]`, or `None` when the authority could be
+/// read differently by WinHTTP than by us: userinfo (`@`), backslashes and
+/// anything else outside `[a-z0-9.-]` plus an optional numeric port.
+fn strict_host(authority_and_path: &str) -> Option<&str> {
     let authority = authority_and_path
         .split(['/', '?', '#'])
         .next()
         .unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return false;
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+    {
+        return None;
     }
-    let host = authority
-        .rsplit_once(':')
-        .map(|(host, _)| host)
-        .unwrap_or(authority);
-    host == "github.com" || host.ends_with(".githubusercontent.com")
+    if port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    Some(host)
+}
+
+fn trusted_asset_authority(authority_and_path: &str) -> bool {
+    strict_host(authority_and_path)
+        .is_some_and(|host| host == "github.com" || host.ends_with(".githubusercontent.com"))
+}
+
+fn trusted_api_authority(authority_and_path: &str) -> bool {
+    strict_host(authority_and_path).is_some_and(|host| host == "api.github.com")
 }
 
 struct ResponseHead {
@@ -633,10 +828,18 @@ fn crack_download_url(url: &str) -> Result<UrlParts> {
         dwExtraInfoLength: u32::MAX,
         ..Default::default()
     };
+    // SAFETY: `parts.dwStructSize` is set and the length fields are u32::MAX, so
+    // WinHTTP stores pointers into `wide` (NUL-terminated, alive for this fn).
     unsafe { WinHttpCrackUrl(&wide, 0, &mut parts) }
         .map_err(|_| Error::new(format!("更新地址无效：{}", crate::net::redact_url(url))))?;
+    // SAFETY: on success `lpszHostName` and its length point into `wide`, which is still
+    // alive; `slice_of` returns empty for a null/zero pair.
     let host = unsafe { slice_of(parts.lpszHostName, parts.dwHostNameLength) };
+    // SAFETY: on success `lpszUrlPath` and its length point into `wide`, which is still
+    // alive; `slice_of` returns empty for a null/zero pair.
     let mut path = unsafe { slice_of(parts.lpszUrlPath, parts.dwUrlPathLength) };
+    // SAFETY: on success `lpszExtraInfo` and its length point into `wide`, which is still
+    // alive; `slice_of` returns empty for a null/zero pair.
     path.extend_from_slice(&unsafe { slice_of(parts.lpszExtraInfo, parts.dwExtraInfoLength) });
     Ok(UrlParts {
         host,
@@ -646,9 +849,15 @@ fn crack_download_url(url: &str) -> Result<UrlParts> {
     })
 }
 
+/// # Safety
+///
+/// `request` must be a live (not yet closed) WinHTTP request handle on
+/// which `WinHttpReceiveResponse` has succeeded.
 unsafe fn query_u32_header(request: *mut c_void, info: u32) -> Option<u32> {
     let mut value = 0u32;
     let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `request` is live per this fn's contract; buffer/`size` describe the
+    // 4-byte `value`, which is what WINHTTP_QUERY_FLAG_NUMBER writes.
     let ok = unsafe {
         WinHttpQueryHeaders(
             request,
@@ -662,11 +871,17 @@ unsafe fn query_u32_header(request: *mut c_void, info: u32) -> Option<u32> {
     ok.ok().map(|()| value)
 }
 
+/// # Safety
+///
+/// `request` must be a live (not yet closed) WinHTTP request handle on
+/// which `WinHttpReceiveResponse` has succeeded.
 unsafe fn query_string_header(request: *mut c_void, info: u32) -> Option<String> {
     // A fixed buffer avoids the ERROR_INSUFFICIENT_BUFFER probe; 4096 wide
     // chars (8 KiB) is far more than a Location header needs.
     let mut buf = vec![0u16; 4096];
     let mut size = (buf.len() * 2) as u32;
+    // SAFETY: `request` is live per this fn's contract; `size` is the byte length of
+    // `buf` (4096 u16), so WinHTTP cannot write past it.
     let ok = unsafe {
         WinHttpQueryHeaders(
             request,
@@ -685,8 +900,41 @@ unsafe fn query_string_header(request: *mut c_void, info: u32) -> Option<String>
     Some(String::from_utf16_lossy(&buf[..end]))
 }
 
+/// WinHTTP follows 3xx on its own by default, which used to bypass the
+/// host allowlist in `open_release_asset` entirely (the hops were never seen).
+/// With the policy at NEVER every 3xx comes back to the caller, which checks
+/// the target host before the next request.
+///
+/// # Safety
+///
+/// `session` must be a live WinHTTP session handle from `WinHttpOpen`.
+unsafe fn disable_auto_redirects(session: *mut c_void) -> Result<()> {
+    let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
+    // SAFETY: `session` is live per this fn's contract; `policy` is the 4-byte DWORD
+    // that WINHTTP_OPTION_REDIRECT_POLICY expects.
+    unsafe {
+        WinHttpSetOption(
+            Some(session as *const c_void),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&policy),
+        )
+    }
+    .map_err(|e| crate::net::winhttp_error(&e))
+}
+
+/// # Safety
+///
+/// No caller obligations: `url` is re-cracked and host-checked here and every
+/// handle is created, null-checked and owned inside (this could be a safe fn).
 unsafe fn begin_download(url: &str) -> Result<(DownloadSession, ResponseHead)> {
     let parts = crack_download_url(url)?;
+    // 每一跳都按 WinHTTP 实际解析出的主机复核白名单，而不只信字符串前缀。
+    if !parts.secure || !trusted_asset_authority(&String::from_utf16_lossy(&parts.host)) {
+        return Err(Error::new("更新包地址不可信，已拒绝"));
+    }
+    // SAFETY: each WinHTTP handle is null-checked before use and owned by a `Handle`;
+    // `request` stays alive inside the returned DownloadSession. PCWSTR temporaries
+    // live until the end of their call statement.
     unsafe {
         let session = Handle(WinHttpOpen(
             PCWSTR(nul_terminated("FastPin").as_ptr()),
@@ -701,6 +949,7 @@ unsafe fn begin_download(url: &str) -> Result<(DownloadSession, ResponseHead)> {
         }
         let ms = (TIMEOUT_SECONDS * 1000) as i32;
         WinHttpSetTimeouts(session.0, ms, ms, ms, ms).map_err(|e| crate::net::winhttp_error(&e))?;
+        disable_auto_redirects(session.0)?;
 
         let connect = Handle(WinHttpConnect(
             session.0,
@@ -914,6 +1163,8 @@ struct Handle(*mut c_void);
 impl Drop for Handle {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: `self.0` is non-null and came from WinHttpOpen/Connect/OpenRequest;
+            // `Handle` is its sole owner and drop runs once, so it is closed exactly once.
             unsafe {
                 let _ = WinHttpCloseHandle(self.0);
             }
@@ -922,10 +1173,17 @@ impl Drop for Handle {
 }
 
 /// `lpszX`/`dwXLength` pairs point into the caller's cracked URL; copy out.
+///
+/// # Safety
+///
+/// `p` must be null or point to at least `len` initialized `u16`s that stay valid
+/// for this call (the buffer that was passed to `WinHttpCrackUrl`).
 unsafe fn slice_of(p: windows::core::PWSTR, len: u32) -> Vec<u16> {
     if p.is_null() || len == 0 {
         return Vec::new();
     }
+    // SAFETY: `p` is non-null and `len > 0` (checked above); per the contract it
+    // points to `len` valid u16s, which are copied out before returning.
     unsafe { std::slice::from_raw_parts(p.0, len as usize) }.to_vec()
 }
 
@@ -1188,6 +1446,136 @@ mod tests {
             None
         );
         assert_eq!(resolve_redirect(&base, "  "), None);
+    }
+
+    #[test]
+    fn redirect_hosts_are_checked_strictly() {
+        let base = release_asset_url("0.3.0", &asset_file_name("0.3.0"));
+        // WinHTTP may read a backslash or odd character as the end of the
+        // host; such authorities must never pass the allowlist.
+        for loc in [
+            "https://evil.example\\.githubusercontent.com/x",
+            "https://evil.example%2f.githubusercontent.com/x",
+            "https://GITHUB.com.evil.example/x",
+            "https://github.com:/x",
+            "https://github.com:443x/x",
+            "//evil.example/x",
+            "https://evilgithubusercontent.com/x",
+        ] {
+            assert_eq!(resolve_redirect(&base, loc), None, "{loc}");
+        }
+        assert_eq!(
+            resolve_redirect(&base, "https://release-assets.githubusercontent.com:443/a"),
+            Some("https://release-assets.githubusercontent.com:443/a".to_string())
+        );
+    }
+
+    #[test]
+    fn api_redirects_stay_on_the_api_host() {
+        let base = "https://api.github.com/repos/yandongqiang/FastPin/releases/latest";
+        assert_eq!(
+            resolve_redirect_with(
+                base,
+                "https://api.github.com/repositories/1/releases/latest",
+                trusted_api_authority
+            ),
+            Some("https://api.github.com/repositories/1/releases/latest".to_string())
+        );
+        assert_eq!(
+            resolve_redirect_with(
+                base,
+                "/repositories/1/releases/latest",
+                trusted_api_authority
+            ),
+            Some("https://api.github.com/repositories/1/releases/latest".to_string())
+        );
+        for loc in [
+            "https://github.com/x",
+            "https://objects.githubusercontent.com/x",
+            "http://api.github.com/x",
+            "https://api.github.com@evil.example/x",
+        ] {
+            assert_eq!(
+                resolve_redirect_with(base, loc, trusted_api_authority),
+                None,
+                "{loc}"
+            );
+        }
+        assert!(trusted_api_authority("api.github.com"));
+        assert!(!trusted_asset_authority("api.github.com.evil.example"));
+    }
+
+    #[test]
+    fn authenticode_policy_refuses_bad_signatures_and_gates_unsigned() {
+        use windows::Win32::Foundation::{TRUST_E_BAD_DIGEST, TRUST_E_NOSIGNATURE};
+        assert_eq!(classify_trust_status(0), SignatureCheck::Trusted);
+        assert_eq!(
+            classify_trust_status(TRUST_E_NOSIGNATURE.0),
+            SignatureCheck::Unsigned
+        );
+        assert_eq!(
+            classify_trust_status(TRUST_E_BAD_DIGEST.0),
+            SignatureCheck::Invalid(TRUST_E_BAD_DIGEST.0)
+        );
+        assert!(signature_allows_launch(&SignatureCheck::Trusted, true).is_ok());
+        assert!(signature_allows_launch(&SignatureCheck::Unsigned, false).is_ok());
+        assert!(signature_allows_launch(&SignatureCheck::Unsigned, true).is_err());
+        for require in [false, true] {
+            assert!(signature_allows_launch(
+                &SignatureCheck::Invalid(TRUST_E_BAD_DIGEST.0),
+                require
+            )
+            .is_err());
+        }
+    }
+
+    /// WinVerifyTrust on real files: a signed system binary verifies, an
+    /// unsigned exe is classified as unsigned (so current releases still
+    /// install), and a tampered signed binary is refused.
+    #[test]
+    fn authenticode_check_on_real_files() {
+        let windir = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .expect("WINDIR");
+        // Many system files are only catalog-signed (no embedded signature);
+        // take the first candidate that really carries one.
+        let signed = [
+            windir.join("explorer.exe"),
+            windir.join("System32").join("notepad.exe"),
+            windir.join("System32").join("ntoskrnl.exe"),
+            windir
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file() && authenticode_status(p) == SignatureCheck::Trusted);
+        let dir = std::env::temp_dir().join(format!("fastpin-authenticode-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // The test binary itself is a valid, unsigned PE — like our releases.
+        let unsigned = dir.join("unsigned.exe");
+        fs::copy(std::env::current_exe().unwrap(), &unsigned).unwrap();
+        assert_eq!(authenticode_status(&unsigned), SignatureCheck::Unsigned);
+        assert!(
+            verify_authenticode(&unsigned).is_ok(),
+            "unsigned must be allowed while REQUIRE_AUTHENTICODE is false"
+        );
+        if let Some(signed) = signed {
+            let mut bytes = fs::read(&signed).unwrap();
+            let mid = bytes.len() / 2;
+            bytes[mid] ^= 0xFF;
+            let tampered = dir.join("tampered.exe");
+            fs::write(&tampered, &bytes).unwrap();
+            assert!(
+                matches!(authenticode_status(&tampered), SignatureCheck::Invalid(_)),
+                "tampered signed binary must be refused"
+            );
+            assert!(verify_authenticode(&tampered).is_err());
+        } else {
+            println!("no embedded-signed system binary found; tamper case skipped");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

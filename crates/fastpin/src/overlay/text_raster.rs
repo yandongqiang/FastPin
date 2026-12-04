@@ -2,6 +2,7 @@
 //! export composite so the saved PNG matches the gpui text the overlay preview
 //! shows (`OverlayView::text_layer`).
 
+use std::cell::RefCell;
 use std::ptr;
 
 use windows::core::PCWSTR;
@@ -14,10 +15,10 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_LINE_METRICS, DWRITE_TEXT_METRICS,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_LINE_METRICS,
+    DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
@@ -27,6 +28,8 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
 use crate::error::{Error, Result};
+use crate::overlay::bubble::Measured;
+use crate::overlay::text_cache::{BoundedCache, MeasureKey, MEASURE_CAPACITY};
 
 /// Font used by both the overlay preview and the export raster, so what the
 /// user sees is what the PNG gets.
@@ -95,6 +98,8 @@ struct Apartment {
 
 impl Apartment {
     fn join() -> Self {
+        // SAFETY: FFI only; reserved pointer is None. A success (S_OK/S_FALSE) is balanced by
+        // exactly one CoUninitialize in Drop on this thread (the guard is a local).
         let hr = unsafe {
             windows::Win32::System::Com::CoInitializeEx(
                 None,
@@ -110,9 +115,85 @@ impl Apartment {
 impl Drop for Apartment {
     fn drop(&mut self) {
         if self.uninit {
+            // SAFETY: only runs when `join` succeeded on this thread, balancing that one call; the
+            // guard is a local dropped after the COM objects created under it.
             unsafe { windows::Win32::System::Com::CoUninitialize() };
         }
     }
+}
+
+/// How many (size, weight) text formats are kept per thread.
+const FORMAT_CAPACITY: usize = 32;
+
+// B11: DirectWrite / Direct2D objects reused across calls instead of being
+// created for every measurement and every exported line. Per thread, not
+// process-wide: the overlay UI thread (STA), export workers (MTA) and test
+// threads each get their own, so no COM object crosses an apartment and the
+// single-threaded D2D factory is only ever used by the thread that made it.
+// None of these need COM to be released (unlike the WIC factory, which is
+// still created per call inside the `Apartment` guard).
+thread_local! {
+    static DWRITE: RefCell<Option<IDWriteFactory>> = const { RefCell::new(None) };
+    static D2D: RefCell<Option<ID2D1Factory>> = const { RefCell::new(None) };
+    static FORMATS: RefCell<BoundedCache<(u64, bool), IDWriteTextFormat>> =
+        RefCell::new(BoundedCache::new(FORMAT_CAPACITY));
+    static MEASURES: RefCell<BoundedCache<MeasureKey, Measured>> =
+        RefCell::new(BoundedCache::new(MEASURE_CAPACITY));
+}
+
+/// This thread's shared DirectWrite factory, created on first use.
+fn dwrite_factory() -> Result<IDWriteFactory> {
+    DWRITE.with(|slot| {
+        if let Some(f) = slot.borrow().as_ref() {
+            return Ok(f.clone());
+        }
+        // SAFETY: FFI only; returns an owned, ref-counted factory. DirectWrite factories are
+        // free-threaded and do not require a COM apartment.
+        let f: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        *slot.borrow_mut() = Some(f.clone());
+        Ok(f)
+    })
+}
+
+/// This thread's single-threaded Direct2D factory, created on first use.
+fn d2d_factory() -> Result<ID2D1Factory> {
+    D2D.with(|slot| {
+        if let Some(f) = slot.borrow().as_ref() {
+            return Ok(f.clone());
+        }
+        // SAFETY: FFI only; no factory options pointer. The single-threaded factory is stored
+        // in a thread_local, so it is only ever used by the thread that created it.
+        let f: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        *slot.borrow_mut() = Some(f.clone());
+        Ok(f)
+    })
+}
+
+/// Text format for `FONT_FAMILY` at `font_size` px and the given weight,
+/// cached per thread (font lookup is the expensive part of a measurement).
+fn text_format(dwrite: &IDWriteFactory, font_size: f32, bold: bool) -> Result<IDWriteTextFormat> {
+    let key = (f64::from(font_size).to_bits(), bold);
+    if let Some(f) = FORMATS.with(|c| c.borrow().get(&key)) {
+        return Ok(f);
+    }
+    let family = wide_null(FONT_FAMILY);
+    let locale = wide_null("");
+    // SAFETY: `family` and `locale` are NUL-terminated UTF-16 buffers that outlive the
+    // call (DirectWrite copies them); `dwrite` is a live factory of this thread.
+    let format = unsafe {
+        dwrite.CreateTextFormat(
+            PCWSTR(family.as_ptr()),
+            None::<&IDWriteFontCollection>,
+            weight(bold),
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            font_size,
+            PCWSTR(locale.as_ptr()),
+        )?
+    };
+    FORMATS.with(|c| c.borrow_mut().insert(key, format.clone()));
+    Ok(format)
 }
 
 fn weight(bold: bool) -> DWRITE_FONT_WEIGHT {
@@ -132,13 +213,28 @@ pub fn measure(
     font: crate::overlay::bubble::Font,
     wrap: Option<f64>,
 ) -> crate::overlay::bubble::Measured {
-    match measure_dwrite(text, font.size, font.bold, wrap) {
-        Ok(m) => m,
+    let run = || match measure_dwrite(text, font.size, font.bold, wrap) {
+        Ok(m) => Some(m),
         Err(e) => {
             crate::perf::log_app(&format!("text measure failed: {e}"));
-            crate::overlay::bubble::estimate_measure(text, font, wrap)
+            None
         }
-    }
+    };
+    // Same question, same answer: keystrokes re-measure the unchanged prefix
+    // probes, restyles and undo re-measure whole texts. Failures are not
+    // cached, so a transient DirectWrite error is retried next time.
+    let measured = match MeasureKey::new(text, font.size, font.bold, wrap, FONT_FAMILY) {
+        Some(key) => MEASURES.with(|c| {
+            if let Some(m) = c.borrow().get(&key) {
+                return Some(m);
+            }
+            let m = run()?;
+            c.borrow_mut().insert(key, m.clone());
+            Some(m)
+        }),
+        None => run(),
+    };
+    measured.unwrap_or_else(|| crate::overlay::bubble::estimate_measure(text, font, wrap))
 }
 
 fn measure_dwrite(
@@ -153,19 +249,11 @@ fn measure_dwrite(
     } else {
         1.0
     };
+    let dwrite = dwrite_factory()?;
+    let format = text_format(&dwrite, font_size as f32, bold)?;
+    // SAFETY: COM calls on live objects created on this thread. `units` outlives `layout`
+    // use; `line_metrics` has `lineCount` slots and `actual` is truncated to the filled count.
     unsafe {
-        let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-        let family = wide_null(FONT_FAMILY);
-        let locale = wide_null("");
-        let format = dwrite.CreateTextFormat(
-            PCWSTR(family.as_ptr()),
-            None::<&IDWriteFontCollection>,
-            weight(bold),
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            font_size as f32,
-            PCWSTR(locale.as_ptr()),
-        )?;
         let (text, _) = truncate_text(text, MAX_TEXT_UNITS);
         // 空文字也要量出一行的高度，主体按它留出输入行。
         let probe = if text.is_empty() { " " } else { text };
@@ -232,20 +320,13 @@ pub fn rasterize_weighted(
     argb: u32,
 ) -> Result<(Vec<u8>, u32, u32)> {
     let _apartment = Apartment::join();
+    let dwrite = dwrite_factory()?;
+    let format = text_format(&dwrite, font_size as f32, bold)?;
+    let d2d = d2d_factory()?;
+    // SAFETY: COM/D2D calls on objects created on this thread inside the Apartment guard
+    // (WIC needs it). `text_w` outlives the layout; `buf` is exactly stride*height bytes,
+    // matching the `stride` passed to CopyPixels for a `width`x`height` PBGRA bitmap.
     unsafe {
-        let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-        let family = wide_null(FONT_FAMILY);
-        let locale = wide_null("");
-        let format = dwrite.CreateTextFormat(
-            PCWSTR(family.as_ptr()),
-            None::<&IDWriteFontCollection>,
-            weight(bold),
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            font_size as f32,
-            PCWSTR(locale.as_ptr()),
-        )?;
-
         // 先在布局前截断超长文本：否则 10 MB 粘贴内容会让 DirectWrite 先把
         // 上百万行排完，度量值再大也来不及阻止无界位图。
         let (text, truncated) = truncate_text(text, MAX_TEXT_UNITS);
@@ -286,7 +367,6 @@ pub fn rasterize_weighted(
             WICBitmapCacheOnDemand,
         )?;
 
-        let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         let props = D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
             pixelFormat: D2D1_PIXEL_FORMAT {

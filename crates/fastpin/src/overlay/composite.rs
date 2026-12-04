@@ -1499,7 +1499,7 @@ fn load_watermark_image(wm: &Watermark) -> Option<(Vec<u8>, u32, u32)> {
 }
 
 /// Source-over one premultiplied text raster into the crop at `(x0, y0)`.
-/// Factored out so the outline can be blitted eight times before the fill.
+/// Factored out so the dilated outline layer can go down before the fill.
 fn blit_text_raster(buf: &mut Bgra<'_>, px_data: &[u8], w: u32, h: u32, x0: i32, y0: i32) {
     let stride = (w * 4) as usize;
     for row in 0..h as usize {
@@ -1532,8 +1532,8 @@ fn blit_text_raster(buf: &mut Bgra<'_>, px_data: &[u8], w: u32, h: u32, x0: i32,
 /// preview) and composites the premultiplied result at `bounds`'s origin. The
 /// raster's own size defines the extent -- unlike the old placeholder there is
 /// no `bounds.width` clamp, matching the preview, which does not clip either.
-/// With `outline_width > 0` the glyph is first painted in `outline_color` at
-/// eight integer-pixel neighbours, then the normal fill goes down on top.
+/// With `outline_width > 0` the glyph's coverage is first dilated by a disk of
+/// that radius and painted in `outline_color`, then the normal fill goes on top.
 /// 一段文字的绘制样式（字号、颜色、轮廓）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TextStyle {
@@ -1605,17 +1605,15 @@ fn draw_text_with_raster<F>(
                 if !text_layer_within_budget(ow, oh, outline_px.len()) {
                     crate::perf::log_app("text outline skipped: raster over budget");
                 } else {
-                    for (dx, dy) in [
-                        (r, 0),
-                        (-r, 0),
-                        (0, r),
-                        (0, -r),
-                        (r, r),
-                        (r, -r),
-                        (-r, r),
-                        (-r, -r),
-                    ] {
-                        blit_text_raster(buf, &outline_px, ow, oh, x0 + dx, y0 + dy);
+                    // N2：轮廓 = 字形 alpha 按半径 r 的圆盘膨胀一次、着色后
+                    // 贴一次（原来是同一张栅格在 8 个整像素偏移处贴 8 遍，
+                    // r >= 2 时细笔画之间有缺口，半透明轮廓色在重叠处叠深）。
+                    let (mask, mw, mh) = super::text_outline::dilate_alpha(&outline_px, ow, oh, r);
+                    let layer = super::text_outline::tint(&mask, outline_color);
+                    if text_layer_within_budget(mw, mh, layer.len()) {
+                        blit_text_raster(buf, &layer, mw, mh, x0 - r, y0 - r);
+                    } else {
+                        crate::perf::log_app("text outline skipped: dilated layer over budget");
                     }
                 }
             }
@@ -1962,6 +1960,8 @@ mod tests {
 
     #[test]
     fn annotated_png_differs_from_unmarked_crop() {
+        // SAFETY: FFI only; reserved pointer is None. Joins MTA for this test thread so WIC
+        // works; left unbalanced on purpose (test threads exit), and a failure is harmless.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -1983,6 +1983,8 @@ mod tests {
 
     #[test]
     fn mosaic_export_png_differs_and_cells_are_constant() {
+        // SAFETY: FFI only; reserved pointer is None. Joins MTA for this test thread so WIC
+        // works; left unbalanced on purpose (test threads exit), and a failure is harmless.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -2266,6 +2268,8 @@ mod tests {
     /// of opaque/transparent pixels, not a solid rectangle.
     #[test]
     fn text_export_draws_real_glyphs() {
+        // SAFETY: FFI only; reserved pointer is None. Joins MTA for this test thread so WIC
+        // works; left unbalanced on purpose (test threads exit), and a failure is harmless.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -2298,6 +2302,8 @@ mod tests {
     /// The raster lands at the element's bounds and nowhere else in the crop.
     #[test]
     fn text_annotation_lands_in_the_crop() {
+        // SAFETY: FFI only; reserved pointer is None. Joins MTA for this test thread so WIC
+        // works; left unbalanced on purpose (test threads exit), and a failure is harmless.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -2348,6 +2354,8 @@ mod tests {
 
     #[test]
     fn draw_text_outline_adds_pixels_and_differs_from_plain() {
+        // SAFETY: FFI only; reserved pointer is None. Joins MTA for this test thread so WIC
+        // works; left unbalanced on purpose (test threads exit), and a failure is harmless.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -2766,6 +2774,8 @@ mod tests {
     #[test]
     fn bubble_tail_follows_crop_origin() {
         use crate::overlay::editor::BubbleTail;
+        // SAFETY: FFI only; reserved pointer is None. Joins MTA for this test thread so WIC
+        // works; left unbalanced on purpose (test threads exit), and a failure is harmless.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -3462,6 +3472,8 @@ mod tests {
     /// configured 9-grid corner (bottom-right here), never far away.
     #[test]
     fn watermark_text_burns_pixels_in_the_chosen_corner() {
+        // SAFETY: FFI only; reserved pointer is None. Joins MTA for this test thread so WIC
+        // works; left unbalanced on purpose (test threads exit), and a failure is harmless.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }

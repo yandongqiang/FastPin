@@ -635,6 +635,8 @@ impl HistoryWindowView {
             cx.notify();
             let (tx, rx) = std::sync::mpsc::channel::<String>();
             std::thread::spawn(move || {
+                // SAFETY: CoInitializeEx on a freshly spawned thread with no apartment yet;
+                // the reserved argument is None.
                 unsafe {
                     let _ = windows::Win32::System::Com::CoInitializeEx(
                         None,
@@ -689,6 +691,8 @@ impl HistoryWindowView {
         // 整个窗口。状态在线程回报后更新。
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
+            // SAFETY: CoInitializeEx on a freshly spawned thread with no apartment yet;
+            // the reserved argument is None.
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(
                     None,

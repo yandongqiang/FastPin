@@ -155,6 +155,7 @@ fn wheel_lparam(x: i32, y: i32) -> isize {
 /// turns auto-scroll off with a visible reason instead of keeping a switch
 /// that cannot do anything.
 pub(super) fn post_wheel(hwnd: HWND, axis: Axis, center: POINT, multiplier: i32) -> bool {
+    // SAFETY: IsWindow accepts any HWND value and only reports whether it is live.
     if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
         return false;
     }
@@ -162,6 +163,8 @@ pub(super) fn post_wheel(hwnd: HWND, axis: Axis, center: POINT, multiplier: i32)
     // Low word of wParam is the key state (none), high word the signed delta.
     let wparam = ((delta as u32) << 16) as usize;
     let lparam = LPARAM(wheel_lparam(center.x, center.y));
+    // SAFETY: PostMessageW copies the plain-integer wParam/lParam; no pointers are
+    // passed, and a window that died since IsWindow just makes the post fail.
     unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), lparam).is_ok() }
 }
 

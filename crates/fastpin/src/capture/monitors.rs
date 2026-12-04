@@ -70,6 +70,8 @@ fn union_bounds(monitors: &[(i32, i32, i32, i32)]) -> Option<(i32, i32, i32, i32
 
 pub fn enumerate_monitors() -> Result<Vec<MonitorInfo>> {
     let mut raw: Vec<(HMONITOR, RECT)> = Vec::new();
+    // SAFETY: `enum_proc` casts lparam back to `Vec<(HMONITOR, RECT)>`, which is what
+    // we pass; `raw` outlives the synchronous EnumDisplayMonitors call.
     unsafe {
         let _ = EnumDisplayMonitors(
             None,
@@ -93,21 +95,25 @@ pub fn enumerate_monitors() -> Result<Vec<MonitorInfo>> {
     let mut adapter_i = 0;
     let mut outputs: Vec<EnumeratedOutput> = Vec::new();
     loop {
+        // SAFETY: `factory` is a live IDXGIFactory1; index out of range just errors.
         let adapter: IDXGIAdapter1 = match unsafe { factory.EnumAdapters1(adapter_i) } {
             Ok(a) => a,
             Err(_) => break,
         };
         adapter_i += 1;
+        // SAFETY: `adapter` is the live adapter returned above; GetDesc fills a local.
         let adapter_luid = unsafe { adapter.GetDesc() }
             .ok()
             .map(|d| (d.AdapterLuid.LowPart, d.AdapterLuid.HighPart));
         let mut out_i = 0;
         loop {
+            // SAFETY: `adapter` is live; an out-of-range index returns NOT_FOUND.
             let output = match unsafe { adapter.EnumOutputs(out_i) } {
                 Ok(o) => o,
                 Err(_) => break,
             };
             out_i += 1;
+            // SAFETY: `output` is the live output just returned by EnumOutputs.
             let desc = unsafe { output.GetDesc()? };
             let hdr = output_is_hdr(&output).unwrap_or(false);
             outputs.push(EnumeratedOutput {
@@ -171,6 +177,7 @@ pub fn enumerate_monitors() -> Result<Vec<MonitorInfo>> {
 
 fn output_is_hdr(output: &IDXGIOutput) -> Result<bool> {
     let output6: IDXGIOutput6 = output.cast()?;
+    // SAFETY: `output6` is a live interface from a successful `cast()`.
     let desc: DXGI_OUTPUT_DESC1 = unsafe { output6.GetDesc1()? };
     Ok(is_hdr_color_space(desc.ColorSpace.0))
 }
@@ -184,6 +191,8 @@ fn device_name(handle: HMONITOR) -> Option<String> {
         },
         ..Default::default()
     };
+    // SAFETY: `info` is a MONITORINFOEXW with cbSize set to its own size, so the OS may
+    // fill the extended `szDevice` field through the MONITORINFO pointer.
     let ok = unsafe { GetMonitorInfoW(handle, &mut info as *mut _ as *mut MONITORINFO) };
     if !ok.as_bool() {
         return None;
@@ -200,6 +209,9 @@ fn wide_to_string(buf: &[u16]) -> String {
 /// the whole desktop is wrong once one monitor is HDR and another is not.
 fn sdr_white_by_device() -> Vec<(String, f32)> {
     let mut out = Vec::new();
+    // SAFETY: the path/mode buffers are sized from GetDisplayConfigBufferSizes and only
+    // the first `path_count` entries (updated by QueryDisplayConfig) are read; each
+    // device-info header carries the size of the struct it heads.
     unsafe {
         let mut path_count = 0u32;
         let mut mode_count = 0u32;
@@ -256,12 +268,21 @@ fn sdr_white_by_device() -> Vec<(String, f32)> {
     out
 }
 
+/// EnumDisplayMonitors callback for `enumerate_monitors`.
+///
+/// # Safety
+///
+/// Only called by the OS during the synchronous EnumDisplayMonitors call in
+/// `enumerate_monitors`: `lparam` must point to the live, exclusively borrowed
+/// `Vec<(HMONITOR, RECT)>` passed there, and `lprect` is null or a valid RECT.
 unsafe extern "system" fn enum_proc(
     monitor: HMONITOR,
     _hdc: HDC,
     lprect: *mut RECT,
     lparam: LPARAM,
 ) -> BOOL {
+    // SAFETY: per the contract above, lparam is our live `Vec` (nothing else touches it
+    // during the enumeration) and `lprect` is null-checked before it is read.
     unsafe {
         let list = &mut *(lparam.0 as *mut Vec<(HMONITOR, RECT)>);
         if !lprect.is_null() {
@@ -272,6 +293,8 @@ unsafe extern "system" fn enum_proc(
 }
 
 pub fn foreground_covers_monitor(mon: &MonitorInfo) -> bool {
+    // SAFETY: GetForegroundWindow has no arguments; its HWND is null-checked and
+    // GetWindowRect only writes the local `rc` (a stale HWND just fails).
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.0.is_null() {
@@ -294,6 +317,7 @@ pub fn foreground_covers_monitor(mon: &MonitorInfo) -> bool {
 /// 全屏独占都会置位，所以只能作辅助信号：是否作用于某块屏由
 /// `crate::exclusive::is_exclusive_fullscreen` 结合该屏的前台覆盖情况决定。
 pub fn query_d3d_fullscreen_notification() -> bool {
+    // SAFETY: FFI query with no pointer arguments.
     unsafe {
         SHQueryUserNotificationState()
             .ok()
@@ -309,6 +333,7 @@ pub fn query_monitor_exclusive(mon: &MonitorInfo) -> bool {
     let attached = mon
         .output
         .as_ref()
+        // SAFETY: `o` is a live IDXGIOutput owned by `mon`; GetDesc fills a local.
         .and_then(|o| unsafe { o.GetDesc().ok() })
         .map(|d| d.AttachedToDesktop.as_bool())
         .unwrap_or(true);
@@ -316,6 +341,8 @@ pub fn query_monitor_exclusive(mon: &MonitorInfo) -> bool {
 }
 
 pub fn monitor_from_foreground(monitors: &[MonitorInfo]) -> Option<usize> {
+    // SAFETY: GetForegroundWindow has no arguments; its HWND is null-checked and
+    // GetWindowRect only writes the local `rc` (a stale HWND just fails).
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.0.is_null() {

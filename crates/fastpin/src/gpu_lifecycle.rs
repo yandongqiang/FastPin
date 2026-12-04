@@ -362,6 +362,7 @@ pub fn note_failed_device_operation(
 pub fn device_removed_reason(
     device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
 ) -> Option<DeviceLostKind> {
+    // SAFETY: GetDeviceRemovedReason takes no pointer args on a live device ref.
     match unsafe { device.GetDeviceRemovedReason() } {
         Ok(()) => None,
         Err(e) => Some(DeviceLostKind::from_hresult(e.code())),

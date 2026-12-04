@@ -50,6 +50,9 @@ pub fn present_freeze_from_texture(
     let width = width.max(1);
     let height = height.max(1);
     let swap = reuse_or_create_swapchain(device, width, height, generation)?;
+    // SAFETY: `device`, `context` and `swap` are live COM references for this call;
+    // `buf` is re-acquired and dropped inside the block. Assumes the caller is on
+    // the UI thread that owns the immediate context (it is not thread-safe).
     unsafe {
         // Re-acquire the write buffer for every write: after `Present` slot 0 is
         // a different back buffer, and it must never be the DComp-owned one.
@@ -92,6 +95,9 @@ fn reuse_or_create_swapchain(
             if *w == width && *h == height {
                 return Ok(swap.clone());
             }
+            // SAFETY: `swap` is the cached chain, used under the FREEZE_SWAP lock; no back
+            // buffer reference is held (present drops `buf` each time), as ResizeBuffers
+            // requires.
             unsafe {
                 let resize = swap.ResizeBuffers(
                     FREEZE_BUFFERS,
@@ -121,16 +127,25 @@ fn reuse_or_create_swapchain(
     // A chain from an older device cannot be resized onto the new one, and a
     // failed resize leaves it unusable; let it drop and create a fresh chain.
     *slot = None;
+    // SAFETY: The only requirement is a live device, which `&ID3D11Device` guarantees.
     let swap = unsafe { create_composition_swapchain(device, width, height)? };
     *slot = Some((swap.clone(), width, height, generation));
     Ok(swap)
 }
 
+/// Creates a composition swap chain for the freeze visual.
+///
+/// # Safety
+///
+/// No contract beyond a live `device` (guaranteed by the reference); the body is
+/// plain DXGI FFI, so this could be a safe fn.
 unsafe fn create_composition_swapchain(
     device: &ID3D11Device,
     width: u32,
     height: u32,
 ) -> Result<IDXGISwapChain1> {
+    // SAFETY: `device` is a live reference; each interface hop is checked with `?`,
+    // and `desc` is fully initialised.
     unsafe {
         let dxgi_device: IDXGIDevice = device.cast()?;
         let adapter = dxgi_device.GetAdapter()?;

@@ -375,6 +375,9 @@ pub fn capture_for_action(
             // 第一块 HDR 屏的 sdr_white_nits，多 HDR 屏白点不同时颜色会错。
             gpu.white_lift_into(ctx, tex, &composite, dst_x, dst_y, *piece_white)?;
         } else {
+            // SAFETY: `composite` and `tex` are live textures on the same device and format.
+            // Assumes the piece fits at (dst_x, dst_y): its size is not checked against the
+            // composite, and D3D11 treats an out-of-bounds destination as an invalid call.
             unsafe {
                 ctx.CopySubresourceRegion(&composite, 0, dst_x, dst_y, 0, tex, 0, None);
             }
@@ -442,24 +445,4 @@ pub fn crop_sdr_bgra(
     }
     let _restore = d3d::RestoreGpu::new(ctx);
     cap.gpu.read_bgra_region(ctx, &cap.sdr_display, x, y, w, h)
-}
-
-/// Fresh crop from a live session: tonemap/copy the frame to BGRA8 then read
-/// the region back. Mirrors `capture_for_action` + `crop_sdr_bgra`'s pipeline
-/// but for a single already-owned frame texture instead of a full desktop
-/// composite.
-#[allow(clippy::too_many_arguments)]
-pub fn crop_live_frame(
-    gpu: &Gpu,
-    ctx: &ID3D11DeviceContext,
-    frame: &ID3D11Texture2D,
-    sdr_white_nits: f32,
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-) -> Result<(Vec<u8>, u32, u32, u32)> {
-    let _restore = d3d::RestoreGpu::new(ctx);
-    let display = gpu.to_sdr_bgra(ctx, frame, sdr_white_nits)?;
-    gpu.read_bgra_region(ctx, &display, x, y, w, h)
 }

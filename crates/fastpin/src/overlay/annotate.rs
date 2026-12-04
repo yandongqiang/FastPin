@@ -731,7 +731,7 @@ pub fn prop_cells(tool: Tool, frame: TextFrame) -> Vec<toolbar::PropCell> {
         cells.extend(TextFrame::TEXT.map(|f| Btn(f.id())));
     } else if tool == Tool::SpeechBubble {
         // 对话气泡：描边/填充/线宽/线型 + 四种主体（矩形/椭圆/菱形/思考），尾巴可拖、可加、可删。
-        // 只影响之后新建的气泡，已有气泡的形状不变。
+        // 主体选择作用于选中的气泡，同时是之后新建气泡的默认值；未选中的已有气泡不变。
         cells.push(Btn(toolbar::PROP_TEXT_STYLE));
         cells.push(Btn(toolbar::PROP_STROKE));
         cells.push(Btn(toolbar::PROP_FILL));

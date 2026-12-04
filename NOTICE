@@ -67,7 +67,7 @@ scroll stepping, adaptive capture cadence and other modules:
 === 第三方组件 / Third-party components ===
 
 本项目分发包含以下第三方组件，按其各自许可证提供；Apache License 2.0 全文见
-随分发包附带的 LICENSE-APACHE（源自 third_party/gpui/LICENSE-APACHE）。
+随分发包附带的 LICENSE-APACHE（源自 third_party/gpui-pre/LICENSE-APACHE）。
 
 - GPUI (https://github.com/zed-industries/zed) — Zed 编辑器的 GPU 加速 UI 框架，Apache-2.0。
 - ONNX Runtime (https://github.com/microsoft/onnxruntime) — MIT。

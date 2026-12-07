@@ -327,6 +327,33 @@ pub fn open_folder(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Opens an https URL in the default browser (only fixed, hard-coded URLs are
+/// passed here; anything else is refused).
+pub fn open_url(url: &str) -> Result<()> {
+    if !url.starts_with("https://") {
+        return Err(Error::new(format!("拒绝打开非 https 链接：{url}")));
+    }
+    let verb = wide("open");
+    let target = wide(url);
+    // SAFETY: FFI only. All string arguments are NUL-terminated locals that outlive
+    // the call; a null HWND and null dir are allowed by ShellExecuteW.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecuteW returns a fake HINSTANCE; <= 32 is the error range.
+    if result.0 as usize <= 32 {
+        return Err(Error::new(format!("无法打开 {url}")));
+    }
+    Ok(())
+}
+
 /// Deletes the files in the log folder, keeping the folder itself. Returns how
 /// many went away so the page can say something more useful than "done".
 pub fn clear_logs() -> Result<usize> {

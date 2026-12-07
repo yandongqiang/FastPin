@@ -27,7 +27,10 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use crate::error::{Error, Result};
 // 下载进度与流式写入由 `net` 统一实现，更新包下载复用这套上限与写入器。
 pub use crate::net::DownloadProgress;
-use crate::net::{content_length_within_limit, stream_body_to_file, MAX_DOWNLOAD_BYTES};
+use crate::net::{
+    content_length_within_limit, is_redirect, resolve_redirect_with, stream_body_to_file,
+    strict_host, MAX_DOWNLOAD_BYTES,
+};
 
 /// `owner/repo` of the GitHub project that publishes releases.
 const GITHUB_REPO: &str = "yandongqiang/FastPin";
@@ -724,67 +727,10 @@ fn authenticode_status(path: &Path) -> SignatureCheck {
     classify_trust_status(status)
 }
 
-fn is_redirect(status: u32) -> bool {
-    matches!(status, 301 | 302 | 303 | 307 | 308)
-}
-
 /// Resolve a `Location` header. Only HTTPS is allowed, and the host must be
 /// GitHub or its asset CDN, so a redirect cannot downgrade or exfiltrate.
 fn resolve_redirect(base: &str, location: &str) -> Option<String> {
     resolve_redirect_with(base, location, trusted_asset_authority)
-}
-
-/// `resolve_redirect` with the allowlist as a parameter. Absolute targets
-/// must pass `trusted`; a path-only target keeps the (already checked) host
-/// of `base`.
-fn resolve_redirect_with(base: &str, location: &str, trusted: fn(&str) -> bool) -> Option<String> {
-    let loc = location.trim();
-    if loc.is_empty() {
-        return None;
-    }
-    if let Some(rest) = loc.strip_prefix("https://") {
-        return trusted(rest).then(|| loc.to_string());
-    }
-    if loc.starts_with("http://") {
-        return None;
-    }
-    // `//host/...` is scheme-relative (another host), not a path.
-    if loc.starts_with("//") {
-        return None;
-    }
-    if let Some(path) = loc.strip_prefix('/') {
-        let host = base
-            .strip_prefix("https://")
-            .and_then(|rest| rest.split(['/', '?', '#']).next())
-            .filter(|host| trusted(host));
-        return host.map(|host| format!("https://{host}/{path}"));
-    }
-    None
-}
-
-/// Host part of `authority[/path...]`, or `None` when the authority could be
-/// read differently by WinHTTP than by us: userinfo (`@`), backslashes and
-/// anything else outside `[a-z0-9.-]` plus an optional numeric port.
-fn strict_host(authority_and_path: &str) -> Option<&str> {
-    let authority = authority_and_path
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (authority, None),
-    };
-    if host.is_empty()
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
-    {
-        return None;
-    }
-    if port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
-        return None;
-    }
-    Some(host)
 }
 
 fn trusted_asset_authority(authority_and_path: &str) -> bool {

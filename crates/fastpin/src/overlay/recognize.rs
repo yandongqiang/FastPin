@@ -271,6 +271,22 @@ impl OverlayView {
         // 同 OCR：先记下序号，回执过期就不写面板。
         let gen = self.recog.result_seq;
         let task = cx.background_spawn(async move {
+            // 本地翻译只吃文字：先 OCR（本地模型，或用户自己选的云端 OCR），
+            // 识别失败或没文字就直接报错，不把截图交给云端视觉翻译兜底。
+            if crate::translate::uses_local_translation() {
+                let cloud_ocr =
+                    crate::config::get().ocr.provider == crate::config::RecognitionProvider::Cloud;
+                if !cloud_ocr && !crate::ocr::models_available() {
+                    return Err(crate::error::Error::new(
+                        crate::translate::LOCAL_NEEDS_CLOUD,
+                    ));
+                }
+                let source = crate::ocr::recognize(&px, w, h, stride)?;
+                if source.trim().is_empty() {
+                    return Err(crate::error::Error::new("选区内没有识别到文字"));
+                }
+                return crate::translate::translate(&source);
+            }
             if crate::ocr::models_available() {
                 if let Ok(source) = crate::ocr::recognize(&px, w, h, stride) {
                     if !source.trim().is_empty() {

@@ -344,6 +344,172 @@ impl SettingsView {
                 "当前生效目录：{}；需要检测、识别与字典三个模型文件同时存在且非空，取字与翻译才可用。",
                 engine.dir
             )))
+            .child(widgets::rows(vec![
+                self.local_mt_row(cx),
+                self.local_mt_direction_row(cx),
+            ]))
+            .child(widgets::hint(
+                "在 设置 → 云服务 把翻译引擎选为「本地」后生效：译文在本机生成，原文不会发到网络。首次使用需下载约 214 MB（翻译引擎 llama.cpp 26 MB + 模型 188 MB），保存在 %LOCALAPPDATA%\\FastPin，卸载时一并删除。轻量模型只做中英互译，质量低于云端大模型。",
+            ))
+    }
+
+    /// 「本地翻译模型」行：状态点 + 文字 + 下载 / 取消 / 刷新。
+    fn local_mt_row(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let profile = crate::local_mt::current_profile();
+        let state = crate::local_mt::status(profile);
+        let dot = match &state {
+            crate::local_mt::InstallState::Installed => theme::success(),
+            crate::local_mt::InstallState::Error(_) => theme::danger(),
+            crate::local_mt::InstallState::MissingCrt(_) => theme::danger(),
+            _ => theme::secondary_fg(),
+        };
+        let busy = matches!(
+            state,
+            crate::local_mt::InstallState::Downloading { .. }
+                | crate::local_mt::InstallState::Verifying
+        );
+        let button = if busy {
+            widgets::button("local-mt-cancel", "取消").on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    crate::local_mt::cancel_install();
+                    cx.notify();
+                }),
+            )
+        } else if matches!(state, crate::local_mt::InstallState::MissingCrt(_)) {
+            // 只在浏览器里打开微软官方下载链接，由用户自己运行安装；装好后设置页
+            // 下次重绘就会重新检测（检测结果只缓存 2 秒）。
+            widgets::primary_button("local-mt-crt", "获取运行库").on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    if let Err(e) =
+                        crate::settings::system::open_url(crate::local_mt::crt::REDIST_URL)
+                    {
+                        crate::perf::log_app(&format!("local_mt: open redist url: {e}"));
+                    }
+                    crate::local_mt::clear_error();
+                    cx.notify();
+                }),
+            )
+        } else if state == crate::local_mt::InstallState::Installed {
+            widgets::button("local-mt-refresh", "刷新").on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    crate::local_mt::clear_error();
+                    cx.notify();
+                }),
+            )
+        } else {
+            let label = if matches!(state, crate::local_mt::InstallState::Error(_)) {
+                "重试"
+            } else {
+                "下载"
+            };
+            widgets::primary_button("local-mt-download", label).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    crate::local_mt::clear_error();
+                    crate::local_mt::start_install(crate::local_mt::current_profile());
+                    this.start_local_mt_poll(cx);
+                    cx.notify();
+                }),
+            )
+        };
+        let label: SharedString = state.label().into();
+        widgets::row("本地翻译模型", profile.label).child(widgets::control(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .max_w(px(360.))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(7.))
+                        .h(px(7.))
+                        .rounded(theme::radius_full())
+                        .bg(dot),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .text_size(px(12.))
+                        .text_color(theme::secondary_fg())
+                        .child(label),
+                )
+                .child(button),
+        ))
+    }
+
+    /// 「本地翻译方向」下拉：自动 / 译成中文 / 译成英文。
+    fn local_mt_direction_row(&self, cx: &mut Context<Self>) -> gpui::Div {
+        const OPTIONS: [(&str, &str); 3] = [
+            ("auto", "自动（中⇄英）"),
+            ("zh-CN", "总是译成简体中文"),
+            ("en", "总是译成英文"),
+        ];
+        let current = self.settings.translation.local.direction.clone();
+        let current_label = OPTIONS
+            .iter()
+            .find(|(k, _)| *k == current)
+            .map_or(OPTIONS[0].1, |(_, l)| *l);
+        let rows = OPTIONS
+            .iter()
+            .map(|&(key, label)| {
+                widgets::select_option(
+                    SharedString::from(format!("local-mt-dir-{key}")),
+                    label,
+                    current_label == label,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_select = None;
+                        if this.settings.translation.local.direction != key {
+                            this.settings.translation.local.direction = key.to_string();
+                            this.persist(cx);
+                        }
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect();
+        self.select_row(
+            cx,
+            SelectId::LocalMtDirection,
+            "本地翻译方向",
+            "自动：中文译成英文、英文译成简体中文。日文、韩文等会提示不支持，不会改用云端。",
+            current_label.into(),
+            rows,
+        )
+    }
+
+    /// 下载进行中时每 300 ms 重绘一次本页；下载结束或离开本页就停。
+    pub(super) fn start_local_mt_poll(&mut self, cx: &mut Context<Self>) {
+        if self.local_mt_poll || !crate::local_mt::installing() {
+            return;
+        }
+        self.local_mt_poll = true;
+        cx.spawn(async move |this, cx: &mut AsyncApp| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let keep = this
+                .update(cx, |this, cx| {
+                    cx.notify();
+                    let keep = this.page == Page::Resources && crate::local_mt::installing();
+                    if !keep {
+                        this.local_mt_poll = false;
+                    }
+                    keep
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
     }
 
     pub(super) fn page_data(&self, cx: &mut Context<Self>) -> impl IntoElement {

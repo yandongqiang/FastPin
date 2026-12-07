@@ -38,6 +38,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Streaming SHA-256 of downloaded installers against the release's SHA256SUMS.
 sha2 = "0.10"
+# 本地翻译：解出 llama.cpp 运行时 zip 里需要的几个文件（两者已被 image 等间接
+# 依赖，Cargo.lock 不新增包）。
+flate2 = "1"
+crc32fast = "1"
 windows-numerics = "0.2"
 chrono = "0.4"
 # The `#[implement]` macro emits `::windows_core::` paths, so the crate must be
@@ -69,6 +73,7 @@ windows = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_JobObjects",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",

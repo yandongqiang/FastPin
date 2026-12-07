@@ -803,6 +803,9 @@ fn run_tray() -> Result<()> {
         unregister_fallback_hotkeys(hwnd);
     }
     uninstall_ll_hook();
+    // 本地翻译的 llama-server 子进程：正常退出时主动结束；崩溃 / 被杀时由
+    // KILL_ON_JOB_CLOSE 的 Job 对象兜底。
+    crate::local_mt::shutdown();
 
     // 应用退出：拖出文件的账本只清记录、不删文件（接收方可能还在读，
     // 留下来的临时文件由 OS 清理）。不清会让残留记录一直占着预算。

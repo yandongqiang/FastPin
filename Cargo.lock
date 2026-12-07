@@ -1767,6 +1767,8 @@ dependencies = [
  "arc-swap",
  "base64 0.22.1",
  "chrono",
+ "crc32fast",
+ "flate2",
  "gpui-component",
  "gpui-kit",
  "image",

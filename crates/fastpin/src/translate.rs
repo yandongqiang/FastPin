@@ -108,16 +108,25 @@ pub fn resolve_cloud_api(api_id: &str) -> Result<CloudApiConfig> {
     })
 }
 
-/// Resolve the API selected for translation. Selecting the local option for
-/// translation is a placeholder: it is deliberately not implemented yet.
+/// Resolve the cloud API selected for translation. With the local provider
+/// selected there is no cloud API to use: the text paths go to `local_mt`
+/// instead, and anything that would need the cloud (image translation) is
+/// refused here so local mode never uploads a screenshot silently.
 pub fn translation_api() -> Result<CloudApiConfig> {
     let t = &config::get().translation;
     if t.provider == config::RecognitionProvider::Local {
-        return Err(Error::new(
-            "本地翻译暂未实现：请在 设置 → 云服务 中选择云端 API。",
-        ));
+        return Err(Error::new(LOCAL_NEEDS_CLOUD));
     }
     resolve_cloud_api(&t.api_id)
+}
+
+/// 本地翻译模式下遇到只有云端能做的事（整图视觉翻译）时的提示。
+pub const LOCAL_NEEDS_CLOUD: &str =
+    "当前使用本地翻译：本地模型只能翻译文字，需要先安装本地 OCR 模型（设置 → 文本识别），或在 设置 → 云服务 中改用云端 API。";
+
+/// Whether translation runs on the local model (设置 → 云服务 → 翻译引擎).
+pub fn uses_local_translation() -> bool {
+    config::get().translation.provider == config::RecognitionProvider::Local
 }
 
 /// Resolve the cloud API used by on-demand recognition features (table, LaTeX,
@@ -136,20 +145,33 @@ pub fn recognition_api() -> Result<CloudApiConfig> {
 
 /// Blocking. Call it off the UI thread.
 pub fn translate(text: &str) -> Result<String> {
-    translate_with_hint(text, "")
+    translate_with_hint(text, "", crate::local_mt::Kind::Plain)
 }
 
 /// 按 Markdown 原文的结构翻译，保留语法。Blocking，须在后台线程调用。
 pub fn translate_markdown(text: &str) -> Result<String> {
-    translate_with_hint(text, MARKDOWN_TRANSLATION_HINT)
+    translate_with_hint(
+        text,
+        MARKDOWN_TRANSLATION_HINT,
+        crate::local_mt::Kind::Markdown,
+    )
 }
 
 /// 按 HTML 表格结构翻译，保留合并单元格。Blocking，须在后台线程调用。
 pub fn translate_html_table(text: &str) -> Result<String> {
-    translate_with_hint(text, HTML_TABLE_TRANSLATION_HINT)
+    translate_with_hint(
+        text,
+        HTML_TABLE_TRANSLATION_HINT,
+        crate::local_mt::Kind::HtmlTable,
+    )
 }
 
-fn translate_with_hint(text: &str, hint: &str) -> Result<String> {
+/// 本地模式走 `local_mt`（llama-server 子进程）；它的错误原样返回，
+/// 绝不悄悄改走云端。`hint` 只对云端提示词有意义，本地按 `kind` 切块。
+fn translate_with_hint(text: &str, hint: &str, kind: crate::local_mt::Kind) -> Result<String> {
+    if uses_local_translation() {
+        return crate::local_mt::translate(text, kind).map_err(Error::new);
+    }
     let cfg = translation_api()?;
     let system = system_prompt(&cfg.prompt, &cfg.target_language);
     let system = if hint.is_empty() {

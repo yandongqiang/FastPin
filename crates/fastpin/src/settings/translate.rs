@@ -392,7 +392,7 @@ impl SettingsView {
     /// 合并的「识别引擎」下拉：第一项为本地，其余每一项是一条已保存的云端
     /// API；选中本地即 `provider=Local`，选中 API 即 `provider=Cloud` + id。
     #[allow(clippy::too_many_arguments)]
-    fn api_engine_row(
+    pub(super) fn api_engine_row(
         &self,
         cx: &mut Context<Self>,
         which: SelectId,
@@ -446,7 +446,7 @@ impl SettingsView {
 
     /// OCR 识别引擎合并下拉：`local` 选本地识别，其余为某条已保存 API 的 id
     /// （选中即云端识别 + 该 API）。
-    fn set_ocr_engine(&mut self, key: &str, cx: &mut Context<Self>) {
+    pub(super) fn set_ocr_engine(&mut self, key: &str, cx: &mut Context<Self>) {
         self.open_select = None;
         let ocr = &mut self.settings.ocr;
         if key == ENGINE_LOCAL_KEY {
@@ -537,19 +537,6 @@ impl SettingsView {
                 )
             });
 
-        // OCR 识别引擎与使用的 API 合并成一个下拉：本地识别，或某条已保存的
-        // 云端 API（把图片发给多模态模型）。
-        let ocr_provider = self.api_engine_row(
-            cx,
-            SelectId::OcrProvider,
-            "OCR 识别引擎",
-            "本地识别使用内置模型；选择某条已保存的 API 则云端识别，把图片发给多模态模型。",
-            self.settings.ocr.provider,
-            &self.settings.ocr.api_id,
-            "本地识别",
-            Self::set_ocr_engine,
-        );
-
         // 翻译识别引擎与翻译使用的 API 合并成一个下拉：本地（占位，暂未
         // 实现），或某条已保存的云端 API。
         let translation_provider = self.api_engine_row(
@@ -605,7 +592,7 @@ impl SettingsView {
             api_options,
         );
 
-        let mut rows: Vec<gpui::Div> = vec![ocr_provider, translation_provider, api_list];
+        let mut rows: Vec<gpui::Div> = vec![translation_provider, api_list];
 
         // 新增 API / 选中一条记录后跳出 API 名称、接口地址、API Key、模型名称
         // 等子选项；保存生成或更新一条 API 记录。
@@ -613,7 +600,7 @@ impl SettingsView {
             rows.push(
                 widgets::stack(
                     "API 名称",
-                    "这条记录的名称，用于上面两个识别引擎下拉中区分；保存后生成一条记录。",
+                    "这条记录的名称，用于翻译识别引擎与「文本识别 → OCR 识别引擎」下拉中区分；保存后生成一条记录。",
                 )
                 .child(self.translate.api_name.clone()),
             );
@@ -723,7 +710,7 @@ impl SettingsView {
             .flex_col()
             .child(widgets::rows(rows))
             .child(widgets::hint(
-                "可保存多条 API；OCR 识别引擎与翻译识别引擎各自在「本地」和某条 API 之间选择。云端 OCR 会用多模态模型读图；表格识别复用所选 API；翻译的「本地识别」暂未实现，请先选云端 API。",
+                "可保存多条 API；翻译识别引擎在这里选择，OCR 识别引擎在「文本识别」页选择，两者各自在「本地」和某条 API 之间选。云端 OCR 会用多模态模型读图；表格识别复用所选 API；翻译的「本地识别」暂未实现，请先选云端 API。",
             ))
     }
 }

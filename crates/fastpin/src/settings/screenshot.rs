@@ -1,6 +1,6 @@
-//! 截屏页：开关、工具栏自定义、线宽/马赛克/自动滚动选项、记录来源，以及页面渲染。从 settings/mod.rs 原样搬出（S6）。
+//! 截屏页：开关、工具栏自定义、自动滚动选项、记录来源，以及页面渲染。从 settings/mod.rs 原样搬出（S6）；
+//! 标注默认值（颜色 / 线宽 / 马赛克 / 文字样式）已拆到 `annotation.rs` 的「标注」页。
 
-use super::text_style::TextStyleState;
 use super::*;
 
 /// Screenshot page state: selection-border inputs and the toolbar customise panel.
@@ -10,8 +10,6 @@ pub(super) struct ScreenshotState {
     pub(super) selection_border_color: Entity<TextInput>,
     /// 「自定义工具栏」按钮是否展开下方的勾选面板。
     pub(super) customize_panel_open: bool,
-    /// 「文字样式」分组的输入框。
-    pub(super) text: TextStyleState,
 }
 
 impl ScreenshotState {
@@ -54,13 +52,10 @@ impl ScreenshotState {
                 }
             });
 
-        let text = TextStyleState::new(settings, cx, subscriptions);
-
         Self {
             selection_border_width,
             selection_border_color,
             customize_panel_open: false,
-            text,
         }
     }
 }
@@ -82,21 +77,6 @@ const RECORD_HISTORY_SOURCES: [(&str, &str); 3] = [
     ("region", "普通截屏"),
     ("copyOnly", "快速截屏"),
     ("fullscreen", "截取全屏"),
-];
-
-/// (label, value) presets for the annotation dropdowns.
-const STROKE_WIDTHS: [(&str, f64); 4] = [
-    ("细 2 px", 2.0),
-    ("中 4 px", 4.0),
-    ("粗 6 px", 6.0),
-    ("特粗 8 px", 8.0),
-];
-
-const MOSAIC_BLOCKS: [(&str, i32); 4] = [
-    ("小 8 px", 8),
-    ("中 16 px", 16),
-    ("大 24 px", 24),
-    ("特大 32 px", 32),
 ];
 
 /// (label, milliseconds) presets for the long-capture auto-scroll beat. Values
@@ -204,101 +184,6 @@ impl SettingsView {
             }
             grid.push(div().flex().flex_row().gap(px(4.)).children(cells));
         }
-
-        let ann = &self.settings.screenshot.annotation;
-        let current_argb = ann.stroke_argb();
-        let swatches = theme::SWATCHES.map(|(hex, rgb24)| {
-            let selected = current_argb == 0xFF00_0000 | rgb24;
-            div()
-                .id(SharedString::from(format!("swatch-{hex}")))
-                .flex_none()
-                .w(px(22.))
-                .h(px(22.))
-                .rounded_full()
-                .bg(gpui::rgb(rgb24))
-                .border_2()
-                .border_color(if selected {
-                    widgets::accent()
-                } else {
-                    theme::border()
-                })
-                .cursor(CursorStyle::PointingHand)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        if this.settings.screenshot.annotation.stroke_color != hex {
-                            this.settings.screenshot.annotation.stroke_color = hex.into();
-                            this.persist(cx);
-                        }
-                    }),
-                )
-        });
-
-        let stored_w = ann.stroke_width;
-        let width_label: SharedString = STROKE_WIDTHS
-            .iter()
-            .find(|(_, v)| (*v - stored_w).abs() < f64::EPSILON)
-            .map(|(label, _)| label.to_string().into())
-            .unwrap_or_else(|| format!("{stored_w:.0} px").into());
-        let width_rows = STROKE_WIDTHS
-            .map(|(label, v)| {
-                widgets::select_option(
-                    SharedString::from(format!("width-{v}")),
-                    label,
-                    (v - stored_w).abs() < f64::EPSILON,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.settings.screenshot.annotation.stroke_width = v;
-                        this.open_select = None;
-                        this.persist(cx);
-                    }),
-                )
-            })
-            .into_iter()
-            .collect();
-        let width = self.select_row(
-            cx,
-            SelectId::StrokeWidth,
-            "线条粗细",
-            "画笔、形状和箭头的描边宽度。",
-            width_label,
-            width_rows,
-        );
-
-        let stored_b = ann.mosaic_block;
-        let mosaic_label: SharedString = MOSAIC_BLOCKS
-            .iter()
-            .find(|(_, v)| *v == stored_b)
-            .map(|(label, _)| label.to_string().into())
-            .unwrap_or_else(|| format!("{stored_b} px").into());
-        let mosaic_rows = MOSAIC_BLOCKS
-            .map(|(label, v)| {
-                widgets::select_option(
-                    SharedString::from(format!("mosaic-{v}")),
-                    label,
-                    v == stored_b,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.settings.screenshot.annotation.mosaic_block = v;
-                        this.open_select = None;
-                        this.persist(cx);
-                    }),
-                )
-            })
-            .into_iter()
-            .collect();
-        let mosaic = self.select_row(
-            cx,
-            SelectId::MosaicBlock,
-            "马赛克大小",
-            "马赛克涂抹的格子边长，单位是图像像素。",
-            mosaic_label,
-            mosaic_rows,
-        );
 
         use crate::config::{
             CaptureMode, ClickAction, ClickOutside, LongCaptureAutoStart, PanelPosition,
@@ -678,11 +563,6 @@ impl SettingsView {
                 border_width,
                 border_color_row,
                 record_history,
-                widgets::row("默认颜色", "新画笔、形状和文字标注的颜色。").child(widgets::control(
-                    div().flex().flex_row().gap(px(8.)).children(swatches),
-                )),
-                width,
-                mosaic,
                 self.scroll_interval_row(cx),
                 self.scroll_notches_row(cx),
                 customize,
@@ -692,10 +572,8 @@ impl SettingsView {
                 show_info_bar,
                 show_shortcut_hints,
             ]))
-            .child(widgets::group_header("文字样式"))
-            .child(widgets::rows(self.text_style_rows(cx)))
             .child(widgets::hint(
-                "工具栏与标注默认值在下一次截图时生效；文字样式在下一次截图或贴图编辑时生效，编辑器里改过的样式也会记到这里；自动滚动的间隔与步长在下一次长截图时生效。",
+                "工具栏设置在下一次截图时生效；自动滚动的间隔与步长在下一次长截图时生效。标注的默认颜色、线宽与文字样式在「标注」页。",
             ))
     }
 

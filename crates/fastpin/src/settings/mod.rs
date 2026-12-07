@@ -7,6 +7,7 @@
 //! the rest say so in a disabled row instead of offering dead switches.
 
 mod about;
+mod annotation;
 mod chrome;
 mod general;
 mod history;
@@ -41,6 +42,7 @@ use crate::history::{HistoryRecord, HistoryStore};
 use crate::hotkey::{self, Hotkey, HotkeyAction, HotkeyBindings};
 use crate::overlay::{theme, toolbar};
 use about::UpdateState;
+use annotation::AnnotationState;
 use chrome::{DROPDOWN_TOP, INLINE_FIELD_W};
 use general::{DataState, LANGUAGES};
 use history::HistoryState;
@@ -185,7 +187,7 @@ enum SelectId {
     ToolbarPosition,
     PanelPosition,
     SelectionBorderStyle,
-    // 截屏页「文字样式」分组的下拉。
+    // 标注页「文字样式」分组的下拉。
     TextAlign,
     TextFrame,
     BubbleBody,
@@ -245,6 +247,8 @@ pub struct SettingsView {
     pin_page: PinPageState,
     /// Screenshot page: border inputs, customise panel.
     screenshot: ScreenshotState,
+    /// Annotation page: text-style inputs.
+    annotation: AnnotationState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -258,12 +262,18 @@ impl SettingsView {
         let search = cx.new(|cx| TextInput::new(cx, "", "搜索所有配置…", false).flat());
         let pin_page = PinPageState::new(&settings, cx, &mut subscriptions);
         let screenshot = ScreenshotState::new(&settings, cx, &mut subscriptions);
+        let annotation = AnnotationState::new(&settings, cx, &mut subscriptions);
 
         // Search only filters what is drawn; nothing is written.
         subscriptions.push(cx.observe(&search, |this, _, cx| {
             this.confirm_reset_all = false;
             cx.notify();
         }));
+        // 标题栏搜索框的外框画在本视图里（输入框本身是 flat），聚焦状态变化时
+        // 要重绘本视图，边框才能在强调色和普通边框之间切换。
+        let search_focus = search.read(cx).focus_handle(cx);
+        subscriptions.push(cx.on_focus(&search_focus, window, |_, _, cx| cx.notify()));
+        subscriptions.push(cx.on_blur(&search_focus, window, |_, _, cx| cx.notify()));
 
         Self {
             page: Page::General,
@@ -287,6 +297,7 @@ impl SettingsView {
             output,
             pin_page,
             screenshot,
+            annotation,
             _subscriptions: subscriptions,
         }
     }
@@ -319,7 +330,7 @@ impl SettingsView {
             // page stays open; the task stops itself when we leave the page.
             self.start_history_poll(cx);
         }
-        if self.page == Page::Screenshot {
+        if self.page == Page::Annotation {
             // 截图 / 贴图编辑器可能在开窗期间写回过文字样式，进页时同步一次。
             self.refresh_text_style_from_config(cx);
         }
@@ -333,7 +344,8 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
         let query = self.search.read(cx).text().trim().to_string();
         let searching = !query.is_empty();
         // One search per frame feeds both the result count and the list.
@@ -368,7 +380,7 @@ impl Render for SettingsView {
             .size_full()
             .bg(widgets::page_bg())
             .text_color(theme::primary_fg())
-            .child(self.titlebar())
+            .child(self.titlebar(search_focused))
             .child(
                 div()
                     .flex()

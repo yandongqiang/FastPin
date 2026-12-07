@@ -50,7 +50,7 @@ impl SettingsView {
                 .flex_none()
                 .w(px(22.))
                 .h(px(22.))
-                .rounded_full()
+                .rounded(theme::radius_full())
                 .bg(gpui::rgb(rgb24))
                 .border_2()
                 .border_color(if selected {

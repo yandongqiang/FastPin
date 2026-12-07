@@ -265,8 +265,9 @@ impl SettingsView {
     /// drag hitbox wins the OS hit test over the field, so clicks would move
     /// the window instead of focusing the input.
     ///
-    /// 26px 高、6px 圆角的圆角矩形（原来是 32px 高、16px 圆角的胶囊形），在
-    /// 34px 的标题栏里上下各留 4px；圆角与本窗口按钮 / 下拉一致。聚焦时边框
+    /// 26px 高的圆角矩形（原来是 32px 高、16px 圆角的胶囊形），在 34px 的
+    /// 标题栏里上下各留 4px；圆角取主题的 `radius`（默认 6），与本窗口按钮 /
+    /// 下拉一致。聚焦时边框
     /// 换成强调色，与窗口里其它输入框一致。
     fn search_field(&self, focused: bool) -> impl IntoElement {
         div()
@@ -278,7 +279,7 @@ impl SettingsView {
             .flex_row()
             .items_center()
             .gap(px(6.))
-            .rounded(px(6.))
+            .rounded(theme::radius())
             .bg(widgets::input_bg())
             .border_1()
             .border_color(if focused {

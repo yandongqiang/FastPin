@@ -497,7 +497,7 @@ impl SettingsView {
                     .id(SharedString::from(format!("border-swatch-{hex}")))
                     .w(px(18.))
                     .h(px(18.))
-                    .rounded_full()
+                    .rounded(theme::radius_full())
                     .bg(gpui::rgb(rgb24))
                     .border_2()
                     .border_color(if current.eq_ignore_ascii_case(hex) {

@@ -524,7 +524,7 @@ impl Render for TextInput {
             .px(px(8.))
             .flex()
             .items_center()
-            .rounded(px(4.))
+            .rounded(theme::radius())
             .when(!flat, |el| {
                 el.bg(widgets::input_bg())
                     .border_1()

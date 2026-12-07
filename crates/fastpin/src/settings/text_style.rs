@@ -277,7 +277,7 @@ impl SettingsView {
                 .h(px(24.))
                 .flex()
                 .items_center()
-                .rounded(px(4.))
+                .rounded(theme::radius_sm())
                 .border_1()
                 .border_color(if active {
                     widgets::accent()
@@ -348,7 +348,7 @@ impl SettingsView {
             .h(px(22.))
             .flex()
             .items_center()
-            .rounded(px(4.))
+            .rounded(theme::radius_sm())
             .border_1()
             .border_color(if color_rgb.is_none() {
                 widgets::accent()
@@ -372,7 +372,7 @@ impl SettingsView {
                 .flex_none()
                 .w(px(18.))
                 .h(px(18.))
-                .rounded_full()
+                .rounded(theme::radius_full())
                 .bg(gpui::rgb(rgb24))
                 .border_2()
                 .border_color(if selected {
@@ -418,7 +418,7 @@ impl SettingsView {
                 .flex_none()
                 .w(px(18.))
                 .h(px(18.))
-                .rounded_full()
+                .rounded(theme::radius_full())
                 .bg(gpui::rgb(rgb24))
                 .border_2()
                 .border_color(if selected {

@@ -464,7 +464,7 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// 翻译识别引擎合并下拉：`local` 选本地（占位），其余为某条已保存 API 的
+    /// 翻译识别引擎合并下拉：`local` 选本地模型（`local_mt`），其余为某条已保存 API 的
     /// id（选中即云端翻译 + 该 API）。
     fn set_translation_engine(&mut self, key: &str, cx: &mut Context<Self>) {
         self.open_select = None;
@@ -537,16 +537,16 @@ impl SettingsView {
                 )
             });
 
-        // 翻译识别引擎与翻译使用的 API 合并成一个下拉：本地（占位，暂未
-        // 实现），或某条已保存的云端 API。
+        // 翻译识别引擎与翻译使用的 API 合并成一个下拉：本地（轻量模型，
+        // 仅中英，见 local_mt），或某条已保存的云端 API。
         let translation_provider = self.api_engine_row(
             cx,
             SelectId::TranslationProvider,
             "翻译识别引擎",
-            "本地识别为占位（暂未实现）；选择某条已保存的 API 则云端翻译。",
+            "本地：用本机下载的轻量模型翻译（仅中英互译，在 设置 → 文本识别 下载），原文不出本机；选择某条已保存的 API 则云端翻译。",
             self.settings.translation.provider,
             &self.settings.translation.api_id,
-            "本地识别（占位）",
+            "本地（轻量・仅中英）",
             Self::set_translation_engine,
         );
 
@@ -710,7 +710,7 @@ impl SettingsView {
             .flex_col()
             .child(widgets::rows(rows))
             .child(widgets::hint(
-                "可保存多条 API；翻译识别引擎在这里选择，OCR 识别引擎在「文本识别」页选择，两者各自在「本地」和某条 API 之间选。云端 OCR 会用多模态模型读图；表格识别复用所选 API；翻译的「本地识别」暂未实现，请先选云端 API。",
+                "可保存多条 API；翻译识别引擎在这里选择，OCR 识别引擎在「文本识别」页选择，两者各自在「本地」和某条 API 之间选。云端 OCR 会用多模态模型读图；表格识别复用所选 API；翻译选「本地」时使用本机轻量模型（仅中英，需先在「文本识别」页下载），不支持的语言会直接提示，不会改用云端。",
             ))
     }
 }

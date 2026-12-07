@@ -79,4 +79,19 @@ scroll stepping, adaptive capture cadence and other modules:
   对话 / 思考气泡几何、圆角菱形轮廓与文字约束算法移植自其 snow-draw-engine-document 与
   snow-draw-engine-editor（版本 4304778），已按 FastPin 的元素模型修改。
 
+以下组件不随分发包附带，仅在用户于 设置 → 文本识别 中点击「下载」后，从上游原始地址
+下载到 %LOCALAPPDATA%\FastPin（按写死的 SHA-256 校验，卸载时删除）：
+
+- llama.cpp (https://github.com/ggml-org/llama.cpp) — MIT。使用官方 release b13043 的 Windows x64 CPU 预编译包
+  （llama-b13043-bin-win-cpu-x64.zip），其中的 libomp.dll 为 LLVM OpenMP 运行库
+  （Apache-2.0 WITH LLVM-exception，包内附 LICENSE-LLVM-OpenMP）。
+- Haidass-Translate-143M (https://huggingface.co/DALabCommunity/Haidass-Translate-143M)
+  — 模型卡标注 Apache-2.0；使用 umeiko/Haidass-Translate-143M-GGUF 的
+  haidass-translate-143m-q8_0.gguf。
+
+Microsoft Visual C++ v14 运行库（x64）同样不随分发包附带：FastPin.exe 与 llama.cpp 都动态链接它。
+安装程序检测到本机没有或版本低于 14.40 时，从微软官方地址（download.visualstudio.microsoft.com，
+按写死的 SHA-256 校验）下载 vc_redist.x64.exe 并运行；它按微软自己的许可条款安装，卸载 FastPin
+时不会移除（其他程序也在用）。
+
 完整致谢列表见随分发包附带的 README.md「致谢」一节。

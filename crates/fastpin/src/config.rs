@@ -177,10 +177,33 @@ pub struct Translation {
     pub allow_insecure_http: bool,
     /// All saved cloud API records. Shared by OCR and translation.
     pub apis: Vec<CloudApi>,
-    /// 本地识别（占位，暂未实现）or 云端某个 API。
+    /// 本地轻量模型（`local_mt`，仅中英）or 云端某个 API。
     pub provider: RecognitionProvider,
     /// provider == Cloud 时使用的云端 API id。
     pub api_id: String,
+    /// provider == Local 时的本地模型设置。
+    pub local: LocalTranslation,
+}
+
+/// 本地翻译（llama-server 子进程）的设置。旧配置没有这一节，按默认值处理，
+/// 不需要迁移。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LocalTranslation {
+    /// 模型档位：`lite`（轻量・仅中英，Haidass）或 `standard`（标准・多语言，
+    /// Hy-MT3，后续版本）。未知值按 `lite` 处理。
+    pub tier: String,
+    /// `auto`（中→英、英→中）/ `zh-CN`（总是译成简体中文）/ `en`（总是译成英文）。
+    pub direction: String,
+}
+
+impl Default for LocalTranslation {
+    fn default() -> Self {
+        Self {
+            tier: "lite".into(),
+            direction: "auto".into(),
+        }
+    }
 }
 
 impl Default for Translation {
@@ -195,6 +218,7 @@ impl Default for Translation {
             apis: Vec::new(),
             provider: RecognitionProvider::Cloud,
             api_id: String::new(),
+            local: LocalTranslation::default(),
         }
     }
 }
@@ -2348,6 +2372,7 @@ fn recover_translation(input: Option<&serde_json::Value>) -> Translation {
         "apis" => apis,
         "provider" => provider,
         "apiId" => api_id,
+        "local" => local,
     );
     out.migrate_legacy();
     out
@@ -2597,6 +2622,28 @@ fn recover_split(input: Option<&serde_json::Value>) -> crate::imagesplit::SplitS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_translation_defaults_and_recovers() {
+        // 旧配置没有 local：默认轻量档、自动方向。
+        let s = parse(r#"{"translation": {"provider": "local"}}"#);
+        assert_eq!(s.translation.local, LocalTranslation::default());
+        assert_eq!(s.translation.local.tier, "lite");
+        assert_eq!(s.translation.local.direction, "auto");
+        let s = parse(r#"{"translation": {"local": {"direction": "en"}}}"#);
+        assert_eq!(s.translation.local.direction, "en");
+        assert_eq!(s.translation.local.tier, "lite");
+        // 类型错的整节回退默认值，不影响同级字段。
+        let s = parse(r#"{"translation": {"local": 5, "apiId": "x"}}"#);
+        assert_eq!(s.translation.local, LocalTranslation::default());
+        assert_eq!(s.translation.api_id, "x");
+        // 往返。
+        let json = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(
+            json.contains(r#""local":{"tier":"lite","direction":"auto"}"#),
+            "{json}"
+        );
+    }
 
     #[test]
     fn selection_border_width_is_clamped_to_one_through_ten() {

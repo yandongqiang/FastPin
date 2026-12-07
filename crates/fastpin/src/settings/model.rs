@@ -93,7 +93,7 @@ impl Page {
             Page::Appearance => "界面主题。",
             Page::Hotkey => "全局快捷键，在任何界面都可以触发。",
             Page::Translate => "翻译与表格识别使用的云端 API 配置。",
-            Page::Resources => "OCR 识别引擎（本地或云端 API）与本地模型目录。",
+            Page::Resources => "OCR 识别引擎（本地或云端 API）、本地模型目录与本地翻译模型。",
             Page::Data => "数据目录、日志、存储占用与截图历史。",
             Page::About => "版本信息与更新检查。",
         }
@@ -562,7 +562,7 @@ pub const ROWS: &[RowMeta] = &[
     RowMeta {
         page: Page::Translate,
         title: "翻译识别引擎",
-        desc: "本地识别为占位（暂未实现），或选择某条已保存的云端 API 翻译。",
+        desc: "本地轻量模型（仅中英互译），或选择某条已保存的云端 API 翻译。",
     },
     RowMeta {
         page: Page::Translate,
@@ -619,6 +619,16 @@ pub const ROWS: &[RowMeta] = &[
         page: Page::Resources,
         title: "模型目录",
         desc: "覆盖内置的 models\\v6 目录，留空使用默认位置。",
+    },
+    RowMeta {
+        page: Page::Resources,
+        title: "本地翻译模型",
+        desc: "轻量・仅中英（Haidass 143M）：下载、取消与安装状态，翻译在本机完成。",
+    },
+    RowMeta {
+        page: Page::Resources,
+        title: "本地翻译方向",
+        desc: "自动（中⇄英）、总是译成简体中文或总是译成英文。",
     },
     // 数据管理
     RowMeta {
@@ -809,11 +819,15 @@ pub fn reset_page(settings: &mut Settings, page: Page) -> bool {
             true
         }
         Page::Translate => {
+            // 本地翻译的档位 / 方向在「文本识别」页，归那一页重置。
+            let local = settings.translation.local.clone();
             settings.translation = default.translation.clone();
+            settings.translation.local = local;
             true
         }
         Page::Resources => {
             settings.ocr = default.ocr.clone();
+            settings.translation.local = default.translation.local.clone();
             true
         }
         _ => false,
@@ -869,8 +883,15 @@ pub fn copy_page_fields(dst: &mut Settings, src: &Settings, page: Page) {
         Page::Data => dst.history = src.history.clone(),
         Page::Hotkey => dst.hotkeys = src.hotkeys.clone(),
         Page::Appearance => dst.appearance = src.appearance.clone(),
-        Page::Translate => dst.translation = src.translation.clone(),
-        Page::Resources => dst.ocr = src.ocr.clone(),
+        Page::Translate => {
+            let local = dst.translation.local.clone();
+            dst.translation = src.translation.clone();
+            dst.translation.local = local;
+        }
+        Page::Resources => {
+            dst.ocr = src.ocr.clone();
+            dst.translation.local = src.translation.local.clone();
+        }
         _ => {}
     }
 }
@@ -923,6 +944,8 @@ mod tests {
         s.translation.prompt = "be terse".into();
         s.translation.timeout_seconds = 111;
         s.translation.allow_insecure_http = true;
+        s.translation.local.tier = "standard".into();
+        s.translation.local.direction = "en".into();
         s.screenshot.hidden_toolbar_items = vec!["text".into(), "redo".into()];
         s.screenshot.save_dir = Some("D:/shots".into());
         s.screenshot.smart_selection = crate::config::SmartSelectionMode::Disabled;
@@ -1422,8 +1445,14 @@ mod tests {
             Page::Data => expected.history = default.history.clone(),
             Page::Hotkey => expected.hotkeys = default.hotkeys.clone(),
             Page::Appearance => expected.appearance = default.appearance.clone(),
-            Page::Translate => expected.translation = default.translation.clone(),
-            Page::Resources => expected.ocr = default.ocr.clone(),
+            Page::Translate => {
+                expected.translation = default.translation.clone();
+                expected.translation.local = original.translation.local.clone();
+            }
+            Page::Resources => {
+                expected.ocr = default.ocr.clone();
+                expected.translation.local = default.translation.local.clone();
+            }
             _ => {}
         }
         expected

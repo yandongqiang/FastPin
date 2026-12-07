@@ -10,6 +10,7 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Networking::WinHttp::{WinHttpQueryDataAvailable, WinHttpReadData};
 
@@ -239,15 +240,54 @@ pub(crate) fn stream_body_to_file(
     on_progress: &mut impl FnMut(DownloadProgress),
 ) -> Result<()> {
     let mut file = File::create(path)?;
+    let received = copy_body(
+        request,
+        &mut file,
+        0,
+        total,
+        MAX_DOWNLOAD_BYTES,
+        None,
+        on_progress,
+    )?;
+    file.flush()?;
+    // 有 Content-Length 却提前结束（连接被截断）时不能报成功，否则
+    // 设置页会把半截安装包当成下载完成交付给用户。
+    ensure_complete(received, total)?;
+    Ok(())
+}
+
+/// The cancel flag was set between two chunks.
+pub(crate) const CANCELLED: &str = "已取消下载";
+
+/// Copy the response body into `out`, continuing from `start` bytes already
+/// present (resume), refusing to go past `limit` total bytes and checking
+/// `cancel` between chunks. `total` is the expected final size (start +
+/// Content-Length) and is only used for progress. Returns the final size; the
+/// caller decides how to check completeness.
+///
+/// Crate-private for the same reason as [`read_response`]: `request` must be
+/// the caller's live WinHTTP request handle on which a response was received.
+pub(crate) fn copy_body(
+    request: *mut c_void,
+    out: &mut impl Write,
+    start: u64,
+    total: Option<u64>,
+    limit: u64,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut impl FnMut(DownloadProgress),
+) -> Result<u64> {
     let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES as usize];
-    let mut received = 0u64;
+    let mut received = start;
 
     on_progress(DownloadProgress { received, total });
 
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(Error::new(CANCELLED));
+        }
         let mut available = 0u32;
-        // SAFETY: `request` must be the caller's live WinHTTP request handle (same
-        // contract as `read_response`, not stated here); `available` is a valid &mut.
+        // SAFETY: `request` is the caller's live WinHTTP request handle (crate-private
+        // contract above); `available` is a valid &mut.
         unsafe {
             WinHttpQueryDataAvailable(request, &mut available).map_err(|e| winhttp_error(&e))?
         };
@@ -265,21 +305,85 @@ pub(crate) fn stream_body_to_file(
         if read == 0 {
             break;
         }
-        received =
-            checked_accumulate(received, read as u64, MAX_DOWNLOAD_BYTES).ok_or_else(|| {
-                Error::new(format!(
-                    "下载内容过大（超过 {} MiB）",
-                    MAX_DOWNLOAD_BYTES / 1024 / 1024
-                ))
-            })?;
-        file.write_all(&buf[..read as usize])?;
+        received = checked_accumulate(received, read as u64, limit).ok_or_else(|| {
+            Error::new(format!("下载内容过大（超过 {}）", byte_limit_label(limit)))
+        })?;
+        out.write_all(&buf[..read as usize])?;
         on_progress(DownloadProgress { received, total });
     }
-    file.flush()?;
-    // 有 Content-Length 却提前结束（连接被截断）时不能报成功，否则
-    // 设置页会把半截安装包当成下载完成交付给用户。
-    ensure_complete(received, total)?;
-    Ok(())
+    Ok(received)
+}
+
+/// `512 MiB` / `180 MiB`: whole MiB when the limit is at least 1 MiB.
+fn byte_limit_label(limit: u64) -> String {
+    if limit >= 1024 * 1024 {
+        format!("{} MiB", limit.div_ceil(1024 * 1024))
+    } else {
+        format!("{limit} 字节")
+    }
+}
+
+pub(crate) fn is_redirect(status: u32) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Resolve a `Location` header against `base`. Only HTTPS is allowed;
+/// absolute targets must pass `trusted` (an authority-and-path allowlist such
+/// as `update::trusted_asset_authority`), a path-only target keeps the
+/// (already checked) host of `base`. Shared by the update downloader and the
+/// local translation model downloader so every hop is checked the same way.
+pub(crate) fn resolve_redirect_with(
+    base: &str,
+    location: &str,
+    trusted: fn(&str) -> bool,
+) -> Option<String> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return None;
+    }
+    if let Some(rest) = loc.strip_prefix("https://") {
+        return trusted(rest).then(|| loc.to_string());
+    }
+    if loc.starts_with("http://") {
+        return None;
+    }
+    // `//host/...` is scheme-relative (another host), not a path.
+    if loc.starts_with("//") {
+        return None;
+    }
+    if let Some(path) = loc.strip_prefix('/') {
+        let host = base
+            .strip_prefix("https://")
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
+            .filter(|host| trusted(host));
+        return host.map(|host| format!("https://{host}/{path}"));
+    }
+    None
+}
+
+/// Host part of `authority[/path...]`, or `None` when the authority could be
+/// read differently by WinHTTP than by us: userinfo (`@`), backslashes and
+/// anything else outside `[a-z0-9.-]` plus an optional numeric port.
+pub(crate) fn strict_host(authority_and_path: &str) -> Option<&str> {
+    let authority = authority_and_path
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+    {
+        return None;
+    }
+    if port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    Some(host)
 }
 
 #[cfg(test)]
@@ -372,5 +476,12 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("下载不完整"));
+    }
+
+    #[test]
+    fn byte_limits_are_labelled_in_mib() {
+        assert_eq!(byte_limit_label(MAX_DOWNLOAD_BYTES), "512 MiB");
+        assert_eq!(byte_limit_label(188_214_496), "180 MiB");
+        assert_eq!(byte_limit_label(100), "100 字节");
     }
 }

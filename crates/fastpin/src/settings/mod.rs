@@ -202,6 +202,8 @@ enum SelectId {
     ApiList,
     OcrProvider,
     TranslationProvider,
+    // 文本识别页：本地翻译方向。
+    LocalMtDirection,
 }
 
 pub struct SettingsView {
@@ -239,6 +241,9 @@ pub struct SettingsView {
     data: DataState,
     /// Resources page: cached OCR engine status.
     engine: EngineStatusState,
+    /// 本地翻译模型下载进度的刷新循环是否在跑（下载本身在 `local_mt` 的
+    /// 全局后台线程里，关窗不中断）。
+    local_mt_poll: bool,
     /// Translate page: API record form.
     translate: TranslateState,
     /// Output page: text inputs.
@@ -293,6 +298,7 @@ impl SettingsView {
             history: HistoryState::new(window),
             data: DataState::new(),
             engine: EngineStatusState::new(),
+            local_mt_poll: false,
             translate,
             output,
             pin_page,
@@ -338,6 +344,8 @@ impl SettingsView {
             // Model files may have changed since the window opened; sample once
             // on entry instead of gating every frame on a filesystem walk.
             self.refresh_engine_status(true, cx);
+            // 关窗期间仍在下载：回到本页时接着刷新进度。
+            self.start_local_mt_poll(cx);
         }
         cx.notify();
     }

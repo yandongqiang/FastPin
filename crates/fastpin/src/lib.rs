@@ -34,6 +34,7 @@ pub(crate) mod hoverpreview;
 pub(crate) mod image_budget;
 pub(crate) mod imagesplit;
 pub(crate) mod imagesplit_window;
+pub(crate) mod local_mt;
 pub(crate) mod longcapture;
 pub(crate) mod longpreview;
 pub(crate) mod longtrim;

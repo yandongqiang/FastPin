@@ -4,7 +4,7 @@
 //!   `models\<档案目录>\<gguf>` 与 `runtime\llama-<版本>\`。续传、SHA-256、
 //!   逐跳主机白名单见 `fetch.rs` / `download.rs`。
 //! - 翻译时拉起 llama-server 子进程（只听 127.0.0.1、随机端口 + key、CPU、
-//!   Job 对象保证随 FastPin 退出），空闲按档案 `idle_secs` 结束，见 `server.rs`。
+//!   Job 对象保证随 FastPin 退出），空闲按设置「本地模型空闲卸载」结束（`config::local_model_idle`），见 `server.rs`。
 //! - 方向判定、切块、提示词、输出清理都是纯函数（`detect` / `chunk` /
 //!   `prompt` / `pipeline`），Linux harness 对真实 llama-server 测过。
 //! - 本地模式下的任何错误都原样报给用户，绝不悄悄改走云端。
@@ -354,6 +354,11 @@ pub fn translate(text: &str, kind: Kind) -> Result<String, String> {
 }
 
 /// 结束 llama-server（如果在跑）。退出时 Job 对象也会兜底。
+/// 「本地模型空闲卸载」改动后唤醒空闲线程，新时长对已运行的服务立即生效。
+pub fn wake_idle() {
+    server::wake_idle();
+}
+
 pub fn shutdown() {
     server::shutdown();
 }
@@ -364,9 +369,14 @@ mod tests {
 
     #[test]
     fn idle_stop_threshold() {
-        let limit = Duration::from_secs(profile::HAIDASS.idle_secs);
+        let limit = Duration::from_secs(60);
         assert!(!should_stop(Duration::from_secs(59), limit));
         assert!(should_stop(Duration::from_secs(60), limit));
+        // 0 = 用完立即卸载：请求一结束就停。
+        assert!(should_stop(Duration::ZERO, Duration::ZERO));
+        let quarter = Duration::from_secs(900);
+        assert!(!should_stop(Duration::from_secs(899), quarter));
+        assert!(should_stop(quarter, quarter));
     }
 
     #[test]

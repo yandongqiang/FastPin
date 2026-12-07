@@ -202,8 +202,9 @@ enum SelectId {
     ApiList,
     OcrProvider,
     TranslationProvider,
-    // 文本识别页：本地翻译方向。
+    // 文本识别页：本地翻译方向、本地模型空闲卸载。
     LocalMtDirection,
+    LocalModelIdle,
 }
 
 pub struct SettingsView {

@@ -347,6 +347,7 @@ impl SettingsView {
             .child(widgets::rows(vec![
                 self.local_mt_row(cx),
                 self.local_mt_direction_row(cx),
+                self.local_model_idle_row(cx),
             ]))
             .child(widgets::hint(
                 "在 设置 → 云服务 把翻译引擎选为「本地」后生效：译文在本机生成，原文不会发到网络。首次使用需下载约 214 MB（翻译引擎 llama.cpp 26 MB + 模型 188 MB），保存在 %LOCALAPPDATA%\\FastPin，卸载时一并删除。轻量模型只做中英互译，质量低于云端大模型。",
@@ -485,6 +486,42 @@ impl SettingsView {
         )
     }
 
+    /// 「本地模型空闲卸载」下拉：本地 OCR 与本地翻译共用一个时长。
+    fn local_model_idle_row(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let current =
+            crate::config::local_model_idle_choice(self.settings.local_model_idle_seconds);
+        let rows = crate::config::LOCAL_MODEL_IDLE_CHOICES
+            .iter()
+            .map(|&secs| {
+                widgets::select_option(
+                    SharedString::from(format!("local-model-idle-{secs}")),
+                    idle_label(secs),
+                    current == secs,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_select = None;
+                        if this.settings.local_model_idle_seconds != secs {
+                            this.settings.local_model_idle_seconds = secs;
+                            // persist 发现值变了会唤醒空闲线程，立即按新时长生效。
+                            this.persist(cx);
+                        }
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect();
+        self.select_row(
+            cx,
+            SelectId::LocalModelIdle,
+            "本地模型空闲卸载",
+            "本地 OCR 与本地翻译模型最后一次使用后多久释放内存。越短越省内存，但下次使用要重新加载（OCR 约 0.2 秒，翻译约 1 秒）。",
+            idle_label(current).into(),
+            rows,
+        )
+    }
+
     /// 下载进行中时每 300 ms 重绘一次本页；下载结束或离开本页就停。
     pub(super) fn start_local_mt_poll(&mut self, cx: &mut Context<Self>) {
         if self.local_mt_poll || !crate::local_mt::installing() {
@@ -583,5 +620,17 @@ impl SettingsView {
         // keeps on disk.
         rows.extend(self.history_rows(cx));
         widgets::rows(rows)
+    }
+}
+
+/// 「本地模型空闲卸载」各档位的显示文字。
+fn idle_label(secs: u32) -> &'static str {
+    match secs {
+        0 => "用完立即卸载",
+        30 => "30 秒",
+        60 => "1 分钟",
+        300 => "5 分钟",
+        900 => "15 分钟",
+        _ => "1 分钟",
     }
 }

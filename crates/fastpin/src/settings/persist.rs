@@ -35,6 +35,8 @@ fn settings_persist_merge(
     merged.hotkeys = snapshot.hotkeys.clone();
     // 贴图设置只有本页写入；贴图行为读取的是持久化后的配置。
     merged.pin = snapshot.pin.clone();
+    // 「文本识别」页独占的顶层字段，只有本页写入。
+    merged.local_model_idle_seconds = snapshot.local_model_idle_seconds;
 
     // 从 latest 出发：共享字段未编辑时自然保留其它窗口的写入。本页独占的
     // 显示类字段整份用快照覆盖；共享字段再用 keep_edited 逐字段判断。
@@ -285,8 +287,9 @@ impl SettingsView {
         // self.settings 是开窗时的快照，拼图 / 切图窗口期间可能已各自保存过
         // 自己的字段。从最新配置出发，只把本页改过的字段换成快照值；没改过的
         // 共享字段（collage / pdf / export / appearance / split）一律保留 latest。
+        let latest = crate::config::get();
         let merged = settings_persist_merge(
-            &crate::config::get(),
+            &latest,
             &self.settings,
             &self.baseline,
             self.force_snapshot,
@@ -294,6 +297,12 @@ impl SettingsView {
         );
         let saved = match crate::config::save(&merged) {
             Ok(()) => {
+                // 「本地模型空闲卸载」变了（下拉、页重置、全局重置）：唤醒两个
+                // 空闲线程，已加载的模型立即按新时长重新计时。
+                if latest.local_model_idle_seconds != merged.local_model_idle_seconds {
+                    crate::ocr::wake_idle();
+                    crate::local_mt::wake_idle();
+                }
                 // 文字样式里本页没改的项取的是编辑器写入的最新值：同步回快照与
                 // 输入框，页面显示的就是刚落盘的值，下次比较也以它为基线。
                 if self.settings.screenshot.text_style != merged.screenshot.text_style {

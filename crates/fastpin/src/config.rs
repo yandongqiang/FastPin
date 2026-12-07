@@ -33,6 +33,33 @@ pub struct Settings {
     /// 改用最高权限计划任务（Run 注册表项无法提权）。只影响下一次启动，运行
     /// 中切换不会立刻提权当前进程。默认关闭。
     pub run_as_admin: bool,
+    /// 「文本识别」页的「本地模型空闲卸载」：本地 OCR 模型与本地翻译引擎
+    /// （llama-server）最后一次使用后保留多少秒再释放。0 = 用完立即卸载。
+    /// 只取 [`LOCAL_MODEL_IDLE_CHOICES`] 里的值；手改成其它数字时按最近的
+    /// 档位处理（见 [`local_model_idle_choice`]），旧配置缺这个键按 60 秒。
+    pub local_model_idle_seconds: u32,
+}
+
+/// 「本地模型空闲卸载」的可选档位（秒）：立即 / 30 秒 / 1 分钟 / 5 分钟 /
+/// 15 分钟。不提供「永不」：常驻托盘的程序不该一直占着模型内存。
+pub const LOCAL_MODEL_IDLE_CHOICES: [u32; 5] = [0, 30, 60, 300, 900];
+/// 默认 1 分钟，与之前写死的 60 秒一致。
+pub const DEFAULT_LOCAL_MODEL_IDLE_SECONDS: u32 = 60;
+
+/// 把任意秒数归到最近的档位；距离相同取较短的一档（更省内存）。
+pub fn local_model_idle_choice(secs: u32) -> u32 {
+    LOCAL_MODEL_IDLE_CHOICES
+        .iter()
+        .copied()
+        .min_by_key(|c| (c.abs_diff(secs), *c))
+        .unwrap_or(DEFAULT_LOCAL_MODEL_IDLE_SECONDS)
+}
+
+/// 当前生效的空闲卸载时长。每次调用都读最新配置，设置页改完立即生效。
+pub fn local_model_idle() -> std::time::Duration {
+    std::time::Duration::from_secs(u64::from(local_model_idle_choice(
+        get().local_model_idle_seconds,
+    )))
 }
 
 /// gpui-kit 默认浅色变体在 `ThemeRegistry` 里的注册名，也是 `appearance` 的默认值。
@@ -58,6 +85,7 @@ impl Default for Settings {
             hotkeys: Hotkeys::default(),
             appearance: DEFAULT_APPEARANCE.into(),
             run_as_admin: false,
+            local_model_idle_seconds: DEFAULT_LOCAL_MODEL_IDLE_SECONDS,
         }
     }
 }
@@ -2214,6 +2242,8 @@ fn parse(text: &str) -> Settings {
     // 数字输入可由手改配置写入越界值，读取时就钳到设置页声明的范围。
     settings.pin.wheel_step = settings.pin.wheel_step.clamp(1, 50);
     settings.pin.close_history_limit = settings.pin.close_history_limit.min(200);
+    // 手改的空闲卸载秒数归到最近的档位，设置页下拉总能显示一个选中项。
+    settings.local_model_idle_seconds = local_model_idle_choice(settings.local_model_idle_seconds);
     // 旧配置只有内嵌地址：首次读取时包装成一条 API 记录，不丢用户配置。
     settings.translation.migrate_legacy();
     settings
@@ -2304,6 +2334,9 @@ fn recover_settings(input: &serde_json::Value) -> Settings {
     }
     if let Some(value) = recover_field(input, "runAsAdmin", "runAsAdmin") {
         out.run_as_admin = value;
+    }
+    if let Some(value) = recover_field(input, "localModelIdleSeconds", "localModelIdleSeconds") {
+        out.local_model_idle_seconds = value;
     }
     out
 }
@@ -2622,6 +2655,37 @@ fn recover_split(input: Option<&serde_json::Value>) -> crate::imagesplit::SplitS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_model_idle_defaults_and_clamps() {
+        // 旧配置没有这个键：按 60 秒。
+        let s = parse(r#"{"ocr": {}}"#);
+        assert_eq!(s.local_model_idle_seconds, 60);
+        let s = parse(r#"{"localModelIdleSeconds": 300}"#);
+        assert_eq!(s.local_model_idle_seconds, 300);
+        // 手改的非档位值读取时归档。
+        let s = parse(r#"{"localModelIdleSeconds": 120}"#);
+        assert_eq!(s.local_model_idle_seconds, 60);
+        // 类型错回退默认值。
+        let s = parse(r#"{"localModelIdleSeconds": "x", "runAsAdmin": true}"#);
+        assert_eq!(s.local_model_idle_seconds, 60);
+        assert!(s.run_as_admin);
+        // 档位本身原样返回。
+        for c in LOCAL_MODEL_IDLE_CHOICES {
+            assert_eq!(local_model_idle_choice(c), c);
+        }
+        // 其它值归到最近一档；等距取较短。
+        assert_eq!(local_model_idle_choice(1), 0);
+        assert_eq!(local_model_idle_choice(15), 0);
+        assert_eq!(local_model_idle_choice(16), 30);
+        assert_eq!(local_model_idle_choice(45), 30);
+        assert_eq!(local_model_idle_choice(120), 60);
+        assert_eq!(local_model_idle_choice(180), 60);
+        assert_eq!(local_model_idle_choice(181), 300);
+        assert_eq!(local_model_idle_choice(u32::MAX), 900);
+        let json = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(json.contains(r#""localModelIdleSeconds":60"#), "{json}");
+    }
 
     #[test]
     fn local_translation_defaults_and_recovers() {

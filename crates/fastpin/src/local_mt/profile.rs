@@ -70,8 +70,6 @@ pub struct ModelProfile {
     pub max_chunk_tokens: u32,
     /// 能否放到 GPU 上（Haidass fp16 会溢出成 NaN，只能 CPU）。
     pub gpu_ok: bool,
-    /// 空闲多少秒后结束 llama-server 进程、交还全部内存。
-    pub idle_secs: u64,
     /// P1a 只开放轻量档；标准档只有数据，设置页不可选。
     pub available: bool,
 }
@@ -100,7 +98,6 @@ pub const HAIDASS: ModelProfile = ModelProfile {
     // 训练是句子级（2048 token 打包），单块控制在约 200 token。
     max_chunk_tokens: 200,
     gpu_ok: false,
-    idle_secs: 60,
     available: true,
 };
 
@@ -130,7 +127,6 @@ pub const HY_MT3: ModelProfile = ModelProfile {
     langs: LangSupport::Multi,
     max_chunk_tokens: 1500,
     gpu_ok: true,
-    idle_secs: 300,
     available: false,
 };
 
@@ -228,7 +224,6 @@ mod tests {
         const { assert!(!HAIDASS.gpu_ok) };
         assert_eq!(HAIDASS.sampling, GREEDY);
         assert_eq!(HAIDASS.max_output_tokens, 256);
-        assert_eq!(HAIDASS.idle_secs, 60);
         assert_eq!(HAIDASS.langs, LangSupport::ZhHansEn);
         const { assert!(HAIDASS.available) };
         const { assert!(!HY_MT3.available, "P1a 只开放轻量档") };

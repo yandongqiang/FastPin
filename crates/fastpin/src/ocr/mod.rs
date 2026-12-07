@@ -18,9 +18,10 @@ const DET_MODEL: &str = "PP-OCRv6_det_small.onnx";
 const REC_MODEL: &str = "PP-OCRv6_rec_small.onnx";
 const DICT: &str = "ppocrv6_dict.txt";
 
-/// Loading the models costs ~160 ms, so the session is worth keeping between
-/// clicks — but a tray-resident app must not sit on an ORT arena forever.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+// Loading the models costs ~160 ms, so the session is worth keeping between
+// clicks — but a tray-resident app must not sit on an ORT arena forever. How
+// long it stays is the user's 设置 → 文本识别 →「本地模型空闲卸载」
+// (`config::local_model_idle`, default 60 s, 0 = release right after use).
 
 struct Engine {
     /// Behind an `Arc` so inference can run after the engine mutex is
@@ -31,7 +32,7 @@ struct Engine {
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 /// Paired with `ENGINE`: the single idle thread waits here and is woken by
-/// every request, so new work restarts the 60 s timer instead of spawning a
+/// every request, so new work restarts the idle timer instead of spawning a
 /// fresh sleeper thread per recognition.
 static IDLE: Condvar = Condvar::new();
 static IDLE_THREAD: Once = Once::new();
@@ -250,7 +251,7 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Engine>> {
 
 /// 丢弃已缓存的引擎并唤醒空闲线程，使下一次 `recognize` 按当前的模型目录重建。
 /// 模型目录被修改 / 清空、或设置被重置后必须调用：否则已加载的 `ENGINE` 最长
-/// 60 秒内仍会用旧模型识别，用户换了目录却看不到变化。
+/// 一个空闲卸载周期内仍会用旧模型识别，用户换了目录却看不到变化。
 pub fn invalidate_engine() {
     *lock() = None;
     // 让正在 wait_timeout 的空闲线程立刻醒来（它看到 None 会重新等待），
@@ -360,30 +361,61 @@ fn models_dir() -> Result<PathBuf> {
 #[cfg(debug_assertions)]
 const REPO_MODELS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/v6");
 
-/// Pure form of the idle policy, split out so the 60 s rule is testable
-/// without sleeping or loading a model.
-fn should_drop(last_used: Instant, now: Instant) -> bool {
-    now.duration_since(last_used) >= IDLE_TIMEOUT
+/// Pure form of the idle policy, split out so the timeout rule is testable
+/// without sleeping or loading a model. `limit == 0` means 用完立即卸载.
+fn should_drop(last_used: Instant, now: Instant, limit: Duration) -> bool {
+    now.saturating_duration_since(last_used) >= limit
 }
 
-/// One detached thread for the whole process. It re-arms a 60 s timeout on
-/// every request (via `IDLE.notify_all`) and releases the engine only after a
-/// full idle period really elapsed, so the ORT arena is freed without a new
-/// sleeper thread per recognition.
+/// How long the idle thread should sleep before checking again. `None`
+/// (nothing loaded) parks it until the next request or setting change wakes it.
+fn idle_wait(last_used: Option<Instant>, now: Instant, limit: Duration) -> Duration {
+    match last_used {
+        None => Duration::from_secs(3600),
+        Some(t) => {
+            limit.saturating_sub(now.saturating_duration_since(t)) + Duration::from_millis(200)
+        }
+    }
+}
+
+/// 设置页改了「本地模型空闲卸载」后调用：唤醒空闲线程按新时长重新计时，
+/// 改短时已加载的模型立刻按新规则释放，不必等旧的超时走完。在锁内通知才
+/// 不会丢唤醒；冷启动建引擎时会持锁一小段，所以放到短命线程里，不阻塞 UI。
+pub fn wake_idle() {
+    let _ = std::thread::Builder::new()
+        .name("fastpin-ocr-idle-wake".into())
+        .spawn(|| {
+            let _guard = lock();
+            IDLE.notify_all();
+        });
+}
+
+/// One detached thread for the whole process. Every request (and every change
+/// of the idle setting) wakes it via `IDLE.notify_all`; it re-reads the
+/// configured timeout and releases the engine only once a full idle period
+/// really elapsed, so the ORT arena is freed without a new sleeper thread per
+/// recognition. With 用完立即卸载 the engine is dropped as soon as the request
+/// has woken this thread; the in-flight `predict` keeps its own `Arc`, so the
+/// session is actually freed the moment that recognition returns. Each
+/// recognition is a separate operation, so with 0 every one cold-loads
+/// (~160 ms) — that is the trade-off the user chose.
 fn idle_loop() {
     let mut guard = lock();
     loop {
-        let (g, timeout) = IDLE
-            .wait_timeout(guard, IDLE_TIMEOUT)
-            .unwrap_or_else(|e| e.into_inner());
-        guard = g;
-        if timeout.timed_out()
-            && guard
-                .as_ref()
-                .is_some_and(|e| should_drop(e.last_used, Instant::now()))
+        let limit = crate::config::local_model_idle();
+        let now = Instant::now();
+        if guard
+            .as_ref()
+            .is_some_and(|e| should_drop(e.last_used, now, limit))
         {
             *guard = None;
+            crate::perf::log_app("ocr: engine idle, released");
         }
+        let wait = idle_wait(guard.as_ref().map(|e| e.last_used), now, limit);
+        let (g, _) = IDLE
+            .wait_timeout(guard, wait)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = g;
     }
 }
 
@@ -604,14 +636,40 @@ mod tests {
 
     #[test]
     fn idle_policy_drops_only_after_a_full_timeout() {
-        // Use a future base so subtracting 60 s can never underflow the clock.
-        let base = Instant::now() + Duration::from_secs(120);
-        assert!(!should_drop(base, base));
-        assert!(!should_drop(base - Duration::from_secs(59), base));
-        assert!(should_drop(base - IDLE_TIMEOUT, base));
+        // Use a future base so subtracting can never underflow the clock.
+        let base = Instant::now() + Duration::from_secs(1000);
+        let minute = Duration::from_secs(60);
+        assert!(!should_drop(base, base, minute));
+        assert!(!should_drop(base - Duration::from_secs(59), base, minute));
+        assert!(should_drop(base - minute, base, minute));
         assert!(should_drop(
-            base - IDLE_TIMEOUT - Duration::from_secs(1),
-            base
+            base - minute - Duration::from_secs(1),
+            base,
+            minute
         ));
+        // 0 = 用完立即卸载：刚用过也释放。
+        assert!(should_drop(base, base, Duration::ZERO));
+        // 15 分钟档。
+        let quarter = Duration::from_secs(900);
+        assert!(!should_drop(base - Duration::from_secs(899), base, quarter));
+        assert!(should_drop(base - quarter, base, quarter));
+        // last_used 在 now 之后（时钟比较竞态）不会 panic，也不释放。
+        assert!(!should_drop(base + Duration::from_secs(1), base, minute));
+    }
+
+    #[test]
+    fn idle_wait_tracks_remaining_time() {
+        let base = Instant::now() + Duration::from_secs(1000);
+        let minute = Duration::from_secs(60);
+        let slack = Duration::from_millis(200);
+        assert_eq!(idle_wait(None, base, minute), Duration::from_secs(3600));
+        assert_eq!(idle_wait(Some(base), base, minute), minute + slack);
+        assert_eq!(
+            idle_wait(Some(base - Duration::from_secs(45)), base, minute),
+            Duration::from_secs(15) + slack
+        );
+        // 已过期 / 立即档：只留一点余量，下一轮就会释放。
+        assert_eq!(idle_wait(Some(base - minute * 2), base, minute), slack);
+        assert_eq!(idle_wait(Some(base), base, Duration::ZERO), slack);
     }
 }

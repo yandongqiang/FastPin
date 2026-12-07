@@ -630,6 +630,11 @@ pub const ROWS: &[RowMeta] = &[
         title: "本地翻译方向",
         desc: "自动（中⇄英）、总是译成简体中文或总是译成英文。",
     },
+    RowMeta {
+        page: Page::Resources,
+        title: "本地模型空闲卸载",
+        desc: "本地 OCR 与本地翻译模型空闲多久后释放内存：立即、30 秒、1 分钟、5 分钟或 15 分钟。",
+    },
     // 数据管理
     RowMeta {
         page: Page::Data,
@@ -828,6 +833,7 @@ pub fn reset_page(settings: &mut Settings, page: Page) -> bool {
         Page::Resources => {
             settings.ocr = default.ocr.clone();
             settings.translation.local = default.translation.local.clone();
+            settings.local_model_idle_seconds = default.local_model_idle_seconds;
             true
         }
         _ => false,
@@ -891,6 +897,7 @@ pub fn copy_page_fields(dst: &mut Settings, src: &Settings, page: Page) {
         Page::Resources => {
             dst.ocr = src.ocr.clone();
             dst.translation.local = src.translation.local.clone();
+            dst.local_model_idle_seconds = src.local_model_idle_seconds;
         }
         _ => {}
     }
@@ -935,6 +942,7 @@ mod tests {
     fn all_non_default() -> Settings {
         let mut s = Settings {
             run_as_admin: true,
+            local_model_idle_seconds: 300,
             ..Settings::default()
         };
         s.ocr.models_dir = Some("D:/models/custom".into());
@@ -1452,6 +1460,7 @@ mod tests {
             Page::Resources => {
                 expected.ocr = default.ocr.clone();
                 expected.translation.local = default.translation.local.clone();
+                expected.local_model_idle_seconds = default.local_model_idle_seconds;
             }
             _ => {}
         }

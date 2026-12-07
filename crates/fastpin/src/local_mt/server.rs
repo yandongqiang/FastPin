@@ -1,6 +1,6 @@
 //! llama-server 子进程：按需拉起、只听 127.0.0.1、随机端口 + 随机 key、
 //! 放进 KILL_ON_JOB_CLOSE 的 Job（FastPin 无论怎么退出子进程都跟着结束）、
-//! 空闲按档案的 `idle_secs` 结束。翻译请求串行（一个 Mutex），P1a 不做并发。
+//! 空闲按设置「本地模型空闲卸载」结束（0 = 每次翻译完立即结束）。翻译请求串行（一个 Mutex），P1a 不做并发。
 
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
@@ -38,7 +38,6 @@ struct Running {
     port: u16,
     key: String,
     last_used: Instant,
-    idle: Duration,
 }
 
 impl Running {
@@ -203,7 +202,6 @@ fn spawn(profile: &'static ModelProfile, runtime: &Path, model: &Path) -> Result
             port,
             key,
             last_used: Instant::now(),
-            idle: Duration::from_secs(profile.idle_secs),
         };
         match wait_ready(&mut running) {
             Ok(()) => {
@@ -323,20 +321,35 @@ fn ensure_idle_thread() {
     });
 }
 
+/// 设置页改了「本地模型空闲卸载」后调用：唤醒空闲线程按新时长重新计时。
+/// 在锁内通知才不会丢唤醒；翻译进行中 `with_server` 会一直持锁，所以放到
+/// 一个短命线程里等，绝不阻塞 UI 线程。
+pub fn wake_idle() {
+    let _ = std::thread::Builder::new()
+        .name("local-mt-idle-wake".into())
+        .spawn(|| {
+            let _guard = SERVER.lock().unwrap_or_else(|p| p.into_inner());
+            IDLE.notify_all();
+        });
+}
+
+/// 每次醒来都重读配置里的时长。请求期间 `with_server` 一直持锁，所以「用完
+/// 立即卸载」是在整次翻译（含所有分块）结束后才结束进程，不会切在半途。
 fn idle_loop() {
     let mut guard = SERVER.lock().unwrap_or_else(|p| p.into_inner());
     loop {
+        let limit = crate::config::local_model_idle();
         let wait = match guard.as_ref() {
             None => Duration::from_secs(3600),
             Some(r) => {
-                if super::should_stop(r.last_used.elapsed(), r.idle) {
+                if super::should_stop(r.last_used.elapsed(), limit) {
                     if let Some(r) = guard.take() {
                         crate::perf::log_app("local_mt: llama-server idle, stopping");
                         r.kill();
                     }
                     continue;
                 }
-                r.idle.saturating_sub(r.last_used.elapsed()) + Duration::from_millis(200)
+                limit.saturating_sub(r.last_used.elapsed()) + Duration::from_millis(200)
             }
         };
         guard = IDLE

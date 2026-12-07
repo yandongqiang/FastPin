@@ -50,6 +50,8 @@ pub struct Palette {
     pub title_bar: Hsla,
     pub title_bar_border: Hsla,
     pub radius: Pixels,
+    /// The component theme's `radius_lg` (cards, popups).
+    pub radius_lg: Pixels,
     pub font_size: Pixels,
     pub dark: bool,
 }
@@ -106,6 +108,7 @@ fn palette_from(theme: &Theme) -> Palette {
         title_bar: colors.title_bar,
         title_bar_border: colors.title_bar_border,
         radius: theme.radius,
+        radius_lg: theme.radius_lg,
         font_size: theme.font_size,
         dark: theme.is_dark(),
     }
@@ -384,6 +387,67 @@ pub fn border() -> Hsla {
     current().border
 }
 
+// ---- corner radii ------------------------------------------------------------
+//
+// 与 gpui-component 自己的控件同一套档位：`radius`（默认 6）给按钮、输入框、
+// 下拉等常规控件；`radius_lg`（默认 8）给卡片、弹出列表等大面；`radius_sm`
+// = radius / 2 给更小的块；`radius_full` 在主题 radius 为 0 时也变成 0，
+// 让「方角主题」整体变方，不留几个永远是胶囊的元素。主题 JSON 里的
+// `radius` / `radius.lg` 改了，这里跟着变（apply_theme 刷新快照）。
+
+/// Corner radius for general controls (buttons, inputs, dropdowns).
+pub fn radius() -> Pixels {
+    current().radius
+}
+
+/// Corner radius for large surfaces (cards, popup lists).
+pub fn radius_lg() -> Pixels {
+    current().radius_lg
+}
+
+/// Half of [`radius`], for small chips and inset thumbnails.
+pub fn radius_sm() -> Pixels {
+    current().radius / 2.
+}
+
+/// Capsule radius, or square when the theme radius is 0 (mirrors
+/// gpui-component's `Theme::radius_full`).
+pub fn radius_full() -> Pixels {
+    radius_full_for(current().radius)
+}
+
+fn radius_full_for(radius: Pixels) -> Pixels {
+    if radius <= gpui::px(0.) {
+        gpui::px(0.)
+    } else {
+        gpui::px(9999.)
+    }
+}
+
+/// Switch track/knob radius: a capsule while the theme radius is at least
+/// 4px, otherwise the theme radius itself (gpui-component's `Switch` rule).
+pub fn switch_radius(height: Pixels) -> Pixels {
+    switch_radius_for(current().radius, height)
+}
+
+fn switch_radius_for(radius: Pixels, height: Pixels) -> Pixels {
+    if radius >= gpui::px(4.) {
+        height / 2.
+    } else {
+        radius
+    }
+}
+
+/// Checkbox box radius: the theme radius capped at 4px (gpui-component's
+/// `Checkbox` rule).
+pub fn checkbox_radius() -> Pixels {
+    checkbox_radius_for(current().radius)
+}
+
+fn checkbox_radius_for(radius: Pixels) -> Pixels {
+    radius.min(gpui::px(4.))
+}
+
 /// Body font size from the component theme, for consumers that live outside
 /// GPUI (the owner-drawn tray menu). Corner radius is carried in [`Palette`]
 /// too, but the Win32 popup menu draws its own frame, so no GDI consumer can
@@ -546,6 +610,51 @@ mod tests {
         apply_theme(&other);
         assert_eq!(light, current());
         assert_ne!(light.primary, once.primary);
+
+        // 圆角取值器读的就是刚应用的主题（主题 JSON 的 radius / radius.lg）。
+        let mut square = Theme::from(&*ThemeColor::light());
+        square.radius = gpui::px(10.);
+        square.radius_lg = gpui::px(14.);
+        apply_theme(&square);
+        assert_eq!(radius(), gpui::px(10.));
+        assert_eq!(radius_lg(), gpui::px(14.));
+        assert_eq!(radius_sm(), gpui::px(5.));
+        assert_eq!(checkbox_radius(), gpui::px(4.));
+        assert_eq!(switch_radius(gpui::px(22.)), gpui::px(11.));
+        assert!(radius_full() > gpui::px(100.));
+        square.radius = gpui::px(0.);
+        apply_theme(&square);
+        assert_eq!(radius(), gpui::px(0.));
+        assert_eq!(radius_full(), gpui::px(0.));
+        assert_eq!(switch_radius(gpui::px(22.)), gpui::px(0.));
+        apply_theme(&other);
+        assert_eq!(light, current());
+    }
+
+    #[test]
+    fn default_theme_radii_match_gpui_component() {
+        // 默认主题 radius 6 / radius.lg 8；设置窗口在默认主题下的外观由此决定。
+        let p = palette_from(&light_theme());
+        assert_eq!(p.radius, gpui::px(6.));
+        assert_eq!(p.radius_lg, gpui::px(8.));
+        let d = palette_from(&Theme::from(&*ThemeColor::dark()));
+        assert_eq!((d.radius, d.radius_lg), (p.radius, p.radius_lg));
+    }
+
+    #[test]
+    fn derived_radius_rules_follow_gpui_component() {
+        use gpui::px;
+        // Switch: capsule at radius >= 4, else the theme radius.
+        assert_eq!(switch_radius_for(px(6.), px(22.)), px(11.));
+        assert_eq!(switch_radius_for(px(4.), px(16.)), px(8.));
+        assert_eq!(switch_radius_for(px(2.), px(22.)), px(2.));
+        assert_eq!(switch_radius_for(px(0.), px(22.)), px(0.));
+        // Checkbox: theme radius capped at 4.
+        assert_eq!(checkbox_radius_for(px(6.)), px(4.));
+        assert_eq!(checkbox_radius_for(px(2.)), px(2.));
+        // Full: square only when the theme is square.
+        assert_eq!(radius_full_for(px(0.)), px(0.));
+        assert!(radius_full_for(px(1.)) > px(100.));
     }
 
     #[test]
@@ -592,6 +701,7 @@ mod tests {
         assert_eq!(p.title_bar, tokens.title_bar);
         assert_eq!(p.title_bar_border, tokens.title_bar_border);
         assert_eq!(p.radius, theme.radius);
+        assert_eq!(p.radius_lg, theme.radius_lg);
         assert_eq!(p.font_size, theme.font_size);
         // The pairings the chrome actually paints with.
         assert_eq!(p.on_accent, tokens.primary_foreground);

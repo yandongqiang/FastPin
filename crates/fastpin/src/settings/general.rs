@@ -295,7 +295,7 @@ impl SettingsView {
                             .flex_row()
                             .items_center()
                             .gap(px(8.))
-                            .child(div().w(px(7.)).h(px(7.)).rounded(px(4.)).bg(
+                            .child(div().w(px(7.)).h(px(7.)).rounded(theme::radius_full()).bg(
                                 if engine.available {
                                     theme::success()
                                 } else {

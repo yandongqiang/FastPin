@@ -750,7 +750,7 @@ impl SettingsView {
                 .flex_none()
                 .w(px(18.))
                 .h(px(18.))
-                .rounded_full()
+                .rounded(theme::radius_full())
                 .bg(rgb)
                 .border_1()
                 .border_color(theme::border())

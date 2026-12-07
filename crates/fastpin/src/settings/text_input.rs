@@ -518,7 +518,9 @@ impl Render for TextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
-            .h(px(32.))
+            // 扁平输入框嵌在外层容器里（标题栏搜索框），高度跟随容器。
+            .when(flat, |el| el.h_full())
+            .when(!flat, |el| el.h(px(32.)))
             .px(px(8.))
             .flex()
             .items_center()

@@ -1,4 +1,4 @@
-//! 截屏页的「文字样式」分组：文字 / 气泡工具的默认样式（`screenshot.textStyle`）。
+//! 标注页的「文字样式」分组：文字 / 气泡工具的默认样式（`screenshot.textStyle`）。
 //!
 //! 同一份配置也由截图 / 贴图编辑器在会话结束时写回。落盘时 `persist` 逐字段
 //! 合并：本页改过的项用本页的值，没改过的项保留编辑器写入的最新值；保存成功
@@ -197,7 +197,7 @@ impl SettingsView {
     /// 的那一格；回填的文本解析出来与配置相同，观察者不会再触发落盘。
     pub(super) fn sync_text_style_inputs(&mut self, cx: &mut Context<Self>) {
         let ts = self.settings.screenshot.text_style.clone();
-        let t = &self.screenshot.text;
+        let t = &self.annotation.text;
         let jobs: [SyncJob; 5] = [
             (t.font_size.clone(), font_size_text(&ts), same_number),
             (t.color.clone(), ts.color.clone(), same_text_color),
@@ -225,7 +225,7 @@ impl SettingsView {
         }
     }
 
-    /// 编辑器在开窗期间写回的文字样式同步到本页（切到截屏页时调用）。本页
+    /// 编辑器在开窗期间写回的文字样式同步到本页（切到标注页时调用）。本页
     /// 有未落盘的改动（上次保存失败）时不动，留给下次保存按逐字段合并处理。
     pub(super) fn refresh_text_style_from_config(&mut self, cx: &mut Context<Self>) {
         if self.settings.screenshot.text_style != self.baseline.screenshot.text_style {
@@ -247,7 +247,7 @@ impl SettingsView {
 
     /// 字号档位 / 颜色色板：写进输入框，由输入框的观察者统一校验并落盘。
     fn set_text_style_input(&mut self, which: TextStyleInput, text: &str, cx: &mut Context<Self>) {
-        let t = &self.screenshot.text;
+        let t = &self.annotation.text;
         let input = match which {
             TextStyleInput::FontSize => t.font_size.clone(),
             TextStyleInput::Color => t.color.clone(),
@@ -257,10 +257,10 @@ impl SettingsView {
         input.update(cx, |i, cx| i.set_text(text, cx));
     }
 
-    /// 截屏页「文字样式」分组的各行。
+    /// 标注页「文字样式」分组的各行。
     pub(super) fn text_style_rows(&self, cx: &mut Context<Self>) -> Vec<gpui::Div> {
         let ts = &self.settings.screenshot.text_style;
-        let t = &self.screenshot.text;
+        let t = &self.annotation.text;
 
         // 字号：输入框 + S/M/L/XL 档位（与编辑器文字样式弹窗同一组值）。
         let size_now = parse_in_range(

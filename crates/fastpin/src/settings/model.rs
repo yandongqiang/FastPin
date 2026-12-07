@@ -13,6 +13,7 @@ use crate::config::Settings;
 pub enum Page {
     General,
     Screenshot,
+    Annotation,
     Record,
     History,
     Output,
@@ -26,9 +27,10 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 12] = [
+    pub const ALL: [Page; 13] = [
         Page::General,
         Page::Screenshot,
+        Page::Annotation,
         Page::Record,
         Page::History,
         Page::Output,
@@ -47,6 +49,7 @@ impl Page {
         match self {
             Page::General => "general",
             Page::Screenshot => "screenshot",
+            Page::Annotation => "annotation",
             Page::Record => "record",
             Page::History => "history",
             Page::Output => "output",
@@ -64,6 +67,7 @@ impl Page {
         match self {
             Page::General => "常规",
             Page::Screenshot => "截图",
+            Page::Annotation => "标注",
             Page::Record => "录屏",
             Page::History => "历史图片",
             Page::Output => "输出",
@@ -81,14 +85,15 @@ impl Page {
         match self {
             Page::General => "启动与语言等基础行为。",
             Page::Screenshot => "调整截屏功能的相关设置。",
+            Page::Annotation => "标注工具的默认颜色、线条粗细与文字样式。",
             Page::Record => "录屏方式、编码与输出。",
             Page::History => "查看、复制或删除已保存的截图历史。",
             Page::Output => "保存位置与导出的水印。",
             Page::Pin => "贴图的默认行为与编辑工具栏。",
-            Page::Appearance => "界面主题与标注外观。",
+            Page::Appearance => "界面主题。",
             Page::Hotkey => "全局快捷键，在任何界面都可以触发。",
-            Page::Translate => "翻译、取字与表格识别使用的云端接口配置。",
-            Page::Resources => "本地 OCR 识别引擎与模型目录。",
+            Page::Translate => "翻译与表格识别使用的云端 API 配置。",
+            Page::Resources => "OCR 识别引擎（本地或云端 API）与本地模型目录。",
             Page::Data => "数据目录、日志、存储占用与截图历史。",
             Page::About => "版本信息与更新检查。",
         }
@@ -98,6 +103,7 @@ impl Page {
         match self {
             Page::General => "settings/general.svg",
             Page::Screenshot => "settings/screenshot.svg",
+            Page::Annotation => "toolbar/pen.svg",
             Page::Record => "settings/record.svg",
             Page::History => "settings/history.svg",
             Page::Output => "settings/output.svg",
@@ -118,6 +124,7 @@ impl Page {
             self,
             Page::General
                 | Page::Screenshot
+                | Page::Annotation
                 | Page::Pin
                 | Page::Output
                 | Page::Appearance
@@ -209,21 +216,6 @@ pub const ROWS: &[RowMeta] = &[
     },
     RowMeta {
         page: Page::Screenshot,
-        title: "默认颜色",
-        desc: "新画笔、形状和文字标注的颜色。",
-    },
-    RowMeta {
-        page: Page::Screenshot,
-        title: "线条粗细",
-        desc: "画笔、形状和箭头的描边宽度。",
-    },
-    RowMeta {
-        page: Page::Screenshot,
-        title: "马赛克大小",
-        desc: "马赛克涂抹的格子边长，单位是图像像素。",
-    },
-    RowMeta {
-        page: Page::Screenshot,
         title: "自动滚动间隔",
         desc: "长截图自动滚动时两次滚动之间的等待时间，间隔越短滚动越快。",
     },
@@ -277,49 +269,65 @@ pub const ROWS: &[RowMeta] = &[
         title: "选区边框线颜色",
         desc: "设置截屏选区边框线的颜色。",
     },
-    // 截屏页「文字样式」分组。
+    // 标注
     RowMeta {
-        page: Page::Screenshot,
+        page: Page::Annotation,
+        title: "默认颜色",
+        desc: "新画笔、形状和文字标注的颜色。",
+    },
+    RowMeta {
+        page: Page::Annotation,
+        title: "线条粗细",
+        desc: "画笔、形状和箭头的描边宽度。",
+    },
+    RowMeta {
+        page: Page::Annotation,
+        title: "马赛克大小",
+        desc: "马赛克涂抹的格子边长，单位是图像像素。",
+    },
+    // 标注页「文字样式」分组。
+    RowMeta {
+        page: Page::Annotation,
         title: "文字字号",
         desc: "文字和气泡的默认字号，范围 10~72 像素；S / M / L / XL 对应 24 / 30 / 42 / 54。",
     },
     RowMeta {
-        page: Page::Screenshot,
+        page: Page::Annotation,
         title: "文字粗体",
         desc: "新建文字和气泡默认使用粗体。",
     },
     RowMeta {
-        page: Page::Screenshot,
+        page: Page::Annotation,
         title: "文字对齐",
         desc: "多行文字在文字框或气泡里的默认对齐方式。",
     },
     RowMeta {
-        page: Page::Screenshot,
+        page: Page::Annotation,
         title: "文字颜色",
         desc: "「自动」跟随描边色，带填充时按填充深浅取黑或白；也可以指定颜色，不透明度仍跟标注的不透明度。",
     },
     RowMeta {
-        page: Page::Screenshot,
+        page: Page::Annotation,
         title: "文字轮廓粗细",
         desc: "文字外圈描边的宽度，范围 0~6 像素，0 为无轮廓。",
     },
     RowMeta {
-        page: Page::Screenshot,
+        page: Page::Annotation,
         title: "文字轮廓颜色",
         desc: "文字外圈描边的颜色，支持 #RRGGBB 或 #AARRGGBB。",
     },
     RowMeta {
-        page: Page::Screenshot,
+        page: Page::Annotation,
         title: "文字边框",
         desc: "文字工具默认的边框：无边框、矩形、椭圆或菱形。",
     },
     RowMeta {
-        page: Page::Screenshot,
+        page: Page::Annotation,
         title: "气泡主体",
         desc: "气泡工具默认的主体形状：矩形、椭圆、菱形或思考（云朵）。",
     },
     RowMeta {
-        page: Page::Screenshot,
+        page: Page::Annotation,
         title: "边框圆角",
         desc: "矩形、菱形边框和气泡的圆角半径，范围 0~24 像素（菱形最多取短边的 1/4）。",
     },
@@ -540,7 +548,7 @@ pub const ROWS: &[RowMeta] = &[
         title: "全屏截图",
         desc: "抓取当前显示器并保存 PNG。",
     },
-    // 云服务（翻译 / 取字 / 表格识别共用用户自己的 API）
+    // 云服务（翻译 / 表格识别 / 云端 OCR 共用用户自己的 API）
     RowMeta {
         page: Page::Translate,
         title: "API 列表",
@@ -550,11 +558,6 @@ pub const ROWS: &[RowMeta] = &[
         page: Page::Translate,
         title: "API 名称",
         desc: "这条记录的名称，用于识别引擎下拉中区分；保存后生成一条记录。",
-    },
-    RowMeta {
-        page: Page::Translate,
-        title: "OCR 识别引擎",
-        desc: "本地识别，或选择某条已保存的云端 API 识别图片文字。",
     },
     RowMeta {
         page: Page::Translate,
@@ -604,8 +607,13 @@ pub const ROWS: &[RowMeta] = &[
     // 文本识别
     RowMeta {
         page: Page::Resources,
-        title: "识别引擎",
-        desc: "本地识别，截图不会离开这台机器。",
+        title: "OCR 识别引擎",
+        desc: "本地识别，或选择某条已保存的云端 API 识别图片文字。",
+    },
+    RowMeta {
+        page: Page::Resources,
+        title: "本地模型",
+        desc: "本地识别使用的模型是否齐全。",
     },
     RowMeta {
         page: Page::Resources,
@@ -741,9 +749,7 @@ pub fn reset_page(settings: &mut Settings, page: Page) -> bool {
         Page::Screenshot => {
             settings.screenshot.hidden_toolbar_items =
                 default.screenshot.hidden_toolbar_items.clone();
-            settings.screenshot.annotation = default.screenshot.annotation.clone();
-            // 文字默认样式（本页「文字样式」分组，编辑器也会写回），随本页重置。
-            settings.screenshot.text_style = default.screenshot.text_style.clone();
+            // 标注默认值（annotation / text_style）归「标注」页，这里不碰。
             settings.screenshot.smart_selection = default.screenshot.smart_selection;
             settings.screenshot.auto_scroll = default.screenshot.auto_scroll.clone();
             // 截屏页新增的配置，逐项回到默认，避免重置按钮留下半页旧值。
@@ -766,6 +772,12 @@ pub fn reset_page(settings: &mut Settings, page: Page) -> bool {
             settings.screenshot.selection_border_width = default.screenshot.selection_border_width;
             settings.screenshot.selection_border_color =
                 default.screenshot.selection_border_color.clone();
+            true
+        }
+        Page::Annotation => {
+            settings.screenshot.annotation = default.screenshot.annotation.clone();
+            // 文字默认样式（本页「文字样式」分组，编辑器也会写回），随本页重置。
+            settings.screenshot.text_style = default.screenshot.text_style.clone();
             true
         }
         Page::Pin => {
@@ -821,8 +833,6 @@ pub fn copy_page_fields(dst: &mut Settings, src: &Settings, page: Page) {
             let d = &mut dst.screenshot;
             let s = &src.screenshot;
             d.hidden_toolbar_items = s.hidden_toolbar_items.clone();
-            d.annotation = s.annotation.clone();
-            d.text_style = s.text_style.clone();
             d.smart_selection = s.smart_selection;
             d.auto_scroll = s.auto_scroll.clone();
             d.capture_mode = s.capture_mode;
@@ -841,6 +851,10 @@ pub fn copy_page_fields(dst: &mut Settings, src: &Settings, page: Page) {
             d.selection_border_style = s.selection_border_style;
             d.selection_border_width = s.selection_border_width;
             d.selection_border_color = s.selection_border_color.clone();
+        }
+        Page::Annotation => {
+            dst.screenshot.annotation = src.screenshot.annotation.clone();
+            dst.screenshot.text_style = src.screenshot.text_style.clone();
         }
         Page::Pin => dst.pin = src.pin.clone(),
         Page::Output => {
@@ -1027,7 +1041,7 @@ mod tests {
             assert!(!ids.contains(&page.id()), "duplicate nav id for {page:?}");
             ids.push(page.id());
         }
-        assert_eq!(Page::ALL.len(), 12);
+        assert_eq!(Page::ALL.len(), 13);
     }
 
     /// A page with no rows would render as an unexplained blank pane.
@@ -1098,6 +1112,101 @@ mod tests {
         assert_eq!(Page::Screenshot.desc(), "调整截屏功能的相关设置。");
     }
 
+    /// 标注默认值从「截图」页拆到「标注」页：搜索要跳到新页，截图页不再列出。
+    #[test]
+    fn annotation_rows_moved_to_annotation_page() {
+        let moved = [
+            "默认颜色",
+            "线条粗细",
+            "马赛克大小",
+            "文字字号",
+            "文字粗体",
+            "文字对齐",
+            "文字颜色",
+            "文字轮廓粗细",
+            "文字轮廓颜色",
+            "文字边框",
+            "气泡主体",
+            "边框圆角",
+        ];
+        for title in moved {
+            let hits: Vec<_> = search(title)
+                .into_iter()
+                .filter(|r| r.title == title)
+                .collect();
+            assert_eq!(hits.len(), 1, "'{title}' must have exactly one row");
+            assert_eq!(hits[0].page, Page::Annotation, "'{title}' not on 标注");
+        }
+        assert!(rows_of(Page::Screenshot).all(|r| !moved.contains(&r.title)));
+        assert_eq!(rows_of(Page::Annotation).count(), moved.len());
+        // 侧栏顺序：紧跟在「截图」后面。
+        let pos = |p: Page| Page::ALL.iter().position(|x| *x == p).unwrap();
+        assert_eq!(pos(Page::Annotation), pos(Page::Screenshot) + 1);
+        assert_eq!(Page::Annotation.title(), "标注");
+        assert_eq!(Page::Annotation.id(), "annotation");
+        assert!(Page::Annotation.has_config());
+        // 外观页只剩主题，描述不再提标注。
+        assert!(!Page::Appearance.desc().contains("标注"));
+    }
+
+    /// 「截图」页重置不再碰标注默认值；「标注」页重置只碰标注默认值。
+    #[test]
+    fn screenshot_and_annotation_resets_are_disjoint() {
+        let original = all_non_default();
+        let default = Settings::default();
+
+        let mut s = original.clone();
+        assert!(reset_page(&mut s, Page::Screenshot));
+        let ann = |a: &crate::config::Annotation| serde_json::to_value(a).expect("serializes");
+        assert_eq!(
+            ann(&s.screenshot.annotation),
+            ann(&original.screenshot.annotation)
+        );
+        assert_eq!(s.screenshot.text_style, original.screenshot.text_style);
+        assert_eq!(s.screenshot.show_cursor, default.screenshot.show_cursor);
+        assert_eq!(
+            s.screenshot.hidden_toolbar_items,
+            default.screenshot.hidden_toolbar_items
+        );
+
+        let mut s = original.clone();
+        assert!(reset_page(&mut s, Page::Annotation));
+        assert_eq!(
+            ann(&s.screenshot.annotation),
+            ann(&default.screenshot.annotation)
+        );
+        assert_eq!(s.screenshot.text_style, default.screenshot.text_style);
+        assert_eq!(s.screenshot.show_cursor, original.screenshot.show_cursor);
+        assert_eq!(
+            s.screenshot.hidden_toolbar_items,
+            original.screenshot.hidden_toolbar_items
+        );
+    }
+
+    /// OCR 识别引擎搬到「文本识别」页，与原来的静态「识别引擎」行合并成一个
+    /// 下拉；翻译识别引擎留在「云服务」页。
+    #[test]
+    fn ocr_engine_row_lives_on_resources_page() {
+        let hits: Vec<_> = search("OCR 识别引擎")
+            .into_iter()
+            .filter(|r| r.title == "OCR 识别引擎")
+            .collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].page, Page::Resources);
+        assert!(rows_of(Page::Resources).all(|r| r.title != "识别引擎"));
+        assert!(rows_of(Page::Translate).any(|r| r.title == "翻译识别引擎"));
+        assert!(rows_of(Page::Translate).all(|r| r.title != "OCR 识别引擎"));
+        // 引擎选择写的是 settings.ocr，正好归「文本识别」页重置。
+        let mut s = all_non_default();
+        s.ocr.provider = crate::config::RecognitionProvider::Cloud;
+        s.ocr.api_id = "api-1".into();
+        let mut t = s.clone();
+        assert!(reset_page(&mut t, Page::Translate));
+        assert_eq!(t.ocr.provider, crate::config::RecognitionProvider::Cloud);
+        assert!(reset_page(&mut s, Page::Resources));
+        assert_eq!(s.ocr.provider, Settings::default().ocr.provider);
+    }
+
     #[test]
     fn every_rendered_tool_launcher_and_scroll_row_is_searchable() {
         for (query, page) in [
@@ -1155,7 +1264,6 @@ mod tests {
         for title in [
             "API 列表",
             "API 名称",
-            "OCR 识别引擎",
             "翻译识别引擎",
             "接口地址",
             "API Key",
@@ -1176,7 +1284,7 @@ mod tests {
         assert_eq!(Page::Translate.title(), "云服务");
         assert_eq!(
             Page::Translate.desc(),
-            "翻译、取字与表格识别使用的云端接口配置。"
+            "翻译与表格识别使用的云端 API 配置。"
         );
         // 本地翻译的旧搜索词必须彻底消失，避免搜到不存在的控件。
         for title in ["默认翻译服务", "我的服务", "安装状态", "本地推理线程数"]
@@ -1279,8 +1387,6 @@ mod tests {
             Page::Screenshot => {
                 let d = &default.screenshot;
                 expected.screenshot.hidden_toolbar_items = d.hidden_toolbar_items.clone();
-                expected.screenshot.annotation = d.annotation.clone();
-                expected.screenshot.text_style = d.text_style.clone();
                 expected.screenshot.smart_selection = d.smart_selection;
                 expected.screenshot.auto_scroll = d.auto_scroll.clone();
                 expected.screenshot.capture_mode = d.capture_mode;
@@ -1299,6 +1405,10 @@ mod tests {
                 expected.screenshot.selection_border_style = d.selection_border_style;
                 expected.screenshot.selection_border_width = d.selection_border_width;
                 expected.screenshot.selection_border_color = d.selection_border_color.clone();
+            }
+            Page::Annotation => {
+                expected.screenshot.annotation = default.screenshot.annotation.clone();
+                expected.screenshot.text_style = default.screenshot.text_style.clone();
             }
             Page::Pin => expected.pin = default.pin.clone(),
             Page::Output => {

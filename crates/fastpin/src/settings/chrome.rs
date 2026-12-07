@@ -7,6 +7,8 @@ pub(super) const INLINE_FIELD_W: f32 = 220.;
 
 /// Gap between the closed dropdown and its option list.
 pub(super) const DROPDOWN_TOP: f32 = widgets::ROW_MIN_H + 4.;
+/// 标题栏搜索框的高度；标题栏本身 34px。
+pub(super) const SEARCH_H: f32 = 26.;
 
 /// The FastPin mark, decoded once per process.
 ///
@@ -170,7 +172,7 @@ impl SettingsView {
     ///
     /// This is the only place the product title is drawn; the left rail starts
     /// with its navigation items.
-    pub(super) fn titlebar(&self) -> impl IntoElement {
+    pub(super) fn titlebar(&self, search_focused: bool) -> impl IntoElement {
         gpui_kit::component::TitleBar::new()
             .pl(px(14.))
             .child(
@@ -203,7 +205,7 @@ impl SettingsView {
                     .min_w(px(0.))
                     .items_center()
                     .justify_center()
-                    .child(self.search_field()),
+                    .child(self.search_field(search_focused)),
             )
     }
 
@@ -262,25 +264,33 @@ impl SettingsView {
     /// the title bar marks its whole strip as a drag area, and without it the
     /// drag hitbox wins the OS hit test over the field, so clicks would move
     /// the window instead of focusing the input.
-    fn search_field(&self) -> impl IntoElement {
+    ///
+    /// 26px 高、6px 圆角的圆角矩形（原来是 32px 高、16px 圆角的胶囊形），在
+    /// 34px 的标题栏里上下各留 4px；圆角与本窗口按钮 / 下拉一致。聚焦时边框
+    /// 换成强调色，与窗口里其它输入框一致。
+    fn search_field(&self, focused: bool) -> impl IntoElement {
         div()
             .occlude()
             .w(px(480.))
-            .h(px(32.))
-            .px(px(10.))
+            .h(px(SEARCH_H))
+            .px(px(8.))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.))
-            .rounded(px(16.))
+            .gap(px(6.))
+            .rounded(px(6.))
             .bg(widgets::input_bg())
             .border_1()
-            .border_color(theme::border())
+            .border_color(if focused {
+                widgets::accent()
+            } else {
+                theme::border()
+            })
             .child(
                 gpui::svg()
                     .path("settings/search.svg")
-                    .w(px(14.))
-                    .h(px(14.))
+                    .w(px(13.))
+                    .h(px(13.))
                     .flex_none()
                     .text_color(theme::secondary_fg()),
             )
@@ -398,6 +408,7 @@ impl SettingsView {
         match self.page {
             Page::General => self.page_general(cx).into_any_element(),
             Page::Screenshot => self.page_screenshot(cx).into_any_element(),
+            Page::Annotation => self.page_annotation(cx).into_any_element(),
             Page::Record => {
                 debug_assert!(self.page.unsupported());
                 self.page_unsupported(self.page).into_any_element()

@@ -270,11 +270,25 @@ impl SettingsView {
             Some(p) => p.display().to_string().into(),
             None => format!("默认：{}", engine.default_dir).into(),
         };
+        // OCR 识别引擎：本地识别，或某条在「云服务」页保存的 API（把图片发给
+        // 多模态模型）。API 列表与这里共用 `settings.translation.apis`，在云服务
+        // 页增删记录后这里的下拉下一帧就会跟着变。
+        let ocr_engine = self.api_engine_row(
+            cx,
+            SelectId::OcrProvider,
+            "OCR 识别引擎",
+            "本地识别使用下面的模型，截图不会离开这台机器；选择某条在「云服务」页保存的 API 则云端识别，把图片发给多模态模型。",
+            self.settings.ocr.provider,
+            &self.settings.ocr.api_id,
+            "本地识别",
+            Self::set_ocr_engine,
+        );
         div()
             .flex()
             .flex_col()
             .child(widgets::rows(vec![
-                widgets::row("识别引擎", "本地识别，截图不会离开这台机器。").child(
+                ocr_engine,
+                widgets::row("本地模型", "本地识别使用的模型是否齐全。").child(
                     widgets::control(
                         div()
                             .flex()

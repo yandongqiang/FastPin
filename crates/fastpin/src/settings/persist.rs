@@ -882,7 +882,7 @@ mod tests {
         );
     }
 
-    /// 全局重置与「截图」页重置都把文字样式整份带回默认，编辑器写过的值也不留。
+    /// 全局重置与「标注」页重置都把文字样式整份带回默认，编辑器写过的值也不留。
     #[test]
     fn resets_bring_text_style_back_to_defaults_over_editor_values() {
         let defaults = Settings::default();
@@ -896,10 +896,17 @@ mod tests {
 
         // 单页重置：开窗快照恰好就是默认值，差异判断看不出来，靠 force_page。
         let mut snapshot = defaults.clone();
-        assert!(model::reset_page(&mut snapshot, Page::Screenshot));
+        assert!(model::reset_page(&mut snapshot, Page::Annotation));
         let page =
-            settings_persist_merge(&latest, &snapshot, &defaults, false, Some(Page::Screenshot));
+            settings_persist_merge(&latest, &snapshot, &defaults, false, Some(Page::Annotation));
         assert_eq!(page.screenshot.text_style, defaults.screenshot.text_style);
+
+        // 「截图」页重置不再带走文字样式（它归「标注」页）。
+        let mut snapshot = defaults.clone();
+        assert!(model::reset_page(&mut snapshot, Page::Screenshot));
+        let shot =
+            settings_persist_merge(&latest, &snapshot, &defaults, false, Some(Page::Screenshot));
+        assert_eq!(shot.screenshot.text_style, latest.screenshot.text_style);
 
         // 别的页重置不碰文字样式。
         let other =

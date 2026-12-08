@@ -46,6 +46,8 @@ pub const TABLE: &str = "table";
 pub const LATEX: &str = "latex";
 pub const BARCODE: &str = "barcode";
 pub const LONG_CAPTURE: &str = "longCapture";
+/// 录选区（或与选区重合的窗口）；在遮罩上点它先结束截图再开始录屏。
+pub const RECORD: &str = "record";
 pub const PIN: &str = "pin";
 pub const SAVE: &str = "save";
 pub const COMPLETE: &str = "complete";
@@ -150,6 +152,7 @@ pub const CUSTOMIZABLE: &[&str] = &[
     TRANSLATE,
     BARCODE,
     LONG_CAPTURE,
+    RECORD,
     PIN,
     SAVE,
     LINE_SOLID,
@@ -181,6 +184,7 @@ pub const PHASE1_ITEMS: &[&str] = &[
     TRANSLATE,
     BARCODE,
     LONG_CAPTURE,
+    RECORD,
     PIN,
     SAVE,
     COMPLETE,
@@ -478,6 +482,7 @@ pub fn icon_path(id: &str) -> Option<&'static str> {
         LATEX => "toolbar/latex.svg",
         BARCODE => "toolbar/barcode.svg",
         LONG_CAPTURE => "toolbar/longCapture.svg",
+        RECORD => "toolbar/record.svg",
         PIN => "toolbar/pin.svg",
         SAVE => "toolbar/save.svg",
         COMPLETE => "toolbar/complete.svg",
@@ -552,6 +557,7 @@ pub fn label(id: &str) -> &'static str {
         LATEX => "识别",
         BARCODE => "条码/二维码",
         LONG_CAPTURE => "长截图",
+        RECORD => "录屏",
         PIN => "钉住",
         SAVE => "保存",
         COMPLETE => "完成",

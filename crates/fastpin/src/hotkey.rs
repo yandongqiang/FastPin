@@ -7,6 +7,7 @@ use std::sync::Mutex;
 pub const VK_SNAPSHOT: u16 = 0x2C;
 pub const VK_A: u16 = 0x41;
 pub const VK_W: u16 = 0x57;
+pub const VK_R: u16 = 0x52;
 
 /// fallback 模式下 RegisterHotKey 被其它程序占用而失败的记录。hook 在每次
 /// （重）注册前清零、失败时填入；设置页录制完成后取走并显示明确错误。
@@ -82,6 +83,8 @@ pub enum HotkeyAction {
     Region,
     CopyOnly,
     Fullscreen,
+    /// 开始录屏；录制中再按一次就是停止。
+    Record,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,15 +131,18 @@ pub struct HotkeyBindings {
     pub region: Hotkey,
     pub copy_only: Hotkey,
     pub fullscreen: Hotkey,
+    pub record: Hotkey,
 }
 
 impl HotkeyBindings {
-    /// Defaults: Ctrl+Alt+A (region), Ctrl+Alt+W (copy only), PrtSc (fullscreen).
+    /// Defaults: Ctrl+Alt+A (region), Ctrl+Alt+W (copy only), PrtSc (fullscreen),
+    /// Ctrl+Alt+R (record).
     pub fn poc_defaults() -> Self {
         Self {
             region: Hotkey::new(true, true, false, false, VK_A),
             copy_only: Hotkey::new(true, true, false, false, VK_W),
             fullscreen: Hotkey::new(false, false, false, false, VK_SNAPSHOT),
+            record: Hotkey::new(true, true, false, false, VK_R),
         }
     }
 
@@ -154,12 +160,14 @@ impl HotkeyBindings {
             region: parse(&stored.region).unwrap_or(d.region),
             copy_only: parse(&stored.copy_only).unwrap_or(d.copy_only),
             fullscreen: parse(&stored.fullscreen).unwrap_or(d.fullscreen),
+            record: parse(&stored.record).unwrap_or(d.record),
         };
         let mut used: Vec<Hotkey> = Vec::new();
         for (action, default) in [
             (HotkeyAction::Region, d.region),
             (HotkeyAction::CopyOnly, d.copy_only),
             (HotkeyAction::Fullscreen, d.fullscreen),
+            (HotkeyAction::Record, d.record),
         ] {
             let current = bindings.binding_for(action);
             if used.contains(&current) {
@@ -184,6 +192,7 @@ impl HotkeyBindings {
             HotkeyAction::Region => self.region = hotkey,
             HotkeyAction::CopyOnly => self.copy_only = hotkey,
             HotkeyAction::Fullscreen => self.fullscreen = hotkey,
+            HotkeyAction::Record => self.record = hotkey,
         }
     }
 
@@ -192,6 +201,7 @@ impl HotkeyBindings {
             HotkeyAction::Region => self.region,
             HotkeyAction::CopyOnly => self.copy_only,
             HotkeyAction::Fullscreen => self.fullscreen,
+            HotkeyAction::Record => self.record,
         }
     }
 
@@ -204,6 +214,9 @@ impl HotkeyBindings {
         }
         if self.fullscreen.matches(ev) {
             return Some(HotkeyAction::Fullscreen);
+        }
+        if self.record.matches(ev) {
+            return Some(HotkeyAction::Record);
         }
         None
     }
@@ -457,6 +470,7 @@ mod tests {
             region: "Ctrl+Nonsense".into(),
             copy_only: String::new(),
             fullscreen: "Shift+F5".into(),
+            ..Default::default()
         };
         let b = HotkeyBindings::from_settings(&stored);
         assert_eq!(b.region, HotkeyBindings::poc_defaults().region);
@@ -472,6 +486,7 @@ mod tests {
             region: "Ctrl+Alt+A".into(),
             copy_only: "Ctrl+Alt+A".into(),
             fullscreen: "PrtSc".into(),
+            ..Default::default()
         };
         let b = HotkeyBindings::from_settings(&stored);
         assert_eq!(b.region, HotkeyBindings::poc_defaults().region);
@@ -496,6 +511,7 @@ mod tests {
             region: "Ctrl+Alt+W".into(),
             copy_only: "Ctrl+Alt+W".into(),
             fullscreen: "PrtSc".into(),
+            ..Default::default()
         };
         let b = HotkeyBindings::from_settings(&stored);
         assert_eq!(b.region, HotkeyBindings::poc_defaults().copy_only);
@@ -597,6 +613,7 @@ mod tests {
             region: "A".into(),
             copy_only: "F5".into(),
             fullscreen: "PrtSc".into(),
+            ..Default::default()
         };
         let b = HotkeyBindings::from_settings(&stored);
         let d = HotkeyBindings::poc_defaults();
@@ -612,6 +629,7 @@ mod tests {
             region: Hotkey::new(false, false, false, false, VK_A),
             copy_only: HotkeyBindings::poc_defaults().copy_only,
             fullscreen: HotkeyBindings::poc_defaults().fullscreen,
+            record: HotkeyBindings::poc_defaults().record,
         };
         for key_up in [false, true] {
             let d = decide(&b, ev(VK_A, false, false, false, false, key_up));
@@ -626,6 +644,7 @@ mod tests {
             region: "PrtSc".into(),
             copy_only: "Ctrl+Alt+A".into(),
             fullscreen: "PrtSc".into(),
+            ..Default::default()
         };
         let b = HotkeyBindings::from_settings(&stored);
         assert_eq!(
@@ -644,6 +663,7 @@ mod tests {
             region: HotkeyBindings::poc_defaults().region,
             copy_only: HotkeyBindings::poc_defaults().copy_only,
             fullscreen: Hotkey::new(true, false, false, false, VK_SNAPSHOT),
+            record: HotkeyBindings::poc_defaults().record,
         };
         // 用户先松 Ctrl 再松 PrtSc：现场读到 0，但 keydown 锁存了 Ctrl。
         let latched = modifier_mask(true, false, false, false);

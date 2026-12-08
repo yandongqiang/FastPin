@@ -10,7 +10,9 @@ use std::sync::{Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+use windows::Win32::UI::Shell::{
+    FOLDERID_Pictures, FOLDERID_Videos, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+};
 
 use crate::error::{Error, Result};
 
@@ -38,6 +40,8 @@ pub struct Settings {
     /// 只取 [`LOCAL_MODEL_IDLE_CHOICES`] 里的值；手改成其它数字时按最近的
     /// 档位处理（见 [`local_model_idle_choice`]），旧配置缺这个键按 60 秒。
     pub local_model_idle_seconds: u32,
+    /// 「录屏」页。
+    pub record: Record,
 }
 
 /// 「本地模型空闲卸载」的可选档位（秒）：立即 / 30 秒 / 1 分钟 / 5 分钟 /
@@ -86,6 +90,7 @@ impl Default for Settings {
             appearance: DEFAULT_APPEARANCE.into(),
             run_as_admin: false,
             local_model_idle_seconds: DEFAULT_LOCAL_MODEL_IDLE_SECONDS,
+            record: Record::default(),
         }
     }
 }
@@ -108,6 +113,8 @@ pub struct Hotkeys {
     pub region: String,
     pub copy_only: String,
     pub fullscreen: String,
+    /// 开始录屏（打开选区进入录屏模式）；录制中再按一次就是停止。
+    pub record: String,
 }
 
 impl Default for Hotkeys {
@@ -116,7 +123,95 @@ impl Default for Hotkeys {
             region: "Ctrl+Alt+A".into(),
             copy_only: "Ctrl+Alt+W".into(),
             fullscreen: "PrtSc".into(),
+            record: "Ctrl+Alt+R".into(),
         }
+    }
+}
+
+/// 「录屏」页。全部带默认值，旧配置缺这一组时按默认处理，不需要迁移。
+/// 字符串类的值保持可手改；未知值在使用处归到默认档（见 `record::cmdline`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Record {
+    /// 15 / 24 / 30 / 60；其它值归到最近的一档。
+    pub fps: u32,
+    /// `smooth` / `standard` / `high`。
+    pub quality: String,
+    pub show_cursor: bool,
+    pub system_audio: bool,
+    pub microphone: bool,
+    /// 0 / 3 / 5 秒。
+    pub countdown: u32,
+    /// `None` = `视频\FastPin`。
+    pub save_dir: Option<PathBuf>,
+    /// 支持 `{date}` / `{time}` / `{datetime}`，空白按默认。
+    pub filename_template: String,
+    /// `notify` / `openFolder` / `copyFile`。
+    pub after_stop: String,
+    /// `auto` / `nvenc` / `qsv` / `amf` / `mf` / `x264`。
+    pub encoder: String,
+    /// 录制时在区域外画一圈录制框。
+    pub show_frame: bool,
+}
+
+pub const DEFAULT_RECORD_FILENAME_TEMPLATE: &str = "FastPin_Rec_{date}_{time}";
+pub const RECORD_FPS_CHOICES: [u32; 4] = [15, 24, 30, 60];
+pub const RECORD_COUNTDOWN_CHOICES: [u32; 3] = [0, 3, 5];
+
+impl Default for Record {
+    fn default() -> Self {
+        Self {
+            fps: 30,
+            quality: "standard".into(),
+            show_cursor: true,
+            system_audio: true,
+            microphone: false,
+            countdown: 3,
+            save_dir: None,
+            filename_template: DEFAULT_RECORD_FILENAME_TEMPLATE.into(),
+            after_stop: "notify".into(),
+            encoder: "auto".into(),
+            show_frame: true,
+        }
+    }
+}
+
+/// 最近的一档；距离相同取较小的一档。
+fn nearest_choice(choices: &[u32], v: u32) -> u32 {
+    choices
+        .iter()
+        .copied()
+        .min_by_key(|c| (c.abs_diff(v), *c))
+        .unwrap_or(v)
+}
+
+impl Record {
+    pub fn fps_choice(&self) -> u32 {
+        nearest_choice(&RECORD_FPS_CHOICES, self.fps)
+    }
+
+    pub fn countdown_choice(&self) -> u32 {
+        nearest_choice(&RECORD_COUNTDOWN_CHOICES, self.countdown)
+    }
+
+    pub fn effective_template(&self) -> &str {
+        let t = self.filename_template.trim();
+        if t.is_empty() {
+            DEFAULT_RECORD_FILENAME_TEMPLATE
+        } else {
+            t
+        }
+    }
+
+    /// 展开文件名模板（不含扩展名），规则与截图的 [`Export::expand_name_for`] 相同。
+    pub fn expand_name_for(&self, date: &str, time: &str, parent: Option<&Path>) -> String {
+        let datetime = format!("{date}_{time}");
+        let expanded = self
+            .effective_template()
+            .replace("{date}", date)
+            .replace("{time}", time)
+            .replace("{datetime}", &datetime);
+        sanitize_stem_with_budget(&expanded, stem_budget(parent, "mp4"))
     }
 }
 
@@ -1973,6 +2068,32 @@ pub fn default_screenshot_dir() -> Result<PathBuf> {
     Ok(pictures_dir()?.join("FastPin"))
 }
 
+/// 录屏保存目录：「录屏」页设置的目录优先，否则 `视频\FastPin`。
+/// 与 [`screenshot_dir`] 一样返回用户可见路径，落盘前用 [`extended_path`]。
+pub fn record_dir() -> Result<PathBuf> {
+    if let Some(dir) = get().record.save_dir {
+        return Ok(resolve_configured_dir(dir));
+    }
+    default_record_dir()
+}
+
+pub fn default_record_dir() -> Result<PathBuf> {
+    Ok(videos_dir()?.join("FastPin"))
+}
+
+/// 用户的「视频」已知文件夹。
+pub fn videos_dir() -> Result<PathBuf> {
+    // SAFETY: On success `pw` is a shell-allocated CoTaskMem string; it is read once
+    // and freed exactly once, and never used after the free.
+    let videos = unsafe {
+        let pw = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None)?;
+        let text = pw.to_string();
+        CoTaskMemFree(Some(pw.0 as *const _));
+        text.map_err(|e| Error::new(e.to_string()))?
+    };
+    Ok(PathBuf::from(videos))
+}
+
 /// The user's Pictures known folder. Split out so the rebrand migration and
 /// the default save path cannot drift apart.
 pub fn pictures_dir() -> Result<PathBuf> {
@@ -2338,6 +2459,7 @@ fn recover_settings(input: &serde_json::Value) -> Settings {
     if let Some(value) = recover_field(input, "localModelIdleSeconds", "localModelIdleSeconds") {
         out.local_model_idle_seconds = value;
     }
+    out.record = recover_record(input.get("record"));
     out
 }
 
@@ -2440,6 +2562,30 @@ fn recover_hotkeys(input: Option<&serde_json::Value>) -> Hotkeys {
         "region" => region,
         "copyOnly" => copy_only,
         "fullscreen" => fullscreen,
+        "record" => record,
+    );
+    out
+}
+
+fn recover_record(input: Option<&serde_json::Value>) -> Record {
+    let mut out = Record::default();
+    let Some(input) = input else { return out };
+    if !input.is_object() {
+        eprintln!("settings.json: 字段 record 不是对象，已回退默认值");
+        return out;
+    }
+    recover_fields!(input, out, "record",
+        "fps" => fps,
+        "quality" => quality,
+        "showCursor" => show_cursor,
+        "systemAudio" => system_audio,
+        "microphone" => microphone,
+        "countdown" => countdown,
+        "saveDir" => save_dir,
+        "filenameTemplate" => filename_template,
+        "afterStop" => after_stop,
+        "encoder" => encoder,
+        "showFrame" => show_frame,
     );
     out
 }
@@ -2685,6 +2831,61 @@ mod tests {
         assert_eq!(local_model_idle_choice(u32::MAX), 900);
         let json = serde_json::to_string(&Settings::default()).unwrap();
         assert!(json.contains(r#""localModelIdleSeconds":60"#), "{json}");
+    }
+
+    #[test]
+    fn record_group_has_defaults_and_recovers_per_field() {
+        // 旧配置没有 record 组、也没有 hotkeys.record：全部按默认。
+        let s = parse(r#"{"hotkeys": {"region": "Ctrl+Alt+Q"}}"#);
+        assert_eq!(s.record, Record::default());
+        assert_eq!(s.hotkeys.record, "Ctrl+Alt+R");
+        assert_eq!(s.hotkeys.region, "Ctrl+Alt+Q");
+        let d = Record::default();
+        assert_eq!(d.fps, 30);
+        assert_eq!(d.quality, "standard");
+        assert!(d.show_cursor && d.system_audio && !d.microphone && d.show_frame);
+        assert_eq!(d.countdown, 3);
+        assert_eq!(d.save_dir, None);
+        assert_eq!(d.filename_template, "FastPin_Rec_{date}_{time}");
+        assert_eq!(d.after_stop, "notify");
+        assert_eq!(d.encoder, "auto");
+        // 一个坏值只回退它自己。
+        let s = parse(r#"{"record": {"fps": "x", "microphone": true, "encoder": "qsv"}}"#);
+        assert_eq!(s.record.fps, 30);
+        assert!(s.record.microphone);
+        assert_eq!(s.record.encoder, "qsv");
+        // 档位归一。
+        let r = Record {
+            fps: 50,
+            countdown: 4,
+            ..Record::default()
+        };
+        assert_eq!(r.fps_choice(), 60);
+        assert_eq!(r.countdown_choice(), 3);
+        assert_eq!(
+            Record {
+                fps: 27,
+                ..Record::default()
+            }
+            .fps_choice(),
+            24
+        );
+        // 文件名模板与截图同一套规则。
+        assert_eq!(
+            d.expand_name_for("20261208", "104000", None),
+            "FastPin_Rec_20261208_104000"
+        );
+        let blank = Record {
+            filename_template: "  ".into(),
+            ..Record::default()
+        };
+        assert_eq!(
+            blank.expand_name_for("20261208", "104000", None),
+            "FastPin_Rec_20261208_104000"
+        );
+        let json = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(json.contains(r#""record":{"fps":30"#), "{json}");
+        assert!(json.contains(r#""record":"Ctrl+Alt+R""#), "{json}");
     }
 
     #[test]

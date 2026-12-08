@@ -74,11 +74,14 @@ Name: "{autodesktop}\FastPin"; Filename: "{app}\FastPin.exe"; Tasks: desktopicon
 ; migrate_legacy_run_value() 迁移。提权的 /ALLUSERS 安装不能在这里写 HKCU。
 
 [UninstallDelete]
-; 本地翻译按需下载的模型（models\<档位>）与 llama.cpp 运行时（runtime\llama-<版本>），
+; 本地翻译按需下载的模型（models\<档位>）与 llama.cpp 运行时（runtime\llama-<版本>）、
+; 录屏组件 FFmpeg（runtime\ffmpeg-<版本>，含编码器探测缓存），
 ; 首次使用时才下载、不在 [Files] 里，卸载时一并删除，不留下几百 MB 到 2 GB 的残留。
 ; settings.json 与日志不动。注意 /ALLUSERS 卸载时 {localappdata} 是执行卸载的账户。
 Type: filesandordirs; Name: "{localappdata}\FastPin\models"
 Type: filesandordirs; Name: "{localappdata}\FastPin\runtime"
+; 录屏的临时分段（正常结束会删掉；异常中断时留着供以后恢复）。
+Type: filesandordirs; Name: "{localappdata}\FastPin\record-tmp"
 
 [Run]
 Filename: "{app}\FastPin.exe"; Description: "{cm:LaunchProgram,FastPin}"; Flags: nowait postinstall skipifsilent

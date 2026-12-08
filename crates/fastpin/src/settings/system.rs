@@ -327,6 +327,30 @@ pub fn open_folder(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 在资源管理器里打开文件所在目录并选中它（`explorer.exe /select,"<path>"`）。
+pub fn reveal_file(path: &Path) -> Result<()> {
+    let display = shell_path(path);
+    let verb = wide("open");
+    let exe = wide("explorer.exe");
+    let params = wide(&format!("/select,\"{}\"", display.display()));
+    // SAFETY: FFI only. All string arguments are NUL-terminated locals that outlive
+    // the call; a null HWND and null dir are allowed by ShellExecuteW.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(exe.as_ptr()),
+            PCWSTR(params.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as usize <= 32 {
+        return Err(Error::new(format!("无法打开 {}", display.display())));
+    }
+    Ok(())
+}
+
 /// Opens an https URL in the default browser (only fixed, hard-coded URLs are
 /// passed here; anything else is refused).
 pub fn open_url(url: &str) -> Result<()> {

@@ -209,22 +209,6 @@ impl SettingsView {
         ])
     }
 
-    pub(super) fn page_unsupported(&self, page: Page) -> impl IntoElement {
-        // The row text comes from the same registry the search box reads, so a
-        // hit always lands on a page that says the same thing.
-        let items: Vec<gpui::Div> = model::rows_of(page)
-            .take(1)
-            .map(|r| widgets::unsupported_row(r.title, r.desc))
-            .collect();
-        div()
-            .flex()
-            .flex_col()
-            .child(widgets::rows(items))
-            .child(widgets::hint(
-                "该页只在界面结构上与参考产品对齐，没有可写入的配置项。",
-            ))
-    }
-
     pub(super) fn page_appearance(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.settings.appearance.trim();
         let rows = self

@@ -2,7 +2,7 @@
 //!
 //! - 模型与 llama.cpp 运行时都按需下载到 `%LOCALAPPDATA%\FastPin\`：
 //!   `models\<档案目录>\<gguf>` 与 `runtime\llama-<版本>\`。续传、SHA-256、
-//!   逐跳主机白名单见 `fetch.rs` / `download.rs`。
+//!   逐跳主机白名单见 `crate::sidecar`（与录屏的 FFmpeg 共用）。
 //! - 翻译时拉起 llama-server 子进程（只听 127.0.0.1、随机端口 + key、CPU、
 //!   Job 对象保证随 FastPin 退出），空闲按设置「本地模型空闲卸载」结束（`config::local_model_idle`），见 `server.rs`。
 //! - 方向判定、切块、提示词、输出清理都是纯函数（`detect` / `chunk` /
@@ -13,13 +13,12 @@ pub mod chunk;
 pub mod client;
 pub mod crt;
 pub mod detect;
-pub mod download;
-mod fetch;
 pub mod pipeline;
 pub mod profile;
 pub mod prompt;
 mod server;
-pub mod zip;
+
+use crate::sidecar::{download, fetch, zip, Hosts, RemoteFile};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,7 +27,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub use pipeline::Kind;
-use profile::{ModelProfile, RemoteFile, RUNTIME_FILES, RUNTIME_VERSION, RUNTIME_ZIP};
+use profile::{ModelProfile, RUNTIME_FILES, RUNTIME_VERSION, RUNTIME_ZIP};
+
+/// 模型在 Hugging Face，运行时在 GitHub release。
+const HOSTS: Hosts = Hosts::HuggingFaceAndGitHub;
 
 /// 空闲是否该结束服务（与 OCR 的 `should_drop` 同一判定，独立便于单测）。
 pub fn should_stop(idle_for: Duration, limit: Duration) -> bool {
@@ -279,7 +281,7 @@ fn install(profile: &'static ModelProfile, cancel: &AtomicBool) -> Result<(), St
         let runtime = runtime_dir()?;
         let parent = runtime.parent().ok_or("运行时目录无效")?.to_path_buf();
         let zip_path = parent.join(RUNTIME_ZIP.file_name);
-        fetch::fetch(&RUNTIME_ZIP, &zip_path, cancel, &mut |p| {
+        fetch::fetch(&RUNTIME_ZIP, &zip_path, HOSTS, cancel, &mut |p| {
             set_state(InstallState::Downloading {
                 received: done + p.received,
                 total,
@@ -292,7 +294,7 @@ fn install(profile: &'static ModelProfile, cancel: &AtomicBool) -> Result<(), St
     }
     if need_model {
         let path = model_path(profile)?;
-        fetch::fetch(&profile.model, &path, cancel, &mut |p| {
+        fetch::fetch(&profile.model, &path, HOSTS, cancel, &mut |p| {
             set_state(InstallState::Downloading {
                 received: done + p.received,
                 total,

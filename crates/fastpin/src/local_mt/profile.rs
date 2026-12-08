@@ -4,16 +4,7 @@
 //!
 //! 纯数据，不依赖 Windows API，Linux harness 直接编译这个文件做单测。
 
-/// 一个要下载的文件：写死的文件名、字节数和 SHA-256，下载源按顺序尝试。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RemoteFile {
-    pub file_name: &'static str,
-    pub size: u64,
-    /// 小写十六进制 SHA-256。
-    pub sha256: &'static str,
-    /// HTTPS 下载地址，按顺序尝试；每一跳都走 `net::redirect` 的主机白名单。
-    pub urls: &'static [&'static str],
-}
+pub use crate::sidecar::RemoteFile;
 
 /// 提示词与请求方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +78,7 @@ pub const HAIDASS: ModelProfile = ModelProfile {
         size: 188_214_496,
         sha256: "37b8c73c9323fb17687ba286968e92f88387e659f5162526b03bf34b5f3fe990",
         urls: &["https://huggingface.co/umeiko/Haidass-Translate-143M-GGUF/resolve/main/haidass-translate-143m-q8_0.gguf"],
+        range_prefix: false,
     },
     template: TemplateMode::RawQwen3,
     sampling: GREEDY,
@@ -114,6 +106,7 @@ pub const HY_MT3: ModelProfile = ModelProfile {
         urls: &[
             "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q8_0.gguf",
         ],
+        range_prefix: false,
     },
     template: TemplateMode::Jinja,
     sampling: Sampling {
@@ -150,6 +143,7 @@ pub const RUNTIME_ZIP: RemoteFile = RemoteFile {
     size: 25_633_911,
     sha256: "cda6bd83045242f4d1490bc7ff7bf44720db61e71175d23a67c7a86cc5d57886",
     urls: &["https://github.com/ggml-org/llama.cpp/releases/download/b13043/llama-b13043-bin-win-cpu-x64.zip"],
+    range_prefix: false,
 };
 
 /// 服务端可执行文件名（b13043 仍是独立的 `llama-server.exe` 薄壳 +
@@ -185,17 +179,6 @@ pub const RUNTIME_FILES: &[&str] = &[
     "ggml-cpu-x64.dll",
     "ggml-cpu-zen4.dll",
 ];
-
-/// 下载要用到的主机。`huggingface.co` 302 到区域 CDN（实测
-/// `us.aws.cdn.hf.co`），GitHub release 跳到 `*.githubusercontent.com`。
-/// 只允许 HTTPS；最终仍以写死的 SHA-256 为准，白名单是纵深防御。
-pub fn trusted_download_host(host: &str) -> bool {
-    host == "huggingface.co"
-        || host.ends_with(".huggingface.co")
-        || host.ends_with(".hf.co")
-        || host == "github.com"
-        || host.ends_with(".githubusercontent.com")
-}
 
 #[cfg(test)]
 mod tests {
@@ -235,20 +218,5 @@ mod tests {
         assert_eq!(profile_for(" Standard ").tier, "standard");
         assert_eq!(profile_for("").tier, "lite");
         assert_eq!(profile_for("bogus").tier, "lite");
-    }
-
-    #[test]
-    fn download_hosts_are_strict() {
-        assert!(trusted_download_host("huggingface.co"));
-        assert!(trusted_download_host("us.aws.cdn.hf.co"));
-        assert!(trusted_download_host("cas-bridge.xethub.hf.co"));
-        assert!(trusted_download_host("github.com"));
-        assert!(trusted_download_host(
-            "release-assets.githubusercontent.com"
-        ));
-        assert!(!trusted_download_host("hf.co.evil.com"));
-        assert!(!trusted_download_host("evilhuggingface.co"));
-        assert!(!trusted_download_host("github.com.evil.com"));
-        assert!(!trusted_download_host("modelscope.cn"));
     }
 }

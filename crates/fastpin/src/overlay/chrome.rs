@@ -71,6 +71,7 @@ impl OverlayView {
             toolbar::BARCODE => self.run_barcode(cx),
             toolbar::PIN => self.pin(window, cx),
             toolbar::LONG_CAPTURE => self.start_long_capture(window, cx),
+            toolbar::RECORD => self.start_recording(window, cx),
             toolbar::SAVE => self.save(window, cx),
             toolbar::COMPLETE => self.confirm(window, cx),
             toolbar::CANCEL => self.cancel(window, cx),

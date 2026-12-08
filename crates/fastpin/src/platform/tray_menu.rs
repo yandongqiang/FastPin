@@ -61,6 +61,7 @@ pub(crate) const ID_COPY: u32 = 3;
 pub(crate) const ID_SETTINGS: u32 = 4;
 pub(crate) const ID_CLOSE_ALL: u32 = 5;
 pub(crate) const ID_UNIVERSAL: u32 = 6;
+pub(crate) const ID_RECORD: u32 = 7;
 pub(crate) const ID_EXIT: u32 = 9;
 
 /// Left-hand line icons. `TOOLBAR_ICONS` / `assets.rs` are SVG paths consumed
@@ -73,6 +74,7 @@ pub enum MenuIcon {
     Copy,
     Close,
     Gear,
+    Record,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,7 +125,15 @@ fn version_row() -> MenuItem {
 
 /// Builds the menu spec from the live hotkey strings and pin count. Pure: no
 /// Win32 / GPUI calls, so order, grouping and the disabled row are testable.
-pub fn build(region: &str, fullscreen: &str, copy_only: &str, pin_count: usize) -> Vec<MenuItem> {
+/// `record` 是录屏行的（文字，右侧提示）：空闲时「开始录屏 / 热键」，录制中
+/// 「停止录屏 / 已录时长」。
+pub fn build(
+    region: &str,
+    fullscreen: &str,
+    copy_only: &str,
+    record: (&str, &str),
+    pin_count: usize,
+) -> Vec<MenuItem> {
     vec![
         // Group 1: capture + pin management. FastPin has three capture modes
         // (no single 截屏 action), so all three keep their existing labels and
@@ -131,6 +141,7 @@ pub fn build(region: &str, fullscreen: &str, copy_only: &str, pin_count: usize) 
         action(ID_REGION, MenuIcon::Scissors, "区域截图", region),
         action(ID_FULL, MenuIcon::Monitor, "全屏截图", fullscreen),
         action(ID_COPY, MenuIcon::Copy, "仅复制", copy_only),
+        action(ID_RECORD, MenuIcon::Record, record.0, record.1),
         action(ID_UNIVERSAL, MenuIcon::Copy, "万能贴图", ""),
         action(
             ID_CLOSE_ALL,
@@ -982,6 +993,13 @@ unsafe fn draw_icon(hdc: HDC, icon: MenuIcon, b: &IconBox, ink: COLORREF) {
             b.line(hdc, 5.0, 5.0, 19.0, 19.0);
             b.line(hdc, 19.0, 5.0, 5.0, 19.0);
         }
+        MenuIcon::Record => {
+            b.rect(hdc, 3.0, 6.0, 16.0, 18.0);
+            b.line(hdc, 16.0, 10.5, 21.0, 7.5);
+            b.line(hdc, 21.0, 7.5, 21.0, 16.5);
+            b.line(hdc, 21.0, 16.5, 16.0, 13.5);
+            b.circle(hdc, 9.5, 12.0, 2.0);
+        }
         MenuIcon::Gear => {
             b.circle(hdc, 12.0, 12.0, 3.0);
             b.circle(hdc, 12.0, 12.0, 7.6);
@@ -1009,11 +1027,17 @@ mod tests {
 
     #[test]
     fn tray_menu_spec_keeps_action_order_separators_and_disabled_version() {
-        let items = build("Ctrl+Alt+A", "PrtSc", "Ctrl+Alt+W", 0);
+        let items = build(
+            "Ctrl+Alt+A",
+            "PrtSc",
+            "Ctrl+Alt+W",
+            ("开始录屏", "Ctrl+Alt+R"),
+            0,
+        );
         assert_eq!(
             items.len(),
-            11,
-            "5 actions + sep + settings + sep + exit + sep + version"
+            12,
+            "6 actions + sep + settings + sep + exit + sep + version"
         );
 
         let ids: Vec<u32> = items.iter().map(|i| i.id).collect();
@@ -1023,6 +1047,7 @@ mod tests {
                 ID_REGION,
                 ID_FULL,
                 ID_COPY,
+                ID_RECORD,
                 ID_UNIVERSAL,
                 ID_CLOSE_ALL,
                 0,
@@ -1034,13 +1059,13 @@ mod tests {
             ]
         );
 
-        // Group 1 is five working actions; three separators split the groups.
-        assert!(items[..5].iter().all(|i| i.kind == MenuKind::Action));
-        assert_eq!(items[5].kind, MenuKind::Separator);
-        assert_eq!(items[6].kind, MenuKind::Action);
-        assert_eq!(items[7].kind, MenuKind::Separator);
-        assert_eq!(items[8].kind, MenuKind::Action);
-        assert_eq!(items[9].kind, MenuKind::Separator);
+        // Group 1 is six working actions; three separators split the groups.
+        assert!(items[..6].iter().all(|i| i.kind == MenuKind::Action));
+        assert_eq!(items[6].kind, MenuKind::Separator);
+        assert_eq!(items[7].kind, MenuKind::Action);
+        assert_eq!(items[8].kind, MenuKind::Separator);
+        assert_eq!(items[9].kind, MenuKind::Action);
+        assert_eq!(items[10].kind, MenuKind::Separator);
 
         // Separators carry no label / shortcut / icon.
         assert!(items
@@ -1049,7 +1074,7 @@ mod tests {
             .all(|i| i.label.is_empty() && i.shortcut.is_empty() && i.icon == MenuIcon::None));
 
         // Disabled version row: FastPin branding + crate version, not CitePix.
-        let v = &items[10];
+        let v = &items[11];
         assert_eq!(v.kind, MenuKind::Disabled);
         assert_eq!(v.label, format!("FastPin v{}", env!("CARGO_PKG_VERSION")));
         assert!(!v.label.contains("CitePix"));
@@ -1060,14 +1085,21 @@ mod tests {
         assert_eq!(items[0].shortcut, "Ctrl+Alt+A");
         assert_eq!(items[1].shortcut, "PrtSc");
         assert_eq!(items[2].shortcut, "Ctrl+Alt+W");
+        // 录屏行跟随状态：空闲显示热键，录制中显示时长。
+        assert_eq!(items[3].label, "开始录屏");
+        assert_eq!(items[3].shortcut, "Ctrl+Alt+R");
+        assert_eq!(items[3].icon, MenuIcon::Record);
+        let rec = build("A", "B", "C", ("停止录屏", "01:02"), 0);
+        assert_eq!(rec[3].label, "停止录屏");
+        assert_eq!(rec[3].shortcut, "01:02");
         // The close-all row shows the live pin count on the right.
-        assert_eq!(items[4].shortcut, "0");
-        assert_eq!(build("A", "B", "C", 7)[4].shortcut, "7");
+        assert_eq!(items[5].shortcut, "0");
+        assert_eq!(build("A", "B", "C", ("x", ""), 7)[5].shortcut, "7");
 
         // Every action row has a line icon; the version row has none.
-        assert!(items[..5].iter().all(|i| i.icon != MenuIcon::None));
-        assert_eq!(items[6].icon, MenuIcon::Gear);
-        assert_eq!(items[8].icon, MenuIcon::Close);
+        assert!(items[..6].iter().all(|i| i.icon != MenuIcon::None));
+        assert_eq!(items[7].icon, MenuIcon::Gear);
+        assert_eq!(items[9].icon, MenuIcon::Close);
     }
 
     /// The card is dense: 12px text, 32px rows, 12px side padding and 9px
@@ -1099,11 +1131,11 @@ mod tests {
         assert_eq!(Metrics::from_font(22.0).font, 13.0);
         assert_eq!(Metrics::from_font(11.0).font, 11.0);
 
-        let items = build("a", "b", "c", 0);
+        let items = build("a", "b", "c", ("r", ""), 0);
         assert_eq!(
             m.height(&items),
-            32.0 * 7.0 + 8.0 * 3.0 + 28.0 + 8.0,
-            "seven action rows, three separators, version row, 4px inner padding"
+            32.0 * 8.0 + 8.0 * 3.0 + 28.0 + 8.0,
+            "eight action rows, three separators, version row, 4px inner padding"
         );
 
         // One multiplication by the DPI scale, rounded to physical pixels.

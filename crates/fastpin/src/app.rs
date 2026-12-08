@@ -806,6 +806,8 @@ fn run_tray() -> Result<()> {
     // 本地翻译的 llama-server 子进程：正常退出时主动结束；崩溃 / 被杀时由
     // KILL_ON_JOB_CLOSE 的 Job 对象兜底。
     crate::local_mt::shutdown();
+    // 正在录屏：停止并保存，最多等 5 秒；来不及的分段留在 record-tmp。
+    crate::record::shutdown_blocking(std::time::Duration::from_secs(5));
 
     // 应用退出：拖出文件的账本只清记录、不删文件（接收方可能还在读，
     // 留下来的临时文件由 OS 清理）。不清会让残留记录一直占着预算。
@@ -1129,6 +1131,7 @@ unsafe extern "system" fn hidden_proc(
                 TrayCommand::Region => post_action(hwnd, HotkeyAction::Region),
                 TrayCommand::Fullscreen => post_action(hwnd, HotkeyAction::Fullscreen),
                 TrayCommand::CopyOnly => post_action(hwnd, HotkeyAction::CopyOnly),
+                TrayCommand::Record => post_action(hwnd, HotkeyAction::Record),
                 TrayCommand::UniversalPin => {
                     if let Some(Err(e)) = with_gpui_app(crate::pin::create_universal_pin) {
                         crate::perf::log_app(&format!("universal pin failed: {e}"));
@@ -1159,6 +1162,17 @@ unsafe extern "system" fn hidden_proc(
 }
 
 fn dispatch_action(action: HotkeyAction) -> Result<()> {
+    if action == HotkeyAction::Record {
+        // 录制中再按一次就是停止（准备 / 倒计时中是取消）。
+        if crate::record::active() {
+            crate::record::stop_or_cancel();
+            return Ok(());
+        }
+        if let Err(e) = crate::record::os_supported() {
+            report_error(&e);
+            return Ok(());
+        }
+    }
     if BUSY.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
@@ -1208,9 +1222,12 @@ fn take_shot(action: HotkeyAction) -> Result<ShotFlow> {
     };
 
     match action {
-        HotkeyAction::Region | HotkeyAction::CopyOnly => {
+        HotkeyAction::Region | HotkeyAction::CopyOnly | HotkeyAction::Record => {
             // Capture is done; do not hold App across overlay interaction.
-            let copy_only = matches!(action, HotkeyAction::CopyOnly);
+            // 录屏模式复用「仅复制」的松手即确认，确认时改为开始录屏。
+            let record = matches!(action, HotkeyAction::Record);
+            crate::overlay::set_next_record_mode(record);
+            let copy_only = matches!(action, HotkeyAction::CopyOnly) || record;
             match with_gpui_app(|cx| show_overlay(cx, cap, &mut perf, copy_only)) {
                 Some(_) => {
                     crate::perf::log_app("overlay open");

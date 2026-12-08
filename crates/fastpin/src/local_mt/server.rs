@@ -2,20 +2,13 @@
 //! 放进 KILL_ON_JOB_CLOSE 的 Job（FastPin 无论怎么退出子进程都跟着结束）、
 //! 空闲按设置「本地模型空闲卸载」结束（0 = 每次翻译完立即结束）。翻译请求串行（一个 Mutex），P1a 不做并发。
 
-use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Condvar, Mutex, Once, OnceLock};
+use std::sync::{Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
-use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use super::client::{self, Completion};
@@ -54,32 +47,6 @@ static SERVER: Mutex<Option<Running>> = Mutex::new(None);
 static IDLE: Condvar = Condvar::new();
 static IDLE_THREAD: Once = Once::new();
 
-/// Job 句柄存成整数（HANDLE 不是 Send/Sync）；进程退出时由系统关闭，
-/// 关闭即结束 Job 里的所有进程。故意不 CloseHandle。
-static JOB: OnceLock<Option<isize>> = OnceLock::new();
-
-fn job() -> Option<HANDLE> {
-    let raw = *JOB.get_or_init(|| {
-        // SAFETY: no security attributes / name; the returned handle is owned by this
-        // static for the life of the process. `info` is a fully initialised struct whose
-        // exact size is passed to SetInformationJobObject.
-        unsafe {
-            let job = CreateJobObjectW(None, windows::core::PCWSTR::null()).ok()?;
-            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                &info as *const _ as *const std::ffi::c_void,
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-            .ok()?;
-            Some(job.0 as isize)
-        }
-    });
-    raw.map(|h| HANDLE(h as *mut std::ffi::c_void))
-}
-
 fn random_key() -> String {
     let mut buf = [0u8; 24];
     // SAFETY: `buf` is a valid writable slice; no algorithm handle is needed with
@@ -92,7 +59,7 @@ fn random_key() -> String {
             .map_or(0, |d| d.as_nanos());
         return format!("{nanos:x}{:x}", std::process::id());
     }
-    super::download::hex(&buf)
+    crate::sidecar::download::hex(&buf)
 }
 
 /// 先绑 127.0.0.1:0 让系统挑一个空闲端口再放掉；极小概率被抢，失败重试一次。
@@ -188,14 +155,7 @@ fn spawn(profile: &'static ModelProfile, runtime: &Path, model: &Path) -> Result
             .creation_flags(CREATE_NO_WINDOW.0)
             .spawn()
             .map_err(|e| format!("无法启动本地翻译引擎：{e}"))?;
-        if let Some(job) = job() {
-            // SAFETY: `job` is the live job handle owned by the JOB static; the child's
-            // process handle is valid while `child` is alive (not yet waited).
-            let assigned = unsafe { AssignProcessToJobObject(job, HANDLE(child.as_raw_handle())) };
-            if assigned.is_err() {
-                crate::perf::log_app("local_mt: AssignProcessToJobObject failed");
-            }
-        }
+        crate::sidecar::job::assign(&child, "local_mt");
         let mut running = Running {
             child,
             tier: profile.tier,

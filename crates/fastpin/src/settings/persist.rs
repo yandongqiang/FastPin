@@ -37,6 +37,8 @@ fn settings_persist_merge(
     merged.pin = snapshot.pin.clone();
     // 「文本识别」页独占的顶层字段，只有本页写入。
     merged.local_model_idle_seconds = snapshot.local_model_idle_seconds;
+    // 「录屏」页独占。
+    merged.record = snapshot.record.clone();
 
     // 从 latest 出发：共享字段未编辑时自然保留其它窗口的写入。本页独占的
     // 显示类字段整份用快照覆盖；共享字段再用 keep_edited 逐字段判断。
@@ -424,6 +426,10 @@ impl SettingsView {
             .update(cx, |input, cx| {
                 input.set_text(border.selection_border_color.clone(), cx)
             });
+        let rec_name = self.settings.record.filename_template.clone();
+        self.record
+            .filename
+            .update(cx, |input, cx| input.set_text(rec_name, cx));
         self.sync_text_style_inputs(cx);
         self.translate.http_warn_confirm = false;
     }
@@ -649,6 +655,22 @@ mod tests {
         assert_eq!(reset.screenshot.export.quality, 90);
         assert_eq!(reset.appearance, crate::config::DEFAULT_APPEARANCE);
         assert_eq!(reset.screenshot.split.count, 2);
+    }
+
+    /// 「录屏」页独占 `record` 组：总是采用本页快照，重置也能落盘。
+    #[test]
+    fn persist_merge_takes_record_page_from_snapshot() {
+        let latest = Settings::default();
+        let mut snapshot = Settings::default();
+        snapshot.record.fps = 60;
+        snapshot.record.microphone = true;
+        let merged = settings_persist_merge(&latest, &snapshot, &latest, false, None);
+        assert_eq!(merged.record, snapshot.record);
+        let mut reset = snapshot.clone();
+        assert!(model::reset_page(&mut reset, Page::Record));
+        let merged =
+            settings_persist_merge(&snapshot, &reset, &snapshot, false, Some(Page::Record));
+        assert_eq!(merged.record, crate::config::Record::default());
     }
 
     /// 截屏页 13 个独占字段的非默认样例（与 model.rs 的重置用例一致）。

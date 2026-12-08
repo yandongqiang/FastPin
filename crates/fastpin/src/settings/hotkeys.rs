@@ -39,7 +39,7 @@ impl HotkeyState {
     }
 }
 
-const HOTKEY_ROWS: [(HotkeyAction, &str, &str, &str); 3] = [
+const HOTKEY_ROWS: [(HotkeyAction, &str, &str, &str); 4] = [
     (
         HotkeyAction::Region,
         "hk-region",
@@ -57,6 +57,12 @@ const HOTKEY_ROWS: [(HotkeyAction, &str, &str, &str); 3] = [
         "hk-full",
         "全屏截图",
         "抓取当前显示器并保存 PNG。",
+    ),
+    (
+        HotkeyAction::Record,
+        "hk-record",
+        "录屏",
+        "框选区域、点选窗口或按 F 录整屏；录制中再按一次停止。",
     ),
 ];
 
@@ -91,6 +97,7 @@ impl SettingsView {
             HotkeyAction::Region => &self.settings.hotkeys.region,
             HotkeyAction::CopyOnly => &self.settings.hotkeys.copy_only,
             HotkeyAction::Fullscreen => &self.settings.hotkeys.fullscreen,
+            HotkeyAction::Record => &self.settings.hotkeys.record,
         };
         match hotkey::parse(stored) {
             Some(h) => hotkey::format(h).into(),
@@ -173,6 +180,7 @@ impl SettingsView {
             HotkeyAction::Region,
             HotkeyAction::CopyOnly,
             HotkeyAction::Fullscreen,
+            HotkeyAction::Record,
         ]
         .into_iter()
         .find(|other| *other != action && bindings.binding_for(*other) == pressed);
@@ -192,6 +200,7 @@ impl SettingsView {
             HotkeyAction::Region => self.settings.hotkeys.region = text.clone(),
             HotkeyAction::CopyOnly => self.settings.hotkeys.copy_only = text.clone(),
             HotkeyAction::Fullscreen => self.settings.hotkeys.fullscreen = text.clone(),
+            HotkeyAction::Record => self.settings.hotkeys.record = text.clone(),
         }
         let saved = self.persist(cx);
         // 保存失败时 persist 已写入「设置保存失败」，磁盘上仍是旧绑定；此时若

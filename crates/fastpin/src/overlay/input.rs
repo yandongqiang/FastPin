@@ -691,6 +691,14 @@ impl OverlayView {
             cx.notify();
             return;
         }
+        // 录屏模式：F / 空格录鼠标所在的整块显示器（取色快捷键在这里不生效）。
+        if self.opts.record_mode
+            && event.keystroke.modifiers == Default::default()
+            && matches!(event.keystroke.key.as_str(), "f" | "space")
+        {
+            self.start_recording_monitor(window, cx);
+            return;
+        }
         // Plain `c` / `f` are colour-picker shortcuts outside text editing.
         // Checking the modifiers keeps `ctrl-c` and `shift-f` out.
         if event.keystroke.modifiers == Default::default() {

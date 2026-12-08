@@ -100,6 +100,9 @@ impl AssetSource for ToolbarAssets {
             "toolbar/longCapture.svg" => Some(Cow::Borrowed(include_bytes!(
                 "../../../../assets/toolbar/longCapture.svg"
             ))),
+            "toolbar/record.svg" => Some(Cow::Borrowed(include_bytes!(
+                "../../../../assets/toolbar/record.svg"
+            ))),
             "toolbar/pin.svg" => Some(Cow::Borrowed(include_bytes!(
                 "../../../../assets/toolbar/pin.svg"
             ))),

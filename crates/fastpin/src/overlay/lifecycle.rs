@@ -196,6 +196,9 @@ pub(super) struct CaptureOptions {
     /// Copy-only capture: mouse-up on a fresh selection confirms immediately,
     /// skipping the toolbar — "框选后直接复制".
     pub(super) copy_only: bool,
+    /// 录屏热键打开的遮罩：框选 / 点窗口 / Enter 直接开始录屏，F / 空格录整屏。
+    /// 同时置 `copy_only`，让松手即确认。
+    pub(super) record_mode: bool,
     /// 截屏显示开关：打开覆盖层时从配置读一次，整场截屏内保持不变，
     /// Settings 窗口在截屏途中改写配置也不会让画面中途变形。
     pub(super) show_magnifier: bool,
@@ -213,6 +216,7 @@ impl CaptureOptions {
             toolbar_remember_pos: screenshot.toolbar_remember_pos,
             panel_remember_pos: screenshot.panel_remember_pos,
             copy_only,
+            record_mode: copy_only && super::record_entry::take_record_mode(),
             show_magnifier: screenshot.show_magnifier,
             show_info_bar: screenshot.show_info_bar,
             show_guides: screenshot.show_guides,
@@ -394,6 +398,10 @@ impl OverlayView {
 
     pub(super) fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.visible {
+            return;
+        }
+        if self.opts.record_mode {
+            self.start_recording(window, cx);
             return;
         }
         let Some(result) = self.result_from_current() else {

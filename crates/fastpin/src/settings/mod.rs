@@ -16,6 +16,7 @@ pub(crate) mod model;
 mod output;
 mod persist;
 mod pin_page;
+mod record;
 mod screenshot;
 pub(crate) mod system;
 pub mod text_input;
@@ -50,6 +51,7 @@ use hotkeys::HotkeyState;
 use model::{Page, RowMeta};
 use output::{parse_u32_clamped, rgba_hex, OutputState};
 use pin_page::PinPageState;
+use record::RecordState;
 use screenshot::ScreenshotState;
 use text_input::TextInput;
 use translate::{EngineStatusState, TranslateState};
@@ -205,6 +207,12 @@ enum SelectId {
     // 文本识别页：本地翻译方向、本地模型空闲卸载。
     LocalMtDirection,
     LocalModelIdle,
+    // 录屏页。
+    RecordEncoder,
+    RecordFps,
+    RecordQuality,
+    RecordCountdown,
+    RecordAfterStop,
 }
 
 pub struct SettingsView {
@@ -255,6 +263,8 @@ pub struct SettingsView {
     screenshot: ScreenshotState,
     /// Annotation page: text-style inputs.
     annotation: AnnotationState,
+    /// Record page: filename input, download / probe refresh.
+    record: RecordState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -269,6 +279,7 @@ impl SettingsView {
         let pin_page = PinPageState::new(&settings, cx, &mut subscriptions);
         let screenshot = ScreenshotState::new(&settings, cx, &mut subscriptions);
         let annotation = AnnotationState::new(&settings, cx, &mut subscriptions);
+        let record = RecordState::new(&settings, cx, &mut subscriptions);
 
         // Search only filters what is drawn; nothing is written.
         subscriptions.push(cx.observe(&search, |this, _, cx| {
@@ -305,6 +316,7 @@ impl SettingsView {
             pin_page,
             screenshot,
             annotation,
+            record,
             _subscriptions: subscriptions,
         }
     }
@@ -347,6 +359,10 @@ impl SettingsView {
             self.refresh_engine_status(true, cx);
             // 关窗期间仍在下载：回到本页时接着刷新进度。
             self.start_local_mt_poll(cx);
+        }
+        if self.page == Page::Record {
+            // 关窗期间仍在下载 / 检测：回到本页时接着刷新。
+            self.start_record_poll(cx);
         }
         cx.notify();
     }

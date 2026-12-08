@@ -89,6 +89,20 @@ scroll stepping, adaptive capture cadence and other modules:
   — 模型卡标注 Apache-2.0；使用 umeiko/Haidass-Translate-143M-GGUF 的
   haidass-translate-143m-q8_0.gguf。
 
+录屏组件同样不随分发包附带，仅在用户首次录屏或在 设置 → 录屏 中点击「下载」后，从上游原始地址
+下载到 %LOCALAPPDATA%\FastPin\runtime\ffmpeg-9.1（按写死的 SHA-256 校验，卸载时删除）。FastPin 以
+独立子进程调用它，不链接其任何库：
+
+- FFmpeg 9.1 (https://ffmpeg.org/) — 该构建为 GPL-3.0-or-later（configure 带 --enable-gpl
+  --enable-version3），包含 x264 等 GPL 组件。使用 Gyan Doshi 的 Windows 静态构建
+  ffmpeg-9.1-essentials_build.zip（https://github.com/GyanD/codexffmpeg/releases/tag/9.1 ，
+  构建说明见 https://www.gyan.dev/ffmpeg/builds/ ），只取其中的 bin/ffmpeg.exe
+  （SHA-256 ed8f66cb877087a96f5bbb40a2944f0e764f2ad8870d5cb647360d912e62bc07）。
+  对应源码：FFmpeg 9.1 发布包 https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+  （或 https://git.ffmpeg.org/ffmpeg.git 的 n9.1 标签，下载页 https://ffmpeg.org/download.html ）；
+  构建所用各第三方库的版本与源码链接见上述 gyan.dev 页面与 zip 内的 README.txt。
+  H.264 / AAC 编码在部分国家或地区可能涉及专利，使用者需自行确认。
+
 Microsoft Visual C++ v14 运行库（x64）同样不随分发包附带：FastPin.exe 与 llama.cpp 都动态链接它。
 安装程序检测到本机没有或版本低于 14.40 时，从微软官方地址（download.visualstudio.microsoft.com，
 按写死的 SHA-256 校验）下载 vc_redist.x64.exe 并运行；它按微软自己的许可条款安装，卸载 FastPin

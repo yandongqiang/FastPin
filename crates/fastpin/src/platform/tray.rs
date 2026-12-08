@@ -35,6 +35,7 @@ pub enum TrayCommand {
     Region,
     Fullscreen,
     CopyOnly,
+    Record,
     UniversalPin,
     CloseAllPins,
     Settings,
@@ -289,10 +290,18 @@ pub fn handle_tray(hwnd: HWND, lparam: LPARAM) -> Option<TrayCommand> {
 
 fn show_menu(hwnd: HWND) -> Option<TrayCommand> {
     let hotkeys = crate::config::get().hotkeys;
+    let record_hint = hotkey_hint(&hotkeys.record);
+    let (record_label, record_right) = match crate::record::snapshot() {
+        Some(s) if !s.phase.terminal() => {
+            ("停止录屏", crate::record::clock::format_duration(s.elapsed))
+        }
+        _ => ("开始录屏", record_hint),
+    };
     let items = crate::platform::tray_menu::build(
         &hotkey_hint(&hotkeys.region),
         &hotkey_hint(&hotkeys.fullscreen),
         &hotkey_hint(&hotkeys.copy_only),
+        (record_label, &record_right),
         crate::pin::count(),
     );
     let cmd = crate::platform::tray_menu::track(hwnd, items)?;
@@ -300,6 +309,7 @@ fn show_menu(hwnd: HWND) -> Option<TrayCommand> {
         ID_REGION => TrayCommand::Region,
         ID_FULL => TrayCommand::Fullscreen,
         ID_COPY => TrayCommand::CopyOnly,
+        crate::platform::tray_menu::ID_RECORD => TrayCommand::Record,
         crate::platform::tray_menu::ID_UNIVERSAL => TrayCommand::UniversalPin,
         ID_CLOSE_ALL => TrayCommand::CloseAllPins,
         ID_SETTINGS => TrayCommand::Settings,

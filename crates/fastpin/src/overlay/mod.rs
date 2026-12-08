@@ -14,6 +14,7 @@ mod long;
 mod paint;
 mod picker;
 mod recognize;
+mod record_entry;
 pub(crate) mod text_cache;
 pub(crate) mod text_edit;
 pub(crate) mod text_outline;
@@ -84,6 +85,7 @@ use long::{set_long_passthrough, LongCaptureState};
 use paint::*;
 use picker::*;
 use recognize::{missing_regions_warning, RecognitionState};
+pub(crate) use record_entry::set_next_record_mode;
 
 actions!(
     overlay,

@@ -68,6 +68,7 @@ const PIN_EXCLUDED: &[&str] = &[
     toolbar::TRANSLATE,
     toolbar::BARCODE,
     toolbar::LONG_CAPTURE,
+    toolbar::RECORD,
     toolbar::PIN,
     toolbar::SAVE,
 ];

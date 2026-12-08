@@ -410,10 +410,7 @@ impl SettingsView {
             Page::General => self.page_general(cx).into_any_element(),
             Page::Screenshot => self.page_screenshot(cx).into_any_element(),
             Page::Annotation => self.page_annotation(cx).into_any_element(),
-            Page::Record => {
-                debug_assert!(self.page.unsupported());
-                self.page_unsupported(self.page).into_any_element()
-            }
+            Page::Record => self.page_record(cx).into_any_element(),
             Page::History => self.page_history(cx).into_any_element(),
             Page::Appearance => self.page_appearance(cx).into_any_element(),
             Page::Output => self.page_output(cx).into_any_element(),

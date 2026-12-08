@@ -132,14 +132,8 @@ impl Page {
                 | Page::Translate
                 | Page::Resources
                 | Page::Data
+                | Page::Record
         )
-    }
-
-    /// Pages whose backing features are absent from this build. They still
-    /// exist in the navigation so the layout matches the reference, but they
-    /// carry one disabled note instead of fake controls.
-    pub fn unsupported(self) -> bool {
-        matches!(self, Page::Record)
     }
 }
 
@@ -334,8 +328,63 @@ pub const ROWS: &[RowMeta] = &[
     // 录屏
     RowMeta {
         page: Page::Record,
-        title: "录屏",
-        desc: "当前版本暂不支持屏幕录制。",
+        title: "录屏组件",
+        desc: "FFmpeg 录屏组件的安装状态；首次使用需下载约 39 MB，可取消、重试。",
+    },
+    RowMeta {
+        page: Page::Record,
+        title: "编码器",
+        desc: "自动：按 NVIDIA → Intel → AMD → Media Foundation → x264 软件编码的顺序选第一个可用的；也可手动指定。",
+    },
+    RowMeta {
+        page: Page::Record,
+        title: "帧率",
+        desc: "每秒录制的帧数：15 / 24 / 30 / 60。",
+    },
+    RowMeta {
+        page: Page::Record,
+        title: "画质",
+        desc: "流畅文件最小，高清最清晰；硬件编码器的实际码率因显卡而异。",
+    },
+    RowMeta {
+        page: Page::Record,
+        title: "录制光标",
+        desc: "在录屏画面中显示鼠标指针。",
+    },
+    RowMeta {
+        page: Page::Record,
+        title: "系统声音",
+        desc: "录下电脑正在播放的声音；录制中可以在控制条上开关。",
+    },
+    RowMeta {
+        page: Page::Record,
+        title: "麦克风",
+        desc: "录下默认麦克风；录制中可以在控制条上开关。",
+    },
+    RowMeta {
+        page: Page::Record,
+        title: "倒计时",
+        desc: "开始录制前的倒计时，期间按 Esc 取消。",
+    },
+    RowMeta {
+        page: Page::Record,
+        title: "保存位置",
+        desc: "录好的 MP4 保存到这里，默认是「视频\\FastPin」。",
+    },
+    RowMeta {
+        page: Page::Record,
+        title: "文件名模板",
+        desc: "支持 {date}、{time}、{datetime}；留空使用默认名称。",
+    },
+    RowMeta {
+        page: Page::Record,
+        title: "停止后",
+        desc: "停止录制后弹出提示、直接打开所在文件夹，或把文件复制到剪贴板。",
+    },
+    RowMeta {
+        page: Page::Record,
+        title: "显示录制框",
+        desc: "录制时在区域外侧显示一圈红框；录制框不会被录进画面。",
     },
     // 输出
     RowMeta {
@@ -548,6 +597,11 @@ pub const ROWS: &[RowMeta] = &[
         title: "全屏截图",
         desc: "抓取当前显示器并保存 PNG。",
     },
+    RowMeta {
+        page: Page::Hotkey,
+        title: "录屏",
+        desc: "框选区域、点选窗口或按 F 录整屏；录制中再按一次停止。",
+    },
     // 云服务（翻译 / 表格识别 / 云端 OCR 共用用户自己的 API）
     RowMeta {
         page: Page::Translate,
@@ -719,6 +773,7 @@ pub const ROWS: &[RowMeta] = &[
     },
 ];
 
+#[cfg(test)]
 pub fn rows_of(page: Page) -> impl Iterator<Item = &'static RowMeta> {
     ROWS.iter().filter(move |r| r.page == page)
 }
@@ -836,6 +891,11 @@ pub fn reset_page(settings: &mut Settings, page: Page) -> bool {
             settings.local_model_idle_seconds = default.local_model_idle_seconds;
             true
         }
+        // 录屏热键在「快捷键」页，归那一页重置。
+        Page::Record => {
+            settings.record = default.record.clone();
+            true
+        }
         _ => false,
     }
 }
@@ -899,6 +959,7 @@ pub fn copy_page_fields(dst: &mut Settings, src: &Settings, page: Page) {
             dst.translation.local = src.translation.local.clone();
             dst.local_model_idle_seconds = src.local_model_idle_seconds;
         }
+        Page::Record => dst.record = src.record.clone(),
         _ => {}
     }
 }
@@ -1052,6 +1113,20 @@ mod tests {
         s.hotkeys.region = "Ctrl+Shift+1".into();
         s.hotkeys.copy_only = "Ctrl+Shift+2".into();
         s.hotkeys.fullscreen = "Ctrl+Shift+3".into();
+        s.hotkeys.record = "Ctrl+Shift+4".into();
+        s.record = crate::config::Record {
+            fps: 60,
+            quality: "high".into(),
+            show_cursor: false,
+            system_audio: false,
+            microphone: true,
+            countdown: 5,
+            save_dir: Some("D:/videos".into()),
+            filename_template: "rec_{datetime}".into(),
+            after_stop: "copyFile".into(),
+            encoder: "x264".into(),
+            show_frame: false,
+        };
         s.appearance = "Catppuccin Latte".into();
         s.history.enabled = false;
         s.history.dir = Some("D:/history".into());
@@ -1081,14 +1156,6 @@ mod tests {
         for page in Page::ALL {
             let rows: Vec<_> = rows_of(page).collect();
             assert!(!rows.is_empty(), "{page:?} has no rows");
-            // Unsupported pages exist to say so; their first row must name the
-            // page so the disabled note is never generic.
-            if page.unsupported() {
-                assert!(
-                    rows.iter().any(|r| r.title.contains(page.title())),
-                    "{page:?} lacks a title-matching disabled row"
-                );
-            }
         }
     }
 
@@ -1403,6 +1470,32 @@ mod tests {
         assert!(hits.iter().all(|r| Page::ALL.contains(&r.page)));
     }
 
+    /// 录屏页不再是「暂不支持」：12 行都能搜到并跳回录屏页，热键行在快捷键页。
+    #[test]
+    fn record_page_rows_are_searchable() {
+        let titles: Vec<_> = rows_of(Page::Record).map(|r| r.title).collect();
+        assert_eq!(titles.len(), 12);
+        for t in [
+            "录屏组件",
+            "编码器",
+            "帧率",
+            "倒计时",
+            "停止后",
+            "显示录制框",
+        ] {
+            assert!(titles.contains(&t), "{t}");
+            assert!(search(t).iter().any(|r| r.page == Page::Record), "{t}");
+        }
+        assert!(rows_of(Page::Hotkey).any(|r| r.title == "录屏"));
+        assert!(Page::Record.has_config());
+        assert!(!rows_of(Page::Record).any(|r| r.desc.contains("暂不支持")));
+        let mut s = all_non_default();
+        assert!(reset_page(&mut s, Page::Record));
+        assert_eq!(s.record, crate::config::Record::default());
+        // 录屏热键归快捷键页。
+        assert_eq!(s.hotkeys.record, "Ctrl+Shift+4");
+    }
+
     #[test]
     fn search_with_no_hits_is_empty() {
         assert!(search("zzz-不存在的配置-zzz").is_empty());
@@ -1462,6 +1555,7 @@ mod tests {
                 expected.translation.local = default.translation.local.clone();
                 expected.local_model_idle_seconds = default.local_model_idle_seconds;
             }
+            Page::Record => expected.record = default.record.clone(),
             _ => {}
         }
         expected

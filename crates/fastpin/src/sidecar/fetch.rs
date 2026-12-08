@@ -1,5 +1,6 @@
 //! WinHTTP 下载：Range 续传、手动跟随重定向并逐跳复核主机白名单、
-//! 分块写盘、可取消。决策逻辑在 `download.rs`，这里只做收发。
+//! 分块写盘、可取消；`RemoteFile::range_prefix` 时只取远端文件开头一段。
+//! 决策逻辑在 `download.rs`，这里只做收发。
 
 use std::ffi::c_void;
 use std::fs::{self, OpenOptions};
@@ -18,9 +19,12 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_QUERY_STATUS_CODE,
 };
 
-use super::download::{self, Start, Write};
-use super::profile::{trusted_download_host, RemoteFile};
+use super::download::{self, range_header, Start, Write};
+use super::{Hosts, RemoteFile};
 use crate::net::{self, DownloadProgress};
+
+/// 前缀下载时服务器回了 200（不支持 Range）：调用方应改下整个文件。
+pub(crate) const PREFIX_UNSUPPORTED: &str = "下载服务器不支持分段下载";
 
 /// 每个下载源最多跟几跳（HF：resolve → 区域 CDN；GitHub：release → objects）。
 const MAX_REDIRECTS: usize = 5;
@@ -28,8 +32,20 @@ const MAX_REDIRECTS: usize = 5;
 const CONNECT_TIMEOUT_MS: i32 = 30_000;
 const RECEIVE_TIMEOUT_MS: i32 = 60_000;
 
-fn trusted_authority(authority_and_path: &str) -> bool {
-    net::strict_host(authority_and_path).is_some_and(trusted_download_host)
+fn trusted_hf_gh(authority_and_path: &str) -> bool {
+    net::strict_host(authority_and_path).is_some_and(|h| Hosts::HuggingFaceAndGitHub.allows(h))
+}
+
+fn trusted_gh(authority_and_path: &str) -> bool {
+    net::strict_host(authority_and_path).is_some_and(|h| Hosts::GitHub.allows(h))
+}
+
+/// `net::resolve_redirect_with` 要函数指针，按主机组各给一个。
+fn authority_check(hosts: Hosts) -> fn(&str) -> bool {
+    match hosts {
+        Hosts::HuggingFaceAndGitHub => trusted_hf_gh,
+        Hosts::GitHub => trusted_gh,
+    }
 }
 
 struct Handle(*mut c_void);
@@ -103,8 +119,14 @@ unsafe fn slice_of(p: windows::core::PWSTR, len: u32) -> Vec<u16> {
     unsafe { std::slice::from_raw_parts(p.0, len as usize) }.to_vec()
 }
 
-/// 打开一个 GET，`from > 0` 时带 Range。自动重定向关闭，3xx 交回调用方。
-fn open(url: &str, from: u64) -> Result<Opened, String> {
+/// 打开一个 GET：`from > 0` 或给了 `end` 时带 Range（`end` 是含在内的最后一个字节）。
+/// 自动重定向关闭，3xx 交回调用方。
+fn open(
+    url: &str,
+    from: u64,
+    end: Option<u64>,
+    trusted: fn(&str) -> bool,
+) -> Result<Opened, String> {
     let url_w = wide(url);
     let mut parts = URL_COMPONENTS {
         dwStructSize: std::mem::size_of::<URL_COMPONENTS>() as u32,
@@ -126,7 +148,7 @@ fn open(url: &str, from: u64) -> Result<Opened, String> {
     path.extend_from_slice(&unsafe { slice_of(parts.lpszExtraInfo, parts.dwExtraInfoLength) });
     // 按 WinHTTP 实际解析出的主机复核白名单，而不只信字符串。
     let secure = parts.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS;
-    if !secure || !trusted_authority(&String::from_utf16_lossy(&host)) {
+    if !secure || !trusted(&String::from_utf16_lossy(&host)) {
         return Err(format!("下载地址不可信，已拒绝：{}", net::redact_url(url)));
     }
     let host_w: Vec<u16> = host.iter().copied().chain([0]).collect();
@@ -184,10 +206,9 @@ fn open(url: &str, from: u64) -> Result<Opened, String> {
         if request.0.is_null() {
             return Err("无法创建下载请求，请稍后重试".into());
         }
-        let headers: Vec<u16> = if from > 0 {
-            format!("Range: bytes={from}-\r\n").encode_utf16().collect()
-        } else {
-            Vec::new()
+        let headers: Vec<u16> = match range_header(from, end) {
+            Some(h) => format!("{h}\r\n").encode_utf16().collect(),
+            None => Vec::new(),
         };
         WinHttpSendRequest(
             request.0,
@@ -234,6 +255,7 @@ fn open(url: &str, from: u64) -> Result<Opened, String> {
 pub fn fetch(
     file: &RemoteFile,
     dest: &Path,
+    hosts: Hosts,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<(), String> {
@@ -243,12 +265,12 @@ pub fn fetch(
     let part = download::part_path(dest);
     let mut last_err = String::from("没有可用的下载地址");
     for url in file.urls {
-        match fetch_from(url, file, &part, cancel, on_progress) {
+        match fetch_from(url, file, &part, hosts, cancel, on_progress) {
             Ok(()) => return download::finish(&part, dest, file.size, file.sha256),
-            Err(e) if e == net::CANCELLED => return Err(e),
+            Err(e) if e == net::CANCELLED || e == PREFIX_UNSUPPORTED => return Err(e),
             Err(e) => {
                 crate::perf::log_app(&format!(
-                    "local_mt: download {} failed: {e}",
+                    "sidecar: download {} failed: {e}",
                     net::redact_url(url)
                 ));
                 last_err = e;
@@ -262,9 +284,12 @@ fn fetch_from(
     url: &str,
     file: &RemoteFile,
     part: &Path,
+    hosts: Hosts,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<(), String> {
+    let trusted = authority_check(hosts);
+    let end = file.range_prefix.then(|| file.size.saturating_sub(1));
     let have = fs::metadata(part).ok().map(|m| m.len());
     let from = match download::plan(have, file.size) {
         Start::Verify => return Ok(()),
@@ -277,7 +302,7 @@ fn fetch_from(
     let mut current = url.to_string();
     let mut hops = 0;
     let opened = loop {
-        let o = open(&current, from)?;
+        let o = open(&current, from, end, trusted)?;
         if !net::is_redirect(o.status) {
             break o;
         }
@@ -286,9 +311,12 @@ fn fetch_from(
             return Err("下载重定向次数过多".into());
         }
         let location = o.location.unwrap_or_default();
-        current = net::resolve_redirect_with(&current, &location, trusted_authority)
+        current = net::resolve_redirect_with(&current, &location, trusted)
             .ok_or_else(|| "下载被重定向到不可信的地址，已拒绝".to_string())?;
     };
+    if file.range_prefix && opened.status == 200 {
+        return Err(PREFIX_UNSUPPORTED.into());
+    }
     let start = match download::on_response(opened.status, from, opened.content_range.as_deref()) {
         Write::Append => from,
         Write::Truncate => 0,

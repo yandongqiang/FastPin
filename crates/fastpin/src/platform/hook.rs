@@ -326,6 +326,7 @@ pub fn action_wparam(action: HotkeyAction) -> usize {
         HotkeyAction::Region => 1,
         HotkeyAction::CopyOnly => 2,
         HotkeyAction::Fullscreen => 3,
+        HotkeyAction::Record => 4,
     }
 }
 
@@ -334,6 +335,7 @@ pub fn action_from_wparam(wp: usize) -> Option<HotkeyAction> {
         1 => Some(HotkeyAction::Region),
         2 => Some(HotkeyAction::CopyOnly),
         3 => Some(HotkeyAction::Fullscreen),
+        4 => Some(HotkeyAction::Record),
         _ => None,
     }
 }
@@ -359,10 +361,12 @@ pub fn register_fallback_hotkeys(hwnd: HWND, bindings: &HotkeyBindings) {
         let _ = UnregisterHotKey(Some(hwnd), 1);
         let _ = UnregisterHotKey(Some(hwnd), 2);
         let _ = UnregisterHotKey(Some(hwnd), 3);
+        let _ = UnregisterHotKey(Some(hwnd), 4);
     }
     record_register_result("区域截图", register_one(hwnd, 1, bindings.region));
     record_register_result("仅复制", register_one(hwnd, 2, bindings.copy_only));
     record_register_result("全屏截图", register_one(hwnd, 3, bindings.fullscreen));
+    record_register_result("录屏", register_one(hwnd, 4, bindings.record));
 }
 
 fn register_one(hwnd: HWND, id: i32, hotkey: Hotkey) -> windows::core::Result<()> {
@@ -417,6 +421,7 @@ fn unregister_fallback_bindings(hwnd: HWND) {
         let _ = UnregisterHotKey(Some(hwnd), 1);
         let _ = UnregisterHotKey(Some(hwnd), 2);
         let _ = UnregisterHotKey(Some(hwnd), 3);
+        let _ = UnregisterHotKey(Some(hwnd), 4);
     }
 }
 

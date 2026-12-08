@@ -64,6 +64,15 @@ pub fn on_response(status: u32, requested_from: u64, content_range: Option<&str>
     }
 }
 
+/// 请求头 `Range`：`from > 0` 续传，`end`（含）只取到这个字节为止。都没有就不带。
+pub fn range_header(from: u64, end: Option<u64>) -> Option<String> {
+    match end {
+        Some(end) => Some(format!("Range: bytes={from}-{end}")),
+        None if from > 0 => Some(format!("Range: bytes={from}-")),
+        None => None,
+    }
+}
+
 /// `bytes 100-199/1000` → 100。
 pub fn range_start(header: &str) -> Option<u64> {
     let rest = header.trim().strip_prefix("bytes")?.trim_start();
@@ -150,6 +159,20 @@ mod tests {
             Some(1_048_576)
         );
         assert_eq!(range_start("bytes */100"), None);
+    }
+
+    #[test]
+    fn range_headers() {
+        assert_eq!(range_header(0, None), None);
+        assert_eq!(range_header(40, None).as_deref(), Some("Range: bytes=40-"));
+        assert_eq!(
+            range_header(0, Some(38_917_659)).as_deref(),
+            Some("Range: bytes=0-38917659")
+        );
+        assert_eq!(
+            range_header(1_048_576, Some(38_917_659)).as_deref(),
+            Some("Range: bytes=1048576-38917659")
+        );
     }
 
     #[test]

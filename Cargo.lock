@@ -1762,7 +1762,7 @@ dependencies = [
 
 [[package]]
 name = "fastpin"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",

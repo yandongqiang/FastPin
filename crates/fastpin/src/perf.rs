@@ -686,6 +686,10 @@ mod tests {
         let dir = test_dir("sync-concurrent");
         let _ = create_dir_all(&dir);
         let path = dir.join("app.log");
+        // 先建好空文件：Windows 上多个线程同时对不存在的文件做
+        // CREATE/OPEN_ALWAYS 可能有一个拿到 ERROR_ACCESS_DENIED，属于创建
+        // 竞态而非写入语义；这里只验证并发追加不粘行。
+        std::fs::write(&path, b"").expect("预先创建日志文件");
 
         const THREADS: usize = 8;
         const LINES: usize = 50;
@@ -728,6 +732,8 @@ mod tests {
         let dir = test_dir("sync-vs-buffered");
         let _ = create_dir_all(&dir);
         let path = dir.join("app.log");
+        // 同 concurrent 测试：先落空文件，避开 Windows 并发建文件的竞态。
+        std::fs::write(&path, b"").expect("预先创建日志文件");
 
         const SYNC_THREADS: usize = 4;
         const SYNC_LINES: usize = 40;

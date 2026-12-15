@@ -2116,48 +2116,59 @@ pub fn path() -> Result<PathBuf> {
 
 /// Cloned rather than borrowed: the settings window replaces the cache, so a
 /// `&'static` would have to outlive a value that is meant to change.
+///
+/// 单元测试下直接返回默认配置：测试进程不应受本机 `%LOCALAPPDATA%\FastPin\
+/// settings.json` 影响，否则开发机上的界面设置（文字样式等）会让断言随环境
+/// 漂移。测试需要非默认配置时应显式构造并注入，而不是走全局读取。
 pub fn get() -> Settings {
+    #[cfg(test)]
     {
-        let guard = cache().read().unwrap_or_else(|e| e.into_inner());
-        if let Some(settings) = guard.as_ref() {
-            return settings.clone();
-        }
+        Settings::default()
     }
-    let result = read_file();
-    // 只有读到文本或文件不存在（首次启动）能按默认值继续并写缓存；其它
-    // 读取失败（杀软占用、同步冲突、权限）若把默认值缓存下来，下一次 save
-    // 就会把默认值整份写回原文件。先把原文件改名留档，save 写的是新文件，
-    // 用户仍可从 .broken-* 备份恢复；本次也不写缓存，避免污染后续读取。
-    let recoverable = load_text_is_recoverable(&result);
-    // 只有在原文成功隔离（或本来就没有可损坏的文件）时才允许缓存默认值。
-    // 隔离失败时缓存 + 后续 save 会把用户刚修好的原配置整份覆盖。
-    let mut cache_defaults = recoverable;
-    if !recoverable {
-        let quarantined = path().map(|p| quarantine_broken(&p, None)).unwrap_or(false);
-        if !quarantined {
-            block_save_after_failed_quarantine();
+    #[cfg(not(test))]
+    {
+        {
+            let guard = cache().read().unwrap_or_else(|e| e.into_inner());
+            if let Some(settings) = guard.as_ref() {
+                return settings.clone();
+            }
         }
-        cache_defaults = false;
-    }
-    let text = result.unwrap_or_default();
-    // 语法错误 / 非对象根节点会让 parse 直接回默认值；若放任不管，下一次
-    // 保存会把默认值整份写回，原配置永久丢失。先把损坏文件改名留档，
-    // 之后的 save 写的是新文件，用户仍可从 .broken-* 备份恢复。
-    if is_broken_config(&text) {
-        let quarantined = path()
-            .map(|p| quarantine_broken(&p, Some(&text)))
-            .unwrap_or(false);
-        if !quarantined {
-            block_save_after_failed_quarantine();
+        let result = read_file();
+        // 只有读到文本或文件不存在（首次启动）能按默认值继续并写缓存；其它
+        // 读取失败（杀软占用、同步冲突、权限）若把默认值缓存下来，下一次 save
+        // 就会把默认值整份写回原文件。先把原文件改名留档，save 写的是新文件，
+        // 用户仍可从 .broken-* 备份恢复；本次也不写缓存，避免污染后续读取。
+        let recoverable = load_text_is_recoverable(&result);
+        // 只有在原文成功隔离（或本来就没有可损坏的文件）时才允许缓存默认值。
+        // 隔离失败时缓存 + 后续 save 会把用户刚修好的原配置整份覆盖。
+        let mut cache_defaults = recoverable;
+        if !recoverable {
+            let quarantined = path().map(|p| quarantine_broken(&p, None)).unwrap_or(false);
+            if !quarantined {
+                block_save_after_failed_quarantine();
+            }
             cache_defaults = false;
         }
+        let text = result.unwrap_or_default();
+        // 语法错误 / 非对象根节点会让 parse 直接回默认值；若放任不管，下一次
+        // 保存会把默认值整份写回，原配置永久丢失。先把损坏文件改名留档，
+        // 之后的 save 写的是新文件，用户仍可从 .broken-* 备份恢复。
+        if is_broken_config(&text) {
+            let quarantined = path()
+                .map(|p| quarantine_broken(&p, Some(&text)))
+                .unwrap_or(false);
+            if !quarantined {
+                block_save_after_failed_quarantine();
+                cache_defaults = false;
+            }
+        }
+        let loaded = parse(&text);
+        if !cache_defaults {
+            return loaded;
+        }
+        let mut guard = cache().write().unwrap_or_else(|e| e.into_inner());
+        guard.get_or_insert(loaded).clone()
     }
-    let loaded = parse(&text);
-    if !cache_defaults {
-        return loaded;
-    }
-    let mut guard = cache().write().unwrap_or_else(|e| e.into_inner());
-    guard.get_or_insert(loaded).clone()
 }
 
 /// Writes a temporary file beside the real one and renames it into place.
@@ -2245,6 +2256,7 @@ static SAVE_BLOCKED: AtomicBool = AtomicBool::new(false);
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
 static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[cfg_attr(test, allow(dead_code))] // 测试下 `get()` 不读盘
 fn block_save_after_failed_quarantine() {
     SAVE_BLOCKED.store(true, Ordering::Release);
     crate::perf::log_app("settings.json 隔离失败：本次进程已禁用保存，避免默认值覆盖原文件");
@@ -2260,6 +2272,7 @@ fn save_restored_by_valid_file(path: &Path) -> bool {
 /// 读配置文件，区分“文件不存在”与真正的 IO 失败。过去这里把所有错误都
 /// 吞成空串，让合法配置在读取失败时被当成空配置回默认值，随后被 save 覆盖。
 /// `path()` 失败（LOCALAPPDATA 未设置）也归为 NotFound，与首次启动同样处理。
+#[cfg_attr(test, allow(dead_code))] // 测试下 `get()` 不读盘
 fn read_file() -> std::io::Result<String> {
     let p = path().map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e.to_string()))?;
     std::fs::read_to_string(p)

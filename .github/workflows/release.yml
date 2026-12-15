@@ -31,9 +31,9 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked
-      # The exe looks for models\ next to itself, so both packages have to carry
-      # the OCR files: without this the OCR button is dead on a fresh machine
-      # (translate uses a user-supplied API and reads no models).
+      # The exe looks for models\ocr next to itself, so both packages have to
+      # carry the OCR files: without this the OCR button is dead on a fresh
+      # machine (translate uses a user-supplied API and reads no models).
       # DirectML.dll is the OCR GPU backend; ship it too.
       - name: Stage zip
         run: |
@@ -50,8 +50,8 @@ jobs:
           # the vendored GPUI code (the README's attribution list has the rest).
           Copy-Item README.md $dir
           Copy-Item third_party/gpui-pre/LICENSE-APACHE $dir
-          New-Item -ItemType Directory -Force "$dir/models" | Out-Null
-          Copy-Item models/*.onnx, models/*.txt "$dir/models"
+          New-Item -ItemType Directory -Force "$dir/models/ocr" | Out-Null
+          Copy-Item models/ocr/*.onnx, models/ocr/*.txt "$dir/models/ocr"
           # Appearance themes are loaded at runtime by ThemeRegistry from themes\
           # next to the exe, so ship the directory too.
           Copy-Item themes $dir -Recurse

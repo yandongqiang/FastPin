@@ -703,7 +703,7 @@ pub const ROWS: &[RowMeta] = &[
     RowMeta {
         page: Page::Resources,
         title: "模型目录",
-        desc: "覆盖内置的 models\\ 目录，留空使用默认位置。",
+        desc: "覆盖内置的 models\\ocr 目录，留空使用默认位置。",
     },
     // 数据管理
     RowMeta {

@@ -1,7 +1,7 @@
 ; FastPin installer — build with Inno Setup 6's ISCC.exe (on PATH, or found under
 ; "C:\Program Files (x86)\Inno Setup 6" / "%LOCALAPPDATA%\Programs\Inno Setup 6"):
 ;   ISCC.exe installer\fastpin.iss
-; Payload mirrors the portable layout: FastPin.exe + DirectML.dll + models\
+; Payload mirrors the portable layout: FastPin.exe + DirectML.dll + models\ocr\
 ; plus LICENSE / NOTICE / COPYRIGHT.snow-shot for GPL attribution, README.md for
 ; the source/build instructions, and LICENSE-APACHE for the vendored GPUI code.
 ; The models are exactly what ocr::models_dir expects next to the exe. The
@@ -62,9 +62,9 @@ Source: "..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\COPYRIGHT.snow-shot"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\third_party\gpui-pre\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
-; OCR 模型直接放在 {app}\models；不要递归，避免把本地开发时的 models\translate 打进安装包。
-Source: "..\models\*.onnx"; DestDir: "{app}\models"; Flags: ignoreversion
-Source: "..\models\*.txt"; DestDir: "{app}\models"; Flags: ignoreversion
+; OCR 模型放在 {app}\models\ocr；不要递归，避免把本地开发时的翻译模型打进安装包。
+Source: "..\models\ocr\*.onnx"; DestDir: "{app}\models\ocr"; Flags: ignoreversion
+Source: "..\models\ocr\*.txt"; DestDir: "{app}\models\ocr"; Flags: ignoreversion
 Source: "..\themes\*"; DestDir: "{app}\themes"; Flags: ignoreversion recursesubdirs createallSubdirs
 
 [Icons]
@@ -76,13 +76,15 @@ Name: "{autodesktop}\FastPin"; Filename: "{app}\FastPin.exe"; Tasks: desktopicon
 ; migrate_legacy_run_value() 迁移。提权的 /ALLUSERS 安装不能在这里写 HKCU。
 
 [InstallDelete]
-; 0.8.0 及更早版本把 OCR 模型装在 models\v6；升级后 OCR 直接从 models\ 读取，
-; 删掉旧布局避免同一份模型留两份。
+; 旧版本把 OCR 模型装在 models\v6（更早）或 models\（0.8.0）；新版从 models\ocr
+; 读取，删掉旧布局避免同一份模型留两份。
 Type: filesandordirs; Name: "{app}\models\v6"
+Type: files; Name: "{app}\models\*.onnx"
+Type: files; Name: "{app}\models\*.txt"
 
 [UninstallDelete]
-; 本地翻译按需下载的模型与 OCR 模型都在 {app}\models 下（models\<档位> 与 OCR 文件），
-; 前者不在 [Files] 里，必须整棵删除，避免留下数百 MB 到 2 GB 的残留。
+; 本地翻译按需下载的模型与 OCR 模型都在 {app}\models 下（models\translate\<档位>
+; 与 models\ocr），前者不在 [Files] 里，必须整棵删除，避免留下数百 MB 到 2 GB 的残留。
 ; llama.cpp 运行时（runtime\llama-<版本>）、录屏组件 FFmpeg
 ; （runtime\ffmpeg-<版本>，含编码器探测缓存）仍在 %LOCALAPPDATA%\FastPin。
 ; settings.json 与日志不动。注意 /ALLUSERS 卸载时 {localappdata} 是执行卸载的账户。

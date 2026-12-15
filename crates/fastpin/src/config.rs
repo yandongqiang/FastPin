@@ -264,7 +264,7 @@ impl Default for CloudApi {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Ocr {
-    /// Overrides the default `<exe dir>\models`.
+    /// Overrides the default `<exe dir>\models\ocr`.
     pub models_dir: Option<PathBuf>,
     /// 本地识别 or 云端识别。默认本地，保持旧配置行为。
     pub provider: RecognitionProvider,

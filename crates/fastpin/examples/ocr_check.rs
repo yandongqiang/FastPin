@@ -1,7 +1,7 @@
 //! Manual OCR check — the unit tests cannot ship 31 MB of models.
 //!
 //! ```text
-//! set FASTPIN_MODELS=F:\own\FastPin\models
+//! set FASTPIN_MODELS=F:\own\FastPin\models\ocr
 //! cargo run --release --example ocr_check -- shot.png
 //! ```
 

@@ -51,7 +51,7 @@
 
 ## 从源码构建
 
-需要 Rust 1.100.0（MSVC，`rust-toolchain.toml` 已固定版本，rustup 会自动安装）和 Windows 10/11 SDK。OCR 模型已随仓库提供（`models/`），无需联网下载。
+需要 Rust 1.100.0（MSVC，`rust-toolchain.toml` 已固定版本，rustup 会自动安装）和 Windows 10/11 SDK。OCR 模型已随仓库提供（`models/ocr/`），无需联网下载。
 
 ```bash
 cargo build --release                              # 产出 target/release/FastPin.exe

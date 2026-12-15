@@ -182,7 +182,7 @@ impl From<crate::ocr::EngineStatus> for EngineStatusSnapshot {
                 .into(),
             default_dir: crate::ocr::default_models_dir()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| "程序目录\\models".into())
+                .unwrap_or_else(|_| "程序目录\\models\\ocr".into())
                 .into(),
             label: engine.label,
         }
@@ -765,7 +765,7 @@ impl SettingsView {
                 self.local_model_idle_row(cx),
             ]))
             .child(widgets::hint(
-                "翻译识别引擎选「本地」时使用本机翻译模型：译文在本机生成，原文不会发到网络。轻量档（Haidass 143M）只做中英互译，首次需下载约 214 MB（llama.cpp 引擎 26 MB + 模型 188 MB）；标准档（Hy-MT3 1.8B）支持多语言，需下载约 1.9 GB。翻译模型保存在程序安装目录的 models\\ 下（与 OCR 模型同一个目录），旧版下载的模型仍可继续使用；llama.cpp 引擎保存在 %LOCALAPPDATA%\\FastPin\\runtime，卸载时一并删除。本地模型质量低于云端大模型；轻量档不支持的语言会直接提示，不会改用云端。",
+                "翻译识别引擎选「本地」时使用本机翻译模型：译文在本机生成，原文不会发到网络。轻量档（Haidass 143M）只做中英互译，首次需下载约 214 MB（llama.cpp 引擎 26 MB + 模型 188 MB）；标准档（Hy-MT3 1.8B）支持多语言，需下载约 1.9 GB。翻译模型保存在程序安装目录的 models\\translate 下（OCR 模型在 models\\ocr），旧版下载的模型仍可继续使用；llama.cpp 引擎保存在 %LOCALAPPDATA%\\FastPin\\runtime，卸载时一并删除。本地模型质量低于云端大模型；轻量档不支持的语言会直接提示，不会改用云端。",
             ))
     }
 }

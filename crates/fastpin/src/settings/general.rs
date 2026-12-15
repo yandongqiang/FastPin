@@ -302,7 +302,7 @@ impl SettingsView {
                 ),
                 widgets::stack(
                     "模型目录",
-                    "默认使用程序安装位置的 models\\；这里可覆盖为其它目录。",
+                    "默认使用程序安装位置的 models\\ocr；这里可覆盖为其它目录。",
                 )
                 .child(
                     div()

@@ -190,10 +190,10 @@ pub fn models_available() -> bool {
 /// that is merely leaning on the source tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ModelOrigin {
-    /// A user-chosen directory, `FASTPIN_MODELS`, or `models\` next to the
+    /// A user-chosen directory, `FASTPIN_MODELS`, or `models\ocr` next to the
     /// executable — a real installation.
     Installed,
-    /// Only `<CARGO_MANIFEST_DIR>/../../models` exists (unusual target
+    /// Only `<CARGO_MANIFEST_DIR>/../../models/ocr` exists (unusual target
     /// layouts). The common source-tree run is caught earlier by the exe path
     /// and reported as installed, because those models are fully usable.
     #[allow(dead_code)]
@@ -296,14 +296,14 @@ fn build() -> Result<OAROCR> {
     .map_err(|e| Error::new(format!("识别引擎初始化失败：{e}")))
 }
 
-/// 默认模型目录永远是程序安装位置旁的 `models\`，与设置页展示的默认值
+/// 默认模型目录永远是程序安装位置旁的 `models\ocr`，与设置页展示的默认值
 /// 一致；只有调试构建才额外允许仓库内的开发副本。
 pub fn default_models_dir() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let base = exe
         .parent()
         .ok_or_else(|| Error::new("executable has no parent directory"))?;
-    Ok(base.join("models"))
+    Ok(base.join("models").join("ocr"))
 }
 
 /// `settings.json` wins, then `FASTPIN_MODELS`, then the install layout the C#
@@ -320,17 +320,23 @@ fn resolve_models_dir() -> Result<(PathBuf, ModelOrigin)> {
     if models_present_in(&shipped) {
         return Ok((shipped, ModelOrigin::Installed));
     }
-    // 0.8.0 及更早版本把 OCR 模型放在 `models\v6`。升级后 `models\` 可能因为
-    // 本地翻译模型而存在，但里面还没有这三个文件，所以先看旧目录，避免把
-    // 能用的模型误判成缺失。
-    let legacy = shipped.join("v6");
+    // 旧布局：0.8.0 把 OCR 文件直接放在 `models\`，更早版本放在 `models\v6`。
+    // 升级后 `models\` 可能因为翻译模型而存在，但里面还没有这三个文件，所以
+    // 按文件齐全与否回退，避免把能用的模型误判成缺失。
+    let Some(install_models) = shipped.parent() else {
+        return Ok((shipped, ModelOrigin::Installed));
+    };
+    if models_present_in(install_models) {
+        return Ok((install_models.to_path_buf(), ModelOrigin::Installed));
+    }
+    let legacy = install_models.join("v6");
     if models_present_in(&legacy) {
         return Ok((legacy, ModelOrigin::Installed));
     }
     if shipped.is_dir() {
         return Ok((shipped, ModelOrigin::Installed));
     }
-    // 直接从源码树运行 `target\<profile>\FastPin.exe`：仓库根的 models\ 就是
+    // 直接从源码树运行 `target\<profile>\FastPin.exe`：仓库根的 models\ocr 就是
     // 现成的模型副本（发布包会把同一份复制到 exe 旁）。只有仓库根同时存在
     // Cargo.toml 才采用，已安装版本不会把上级目录误当成仓库。
     if let Some(repo) = repo_models_dir() {
@@ -342,39 +348,40 @@ fn resolve_models_dir() -> Result<(PathBuf, ModelOrigin)> {
         if models_present_in(&repo) {
             return Ok((repo, ModelOrigin::DevFallback));
         }
-        let legacy = repo.join("v6");
-        if models_present_in(&legacy) {
-            return Ok((legacy, ModelOrigin::DevFallback));
+        if let Some(root) = repo.parent() {
+            if models_present_in(root) {
+                return Ok((root.to_path_buf(), ModelOrigin::DevFallback));
+            }
+            let legacy = root.join("v6");
+            if models_present_in(&legacy) {
+                return Ok((legacy, ModelOrigin::DevFallback));
+            }
         }
     }
     Ok((shipped, ModelOrigin::Installed))
 }
 
-/// 源码树里的模型目录 `<repo>\models`：由 `target\<profile>\FastPin.exe`
+/// 源码树里的模型目录 `<repo>\models\ocr`：由 `target\<profile>\FastPin.exe`
 /// 上溯三级得到，并要求仓库根存在 `Cargo.toml`。
 fn repo_models_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     repo_models_from(&exe)
 }
 
-/// [`repo_models_dir`] 的纯路径部分，便于用固定 exe 路径单测。
+/// [`repo_models_dir`] 的纯路径部分，便于用固定 exe 路径单测。优先新布局
+/// `models\ocr`，再按 0.8.0 的 `models\`、更早的 `models\v6` 回退。
 fn repo_models_from(exe: &std::path::Path) -> Option<PathBuf> {
     let root = exe.parent()?.parent()?.parent()?;
     if !root.join("Cargo.toml").is_file() {
         return None;
     }
-    let dir = root.join("models");
-    if models_present_in(&dir) {
-        return Some(dir);
-    }
-    let legacy = dir.join("v6");
-    if models_present_in(&legacy) {
-        return Some(legacy);
-    }
-    if dir.is_dir() {
-        return Some(dir);
-    }
-    legacy.is_dir().then_some(legacy)
+    let models = root.join("models");
+    let candidates = [models.join("ocr"), models.clone(), models.join("v6")];
+    candidates
+        .iter()
+        .find(|dir| models_present_in(dir))
+        .cloned()
+        .or_else(|| candidates.into_iter().find(|dir| dir.is_dir()))
 }
 
 fn models_dir() -> Result<PathBuf> {
@@ -383,7 +390,7 @@ fn models_dir() -> Result<PathBuf> {
 
 /// 仅调试构建使用的仓库内副本；发布版不引用源码路径。
 #[cfg(debug_assertions)]
-const REPO_MODELS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models");
+const REPO_MODELS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/ocr");
 
 /// Pure form of the idle policy, split out so the timeout rule is testable
 /// without sleeping or loading a model. `limit == 0` means 用完立即卸载.
@@ -533,6 +540,14 @@ mod tests {
         let dir = default_models_dir().expect("current exe has a parent");
         assert_eq!(
             dir.file_name().and_then(|n| n.to_str()),
+            Some("ocr"),
+            "{}",
+            dir.display()
+        );
+        assert_eq!(
+            dir.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
             Some("models"),
             "{}",
             dir.display()
@@ -617,7 +632,7 @@ mod tests {
         // 用仓库自己的 target 临时目录而不是 %TEMP%：沙箱/共享 TEMP 下
         // create_dir_all 会遇到权限或残留目录冲突。
         let root = scratch("repo-models");
-        let models = root.join("models");
+        let models = root.join("models").join("ocr");
         fs::create_dir_all(&models).unwrap();
         let exe = root.join("target").join("release").join("FastPin.exe");
 
@@ -630,19 +645,26 @@ mod tests {
     }
 
     #[test]
-    fn repo_models_from_keeps_the_old_v6_layout_working() {
-        let root = scratch("repo-models-v6");
-        let legacy = root.join("models").join("v6");
+    fn repo_models_from_prefers_ocr_then_older_layouts() {
+        let root = scratch("repo-models-layouts");
+        let models = root.join("models");
+        let ocr = models.join("ocr");
+        let legacy = models.join("v6");
         fs::create_dir_all(&legacy).unwrap();
         write_models(&legacy, 8_192);
         fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
         let exe = root.join("target").join("release").join("FastPin.exe");
 
-        assert_eq!(repo_models_from(&exe), Some(legacy));
+        assert_eq!(repo_models_from(&exe), Some(legacy.clone()));
 
-        let root_models = root.join("models");
-        write_models(&root_models, 8_192);
-        assert_eq!(repo_models_from(&exe), Some(root_models));
+        // 0.8.0 的平铺布局优先于更早的 v6。
+        write_models(&models, 8_192);
+        assert_eq!(repo_models_from(&exe), Some(models.clone()));
+
+        // 新布局 models\ocr 最优先。
+        fs::create_dir_all(&ocr).unwrap();
+        write_models(&ocr, 8_192);
+        assert_eq!(repo_models_from(&exe), Some(ocr));
 
         let _ = fs::remove_dir_all(&root);
     }

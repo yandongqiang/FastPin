@@ -417,6 +417,7 @@ impl SettingsView {
             Page::Pin => self.page_pin(cx).into_any_element(),
             Page::Hotkey => self.page_hotkey(cx).into_any_element(),
             Page::Translate => self.page_translate(cx).into_any_element(),
+            Page::Translation => self.page_translation(cx).into_any_element(),
             Page::Resources => self.page_resources(cx).into_any_element(),
             Page::Data => self.page_data(cx).into_any_element(),
             Page::About => self.page_about(cx).into_any_element(),

@@ -484,83 +484,22 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// 云服务页：只管理已保存的 API 条目与接口凭据。引擎选择与翻译行为都在
+    /// 「翻译」页，OCR 引擎在「文本识别」页。
     pub(super) fn page_translate(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // 云服务：翻译、表格识别共用用户自己的 OpenAI 兼容 API。
-        let current = self.settings.translation.target_language.clone();
-        let language_options = LANGUAGES
-            .map(|(code, name)| {
-                widgets::select_option(code, format!("{name} ({code})"), current == code)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| this.set_language(code, cx)),
-                    )
-            })
-            .into_iter()
-            .collect();
-        let language = self.select_row(
-            cx,
-            SelectId::Language,
-            "目标语言",
-            "翻译输出的语言。",
-            self.language_label(),
-            language_options,
-        );
-
-        let prompt_summary = if self.settings.translation.prompt.trim().is_empty() {
-            "使用内置提示词"
-        } else {
-            "自定义提示词"
-        };
-        // Collapsed by default, as the C# `SettingsExpander` has it: a prompt is
-        // set once and then never looked at.
-        let prompt = div()
-            .flex()
-            .flex_col()
-            .child(
-                widgets::row("提示词", "留空则使用内置的翻译提示词。")
-                    .child(widgets::control(widgets::expander_summary(
-                        prompt_summary,
-                        self.translate.prompt_open,
-                    )))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.translate.prompt_open = !this.translate.prompt_open;
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .when(self.translate.prompt_open, |el| {
-                el.child(
-                    widgets::stack("提示词内容", "发送给模型的系统提示词。")
-                        .child(self.translate.prompt.clone()),
-                )
-            });
-
-        // 翻译识别引擎与翻译使用的 API 合并成一个下拉：本地（轻量模型，
-        // 仅中英，见 local_mt），或某条已保存的云端 API。
-        let translation_provider = self.api_engine_row(
-            cx,
-            SelectId::TranslationProvider,
-            "翻译识别引擎",
-            "本地：用本机下载的轻量模型翻译（仅中英互译，在 设置 → 文本识别 下载），原文不出本机；选择某条已保存的 API 则云端翻译。",
-            self.settings.translation.provider,
-            &self.settings.translation.api_id,
-            "本地（轻量・仅中英）",
-            Self::set_translation_engine,
-        );
-
         // 已保存的 API 列表：点击一条把它的配置载入子选项表单；「新增 API」
         // 清空表单，填好后点「保存设置」生成一条新记录。
-        let mut api_options: Vec<gpui::Stateful<gpui::Div>> = vec![widgets::select_option(
-            SharedString::from("api-new"),
-            "＋ 新增 API…",
-            self.translate.editing_api_id.is_empty() && !self.translate.api_editor_open,
-        )
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| this.new_api(cx)),
-        )];
+        let mut api_options: Vec<gpui::Stateful<gpui::Div>> = vec![
+            widgets::select_option(
+                SharedString::from("api-new"),
+                "＋ 新增 API…",
+                self.translate.editing_api_id.is_empty() && !self.translate.api_editor_open,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.new_api(cx)),
+            ),
+        ];
         for api in &self.settings.translation.apis {
             let id = api.id.clone();
             api_options.push(
@@ -592,7 +531,7 @@ impl SettingsView {
             api_options,
         );
 
-        let mut rows: Vec<gpui::Div> = vec![translation_provider, api_list];
+        let mut rows: Vec<gpui::Div> = vec![api_list];
 
         // 新增 API / 选中一条记录后跳出 API 名称、接口地址、API Key、模型名称
         // 等子选项；保存生成或更新一条 API 记录。
@@ -600,7 +539,7 @@ impl SettingsView {
             rows.push(
                 widgets::stack(
                     "API 名称",
-                    "这条记录的名称，用于翻译识别引擎与「文本识别 → OCR 识别引擎」下拉中区分；保存后生成一条记录。",
+                    "这条记录的名称，用于「翻译 → 翻译识别引擎」与「文本识别 → OCR 识别引擎」下拉中区分；保存后生成一条记录。",
                 )
                 .child(self.translate.api_name.clone()),
             );
@@ -626,7 +565,6 @@ impl SettingsView {
                         .child(self.translate.model.clone()),
                 )),
             );
-            rows.push(language);
             rows.push(
                 widgets::row(
                     "请求超时",
@@ -636,7 +574,6 @@ impl SettingsView {
                     div().w(px(120.)).child(self.translate.timeout.clone()),
                 )),
             );
-            rows.push(prompt);
             rows.push(
                 widgets::row(
                     "保存设置",
@@ -710,7 +647,90 @@ impl SettingsView {
             .flex_col()
             .child(widgets::rows(rows))
             .child(widgets::hint(
-                "可保存多条 API；翻译识别引擎在这里选择，OCR 识别引擎在「文本识别」页选择，两者各自在「本地」和某条 API 之间选。云端 OCR 会用多模态模型读图；表格识别复用所选 API；翻译选「本地」时使用本机轻量模型（仅中英，需先在「文本识别」页下载），不支持的语言会直接提示，不会改用云端。",
+                "这里只保存 API 记录：接口地址、Key、模型名称与超时。这些 API 由「翻译」页的翻译识别引擎与「文本识别」页的 OCR 识别引擎选用；云端 OCR 会用多模态模型读图，表格识别复用所选 API。目标语言、提示词与本地翻译模型都在「翻译」页设置。",
+            ))
+    }
+
+    /// 翻译页：翻译识别引擎（本地 / 云端 API）、目标语言、提示词，以及本地
+    /// 翻译模型 / 方向 / 空闲卸载。所有翻译行为集中在这一页。
+    pub(super) fn page_translation(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // 翻译识别引擎与翻译使用的 API 合并成一个下拉：本地（轻量模型，
+        // 仅中英，见 local_mt），或某条已保存的云端 API。
+        let translation_provider = self.api_engine_row(
+            cx,
+            SelectId::TranslationProvider,
+            "翻译识别引擎",
+            "本地：用本机下载的轻量模型翻译（仅中英互译，在下方下载），原文不出本机；选择某条在「云服务」页保存的 API 则云端翻译。",
+            self.settings.translation.provider,
+            &self.settings.translation.api_id,
+            "本地（轻量・仅中英）",
+            Self::set_translation_engine,
+        );
+
+        let current = self.settings.translation.target_language.clone();
+        let language_options = LANGUAGES
+            .map(|(code, name)| {
+                widgets::select_option(code, format!("{name} ({code})"), current == code)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| this.set_language(code, cx)),
+                    )
+            })
+            .into_iter()
+            .collect();
+        let language = self.select_row(
+            cx,
+            SelectId::Language,
+            "目标语言",
+            "翻译输出的语言。",
+            self.language_label(),
+            language_options,
+        );
+
+        let prompt_summary = if self.settings.translation.prompt.trim().is_empty() {
+            "使用内置提示词"
+        } else {
+            "自定义提示词"
+        };
+        // Collapsed by default, as the C# `SettingsExpander` has it: a prompt is
+        // set once and then never looked at.
+        let prompt = div()
+            .flex()
+            .flex_col()
+            .child(
+                widgets::row("提示词", "留空则使用内置的翻译提示词。")
+                    .child(widgets::control(widgets::expander_summary(
+                        prompt_summary,
+                        self.translate.prompt_open,
+                    )))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.translate.prompt_open = !this.translate.prompt_open;
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .when(self.translate.prompt_open, |el| {
+                el.child(
+                    widgets::stack("提示词内容", "发送给模型的系统提示词。")
+                        .child(self.translate.prompt.clone()),
+                )
+            });
+
+        div()
+            .flex()
+            .flex_col()
+            .child(widgets::rows(vec![
+                translation_provider,
+                language,
+                prompt,
+                self.local_mt_row(cx),
+                self.local_mt_direction_row(cx),
+                self.local_model_idle_row(cx),
+            ]))
+            .child(widgets::hint(
+                "翻译识别引擎选「本地」时使用本机轻量模型：译文在本机生成，原文不会发到网络。首次使用需下载约 214 MB（翻译引擎 llama.cpp 26 MB + 模型 188 MB），保存在 %LOCALAPPDATA%\\FastPin，卸载时一并删除。轻量模型只做中英互译，质量低于云端大模型；不支持的语言会直接提示，不会改用云端。",
             ))
     }
 }

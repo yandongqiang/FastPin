@@ -20,14 +20,18 @@ pub enum Page {
     Pin,
     Appearance,
     Hotkey,
+    /// 云端 API 记录（只有已保存的条目，不含翻译引擎选择）。
     Translate,
+    /// 翻译相关：翻译识别引擎、目标语言、提示词、本地翻译模型 / 方向 / 空闲卸载。
+    Translation,
+    /// 文本识别：OCR 引擎、本地 OCR 模型状态与模型目录。
     Resources,
     Data,
     About,
 }
 
 impl Page {
-    pub const ALL: [Page; 13] = [
+    pub const ALL: [Page; 14] = [
         Page::General,
         Page::Screenshot,
         Page::Annotation,
@@ -38,6 +42,7 @@ impl Page {
         Page::Appearance,
         Page::Hotkey,
         Page::Translate,
+        Page::Translation,
         Page::Resources,
         Page::Data,
         Page::About,
@@ -57,6 +62,7 @@ impl Page {
             Page::Appearance => "appearance",
             Page::Hotkey => "hotkey",
             Page::Translate => "translate",
+            Page::Translation => "translation",
             Page::Resources => "resources",
             Page::Data => "data",
             Page::About => "about",
@@ -75,6 +81,7 @@ impl Page {
             Page::Appearance => "外观",
             Page::Hotkey => "快捷键",
             Page::Translate => "云服务",
+            Page::Translation => "翻译",
             Page::Resources => "文本识别",
             Page::Data => "数据管理",
             Page::About => "关于",
@@ -92,8 +99,9 @@ impl Page {
             Page::Pin => "贴图的默认行为与编辑工具栏。",
             Page::Appearance => "界面主题。",
             Page::Hotkey => "全局快捷键，在任何界面都可以触发。",
-            Page::Translate => "翻译与表格识别使用的云端 API 配置。",
-            Page::Resources => "OCR 识别引擎（本地或云端 API）、本地模型目录与本地翻译模型。",
+            Page::Translate => "管理已保存的云端 API 记录，供翻译与表格识别使用。",
+            Page::Translation => "翻译引擎选择、目标语言、提示词与本地翻译模型。",
+            Page::Resources => "OCR 识别引擎（本地或云端 API）与本地模型目录。",
             Page::Data => "数据目录、日志、存储占用与截图历史。",
             Page::About => "版本信息与更新检查。",
         }
@@ -110,7 +118,8 @@ impl Page {
             Page::Pin => "toolbar/pin.svg",
             Page::Appearance => "settings/appearance.svg",
             Page::Hotkey => "settings/hotkey.svg",
-            Page::Translate => "toolbar/translate.svg",
+            Page::Translate => "toolbar/lineCloud.svg",
+            Page::Translation => "toolbar/translate.svg",
             Page::Resources => "settings/resources.svg",
             Page::Data => "settings/data.svg",
             Page::About => "settings/info.svg",
@@ -130,6 +139,7 @@ impl Page {
                 | Page::Appearance
                 | Page::Hotkey
                 | Page::Translate
+                | Page::Translation
                 | Page::Resources
                 | Page::Data
                 | Page::Record
@@ -602,7 +612,7 @@ pub const ROWS: &[RowMeta] = &[
         title: "录屏",
         desc: "框选区域、点选窗口或按 F 录整屏；录制中再按一次停止。",
     },
-    // 云服务（翻译 / 表格识别 / 云端 OCR 共用用户自己的 API）
+    // 云服务：只保存云端 API 条目，不含引擎选择 / 翻译行为。
     RowMeta {
         page: Page::Translate,
         title: "API 列表",
@@ -611,12 +621,7 @@ pub const ROWS: &[RowMeta] = &[
     RowMeta {
         page: Page::Translate,
         title: "API 名称",
-        desc: "这条记录的名称，用于识别引擎下拉中区分；保存后生成一条记录。",
-    },
-    RowMeta {
-        page: Page::Translate,
-        title: "翻译识别引擎",
-        desc: "本地轻量模型（仅中英互译），或选择某条已保存的云端 API 翻译。",
+        desc: "这条记录的名称，供「翻译」与「文本识别」页的引擎下拉区分；保存后生成一条记录。",
     },
     RowMeta {
         page: Page::Translate,
@@ -635,18 +640,8 @@ pub const ROWS: &[RowMeta] = &[
     },
     RowMeta {
         page: Page::Translate,
-        title: "目标语言",
-        desc: "翻译输出的语言。",
-    },
-    RowMeta {
-        page: Page::Translate,
         title: "超时",
         desc: "秒，5 到 300。图片识别与图片翻译至少按 120 秒计算。",
-    },
-    RowMeta {
-        page: Page::Translate,
-        title: "提示词",
-        desc: "留空则使用内置的翻译提示词。",
     },
     RowMeta {
         page: Page::Translate,
@@ -658,7 +653,38 @@ pub const ROWS: &[RowMeta] = &[
         title: "明文 HTTP 警告",
         desc: "http:// 接口携带 API Key 时需两次点击确认明文传输风险。",
     },
-    // 文本识别
+    // 翻译：翻译引擎与所有翻译行为（目标语言、提示词、本地翻译模型）。
+    RowMeta {
+        page: Page::Translation,
+        title: "翻译识别引擎",
+        desc: "本地轻量模型（仅中英互译），或选择某条在「云服务」页保存的云端 API 翻译。",
+    },
+    RowMeta {
+        page: Page::Translation,
+        title: "目标语言",
+        desc: "翻译输出的语言。",
+    },
+    RowMeta {
+        page: Page::Translation,
+        title: "提示词",
+        desc: "留空则使用内置的翻译提示词。",
+    },
+    RowMeta {
+        page: Page::Translation,
+        title: "本地翻译模型",
+        desc: "轻量・仅中英（Haidass 143M）：下载、取消与安装状态，翻译在本机完成。",
+    },
+    RowMeta {
+        page: Page::Translation,
+        title: "本地翻译方向",
+        desc: "自动（中⇄英）、总是译成简体中文或总是译成英文。",
+    },
+    RowMeta {
+        page: Page::Translation,
+        title: "本地模型空闲卸载",
+        desc: "本地 OCR 与本地翻译模型空闲多久后释放内存：立即、30 秒、1 分钟、5 分钟或 15 分钟。",
+    },
+    // 文本识别：只保留 OCR 引擎与本地 OCR 模型。
     RowMeta {
         page: Page::Resources,
         title: "OCR 识别引擎",
@@ -673,21 +699,6 @@ pub const ROWS: &[RowMeta] = &[
         page: Page::Resources,
         title: "模型目录",
         desc: "覆盖内置的 models\\v6 目录，留空使用默认位置。",
-    },
-    RowMeta {
-        page: Page::Resources,
-        title: "本地翻译模型",
-        desc: "轻量・仅中英（Haidass 143M）：下载、取消与安装状态，翻译在本机完成。",
-    },
-    RowMeta {
-        page: Page::Resources,
-        title: "本地翻译方向",
-        desc: "自动（中⇄英）、总是译成简体中文或总是译成英文。",
-    },
-    RowMeta {
-        page: Page::Resources,
-        title: "本地模型空闲卸载",
-        desc: "本地 OCR 与本地翻译模型空闲多久后释放内存：立即、30 秒、1 分钟、5 分钟或 15 分钟。",
     },
     // 数据管理
     RowMeta {
@@ -879,16 +890,28 @@ pub fn reset_page(settings: &mut Settings, page: Page) -> bool {
             true
         }
         Page::Translate => {
-            // 本地翻译的档位 / 方向在「文本识别」页，归那一页重置。
-            let local = settings.translation.local.clone();
-            settings.translation = default.translation.clone();
-            settings.translation.local = local;
+            // 云服务页只管已保存的 API 条目与接口凭据草稿。翻译引擎 / 目标语言 /
+            // 提示词 / 本地翻译归「翻译」页，OCR 归「文本识别」页。
+            let d = &default.translation;
+            settings.translation.apis = d.apis.clone();
+            settings.translation.base_url = d.base_url.clone();
+            settings.translation.model = d.model.clone();
+            settings.translation.timeout_seconds = d.timeout_seconds;
+            settings.translation.allow_insecure_http = d.allow_insecure_http;
+            true
+        }
+        Page::Translation => {
+            let d = &default.translation;
+            settings.translation.provider = d.provider;
+            settings.translation.api_id = d.api_id.clone();
+            settings.translation.target_language = d.target_language.clone();
+            settings.translation.prompt = d.prompt.clone();
+            settings.translation.local = d.local.clone();
+            settings.local_model_idle_seconds = default.local_model_idle_seconds;
             true
         }
         Page::Resources => {
             settings.ocr = default.ocr.clone();
-            settings.translation.local = default.translation.local.clone();
-            settings.local_model_idle_seconds = default.local_model_idle_seconds;
             true
         }
         // 录屏热键在「快捷键」页，归那一页重置。
@@ -950,14 +973,26 @@ pub fn copy_page_fields(dst: &mut Settings, src: &Settings, page: Page) {
         Page::Hotkey => dst.hotkeys = src.hotkeys.clone(),
         Page::Appearance => dst.appearance = src.appearance.clone(),
         Page::Translate => {
-            let local = dst.translation.local.clone();
-            dst.translation = src.translation.clone();
-            dst.translation.local = local;
+            let d = &mut dst.translation;
+            let s = &src.translation;
+            d.apis = s.apis.clone();
+            d.base_url = s.base_url.clone();
+            d.model = s.model.clone();
+            d.timeout_seconds = s.timeout_seconds;
+            d.allow_insecure_http = s.allow_insecure_http;
+        }
+        Page::Translation => {
+            let d = &mut dst.translation;
+            let s = &src.translation;
+            d.provider = s.provider;
+            d.api_id = s.api_id.clone();
+            d.target_language = s.target_language.clone();
+            d.prompt = s.prompt.clone();
+            d.local = s.local.clone();
+            dst.local_model_idle_seconds = src.local_model_idle_seconds;
         }
         Page::Resources => {
             dst.ocr = src.ocr.clone();
-            dst.translation.local = src.translation.local.clone();
-            dst.local_model_idle_seconds = src.local_model_idle_seconds;
         }
         Page::Record => dst.record = src.record.clone(),
         _ => {}
@@ -1147,7 +1182,7 @@ mod tests {
             assert!(!ids.contains(&page.id()), "duplicate nav id for {page:?}");
             ids.push(page.id());
         }
-        assert_eq!(Page::ALL.len(), 13);
+        assert_eq!(Page::ALL.len(), 14);
     }
 
     /// A page with no rows would render as an unexplained blank pane.
@@ -1281,8 +1316,7 @@ mod tests {
         );
     }
 
-    /// OCR 识别引擎搬到「文本识别」页，与原来的静态「识别引擎」行合并成一个
-    /// 下拉；翻译识别引擎留在「云服务」页。
+    /// OCR 识别引擎在「文本识别」页；翻译识别引擎在「翻译」页，两页互不串台。
     #[test]
     fn ocr_engine_row_lives_on_resources_page() {
         let hits: Vec<_> = search("OCR 识别引擎")
@@ -1292,7 +1326,8 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].page, Page::Resources);
         assert!(rows_of(Page::Resources).all(|r| r.title != "识别引擎"));
-        assert!(rows_of(Page::Translate).any(|r| r.title == "翻译识别引擎"));
+        assert!(rows_of(Page::Translation).any(|r| r.title == "翻译识别引擎"));
+        assert!(rows_of(Page::Translate).all(|r| r.title != "翻译识别引擎"));
         assert!(rows_of(Page::Translate).all(|r| r.title != "OCR 识别引擎"));
         // 引擎选择写的是 settings.ocr，正好归「文本识别」页重置。
         let mut s = all_non_default();
@@ -1356,19 +1391,16 @@ mod tests {
         }
     }
 
-    /// 云服务页只保留 API 配置：这些行都要能被搜索到，并跳回「云服务」页。
+    /// 云服务页只保留已记录的 API 条目：这些行都要能搜到并跳回「云服务」页。
     #[test]
-    fn api_translate_rows_are_searchable_on_translate_page() {
+    fn api_rows_are_searchable_on_cloud_page() {
         for title in [
             "API 列表",
             "API 名称",
-            "翻译识别引擎",
             "接口地址",
             "API Key",
             "模型",
-            "目标语言",
             "超时",
-            "提示词",
             "保存设置",
             "明文 HTTP 警告",
         ] {
@@ -1379,19 +1411,54 @@ mod tests {
                 "search lost '{title}' on Page::Translate"
             );
         }
+        // 凡是翻译行为 / 引擎选择都不应再留在云服务页。
+        for title in ["翻译识别引擎", "目标语言", "提示词", "本地翻译模型"] {
+            assert!(
+                rows_of(Page::Translate).all(|r| r.title != title),
+                "translation row '{title}' must not stay on 云服务"
+            );
+        }
         assert_eq!(Page::Translate.title(), "云服务");
         assert_eq!(
             Page::Translate.desc(),
-            "翻译与表格识别使用的云端 API 配置。"
+            "管理已保存的云端 API 记录，供翻译与表格识别使用。"
         );
-        // 本地翻译的旧搜索词必须彻底消失，避免搜到不存在的控件。
-        for title in ["默认翻译服务", "我的服务", "安装状态", "本地推理线程数"]
-        {
+    }
+
+    /// 新「翻译」页收纳所有翻译相关项，搜索要能跳回该页。
+    #[test]
+    fn translation_rows_are_searchable_on_translation_page() {
+        for title in [
+            "翻译识别引擎",
+            "目标语言",
+            "提示词",
+            "本地翻译模型",
+            "本地翻译方向",
+            "本地模型空闲卸载",
+        ] {
             assert!(
-                search(title).iter().all(|r| r.page != Page::Translate),
-                "stale local-translate row '{title}' on Page::Translate"
+                search(title)
+                    .iter()
+                    .any(|r| r.title == title && r.page == Page::Translation),
+                "search lost '{title}' on Page::Translation"
             );
         }
+        assert_eq!(Page::Translation.title(), "翻译");
+        assert_eq!(
+            Page::Translation.desc(),
+            "翻译引擎选择、目标语言、提示词与本地翻译模型。"
+        );
+        // 旧版本地翻译的控件名必须彻底消失，避免搜到不存在的控件。
+        for title in ["默认翻译服务", "我的服务", "本地推理线程数"] {
+            assert!(
+                search(title).is_empty(),
+                "stale local-translate row '{title}'"
+            );
+        }
+        // 侧栏顺序：紧跟云服务页。
+        let pos = |p: Page| Page::ALL.iter().position(|x| *x == p).unwrap();
+        assert_eq!(pos(Page::Translation), pos(Page::Translate) + 1);
+        assert!(Page::Translation.has_config());
     }
 
     /// 自动保存 / 自动复制是两个独立开关，两行都要能被搜索到。
@@ -1419,9 +1486,11 @@ mod tests {
         assert!(by_title.iter().any(|r| r.title == "水印文字"));
         // "OpenAI" only appears in the description of 接口地址.
         let by_desc = search("openai");
-        assert!(by_desc
-            .iter()
-            .any(|r| r.page == Page::Translate && r.title == "接口地址"));
+        assert!(
+            by_desc
+                .iter()
+                .any(|r| r.page == Page::Translate && r.title == "接口地址")
+        );
         // Latin matching is case-insensitive.
         assert_eq!(search("OPENAI").len(), by_desc.len());
     }
@@ -1430,9 +1499,10 @@ mod tests {
     #[test]
     fn appearance_row_search_and_reset_use_the_new_wording() {
         let hits = search("gpui-kit 内置主题");
-        assert!(hits
-            .iter()
-            .any(|r| r.page == Page::Appearance && r.title == "外观模式"));
+        assert!(
+            hits.iter()
+                .any(|r| r.page == Page::Appearance && r.title == "外观模式")
+        );
 
         let mut s = all_non_default();
         assert_eq!(s.appearance, "Catppuccin Latte");
@@ -1547,13 +1617,24 @@ mod tests {
             Page::Hotkey => expected.hotkeys = default.hotkeys.clone(),
             Page::Appearance => expected.appearance = default.appearance.clone(),
             Page::Translate => {
-                expected.translation = default.translation.clone();
-                expected.translation.local = original.translation.local.clone();
+                let d = &default.translation;
+                expected.translation.apis = d.apis.clone();
+                expected.translation.base_url = d.base_url.clone();
+                expected.translation.model = d.model.clone();
+                expected.translation.timeout_seconds = d.timeout_seconds;
+                expected.translation.allow_insecure_http = d.allow_insecure_http;
+            }
+            Page::Translation => {
+                let d = &default.translation;
+                expected.translation.provider = d.provider;
+                expected.translation.api_id = d.api_id.clone();
+                expected.translation.target_language = d.target_language.clone();
+                expected.translation.prompt = d.prompt.clone();
+                expected.translation.local = d.local.clone();
+                expected.local_model_idle_seconds = default.local_model_idle_seconds;
             }
             Page::Resources => {
                 expected.ocr = default.ocr.clone();
-                expected.translation.local = default.translation.local.clone();
-                expected.local_model_idle_seconds = default.local_model_idle_seconds;
             }
             Page::Record => expected.record = default.record.clone(),
             _ => {}

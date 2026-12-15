@@ -35,7 +35,7 @@ fn settings_persist_merge(
     merged.hotkeys = snapshot.hotkeys.clone();
     // 贴图设置只有本页写入；贴图行为读取的是持久化后的配置。
     merged.pin = snapshot.pin.clone();
-    // 「文本识别」页独占的顶层字段，只有本页写入。
+    // 「翻译」页独占的顶层字段，只有本页写入。
     merged.local_model_idle_seconds = snapshot.local_model_idle_seconds;
     // 「录屏」页独占。
     merged.record = snapshot.record.clone();

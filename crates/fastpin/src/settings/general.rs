@@ -325,21 +325,13 @@ impl SettingsView {
                 ),
             ]))
             .child(widgets::hint(format!(
-                "当前生效目录：{}；需要检测、识别与字典三个模型文件同时存在且非空，取字与翻译才可用。",
+                "当前生效目录：{}；需要检测、识别与字典三个模型文件同时存在且非空，文字识别才可用。翻译相关的引擎、目标语言与本地翻译模型均在「翻译」页设置。",
                 engine.dir
             )))
-            .child(widgets::rows(vec![
-                self.local_mt_row(cx),
-                self.local_mt_direction_row(cx),
-                self.local_model_idle_row(cx),
-            ]))
-            .child(widgets::hint(
-                "在 设置 → 云服务 把翻译引擎选为「本地」后生效：译文在本机生成，原文不会发到网络。首次使用需下载约 214 MB（翻译引擎 llama.cpp 26 MB + 模型 188 MB），保存在 %LOCALAPPDATA%\\FastPin，卸载时一并删除。轻量模型只做中英互译，质量低于云端大模型。",
-            ))
     }
 
     /// 「本地翻译模型」行：状态点 + 文字 + 下载 / 取消 / 刷新。
-    fn local_mt_row(&self, cx: &mut Context<Self>) -> gpui::Div {
+    pub(super) fn local_mt_row(&self, cx: &mut Context<Self>) -> gpui::Div {
         let profile = crate::local_mt::current_profile();
         let state = crate::local_mt::status(profile);
         let dot = match &state {
@@ -428,7 +420,7 @@ impl SettingsView {
     }
 
     /// 「本地翻译方向」下拉：自动 / 译成中文 / 译成英文。
-    fn local_mt_direction_row(&self, cx: &mut Context<Self>) -> gpui::Div {
+    pub(super) fn local_mt_direction_row(&self, cx: &mut Context<Self>) -> gpui::Div {
         const OPTIONS: [(&str, &str); 3] = [
             ("auto", "自动（中⇄英）"),
             ("zh-CN", "总是译成简体中文"),
@@ -471,7 +463,7 @@ impl SettingsView {
     }
 
     /// 「本地模型空闲卸载」下拉：本地 OCR 与本地翻译共用一个时长。
-    fn local_model_idle_row(&self, cx: &mut Context<Self>) -> gpui::Div {
+    pub(super) fn local_model_idle_row(&self, cx: &mut Context<Self>) -> gpui::Div {
         let current =
             crate::config::local_model_idle_choice(self.settings.local_model_idle_seconds);
         let rows = crate::config::LOCAL_MODEL_IDLE_CHOICES
@@ -512,22 +504,24 @@ impl SettingsView {
             return;
         }
         self.local_mt_poll = true;
-        cx.spawn(async move |this, cx: &mut AsyncApp| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(300))
-                .await;
-            let keep = this
-                .update(cx, |this, cx| {
-                    cx.notify();
-                    let keep = this.page == Page::Resources && crate::local_mt::installing();
-                    if !keep {
-                        this.local_mt_poll = false;
-                    }
-                    keep
-                })
-                .unwrap_or(false);
-            if !keep {
-                break;
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(300))
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        cx.notify();
+                        let keep = this.page == Page::Translation && crate::local_mt::installing();
+                        if !keep {
+                            this.local_mt_poll = false;
+                        }
+                        keep
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
             }
         })
         .detach();

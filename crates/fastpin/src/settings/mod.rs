@@ -357,7 +357,9 @@ impl SettingsView {
             // Model files may have changed since the window opened; sample once
             // on entry instead of gating every frame on a filesystem walk.
             self.refresh_engine_status(true, cx);
-            // 关窗期间仍在下载：回到本页时接着刷新进度。
+        }
+        if self.page == Page::Translation {
+            // 关窗期间仍在下载本地翻译模型：回到本页时接着刷新进度。
             self.start_local_mt_poll(cx);
         }
         if self.page == Page::Record {

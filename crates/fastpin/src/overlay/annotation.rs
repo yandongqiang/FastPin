@@ -16,8 +16,8 @@ use gpui::{
 };
 
 use super::annotate::{
-    self, MaskCache, MosaicCache, MosaicTiles, OnFraction, OnPick, PropsModel, ShapePopupModel,
-    SpotlightDimCache, SwatchesModel, TextDraft, TextLayer, TextStyleModel, ToolbarModel,
+    self, MaskCache, MosaicCache, MosaicTiles, OnFraction, OnPick, PropsModel, SpotlightDimCache,
+    SwatchesModel, TextDraft, TextLayer, TextStyleModel, ToolbarModel,
 };
 use super::composite::{CoverageRun, ElementRuns};
 use super::editor::{Element, Session, Shape, TextAlign, TextFrame, Tool, text_placement};
@@ -100,7 +100,6 @@ impl AnnotationState {
             color_open: self.color_open,
             stroke: self.session.stroke_argb(),
             line_style: self.session.line_style,
-            shape_open: self.session.shape_open,
         }
     }
 
@@ -166,18 +165,6 @@ impl AnnotationState {
             && self
                 .prop_cells()
                 .contains(&toolbar::PropCell::Btn(toolbar::PROP_TEXT_STYLE))
-    }
-
-    /// The rect / ellipse picker's model.
-    pub(crate) fn shape_popup_model(&self, origin: (f32, f32)) -> ShapePopupModel {
-        ShapePopupModel {
-            origin,
-            current: if self.session.tool == Tool::Ellipse {
-                Tool::Ellipse
-            } else {
-                Tool::Rect
-            },
-        }
     }
 
     /// Canvas cursor while annotating: text input or the text tool -> I-beam,
@@ -367,12 +354,11 @@ impl AnnotationState {
 // steps in between, so the two hosts can no longer drift apart on them.
 impl AnnotationState {
     /// A press outside the chrome closes every popup (colour, outline colour,
-    /// shape picker).
+    /// text style).
     pub(crate) fn close_popups(&mut self) {
         self.color_open = false;
         self.outline_color_open = false;
         self.text_style_open = false;
-        self.session.shape_open = false;
     }
 
     /// Folds the open text draft into the document. True when there was one.
@@ -998,14 +984,6 @@ pub(crate) fn text_style_element<H: AnnotationHost>(
     )
 }
 
-/// The rect / ellipse picker; its buttons route like toolbar items.
-pub(crate) fn shape_popup_element<H: AnnotationHost>(
-    model: ShapePopupModel,
-    cx: &mut Context<H>,
-) -> impl IntoElement {
-    annotate::shape_popup_element(model, item_cb::<H>(), cx)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1324,13 +1302,13 @@ mod tests {
     }
 
     #[test]
-    fn close_popups_closes_all_three() {
+    fn close_popups_closes_every_popup() {
         let mut a = AnnotationState::new();
         a.color_open = true;
         a.outline_color_open = true;
-        a.session.shape_open = true;
+        a.text_style_open = true;
         a.close_popups();
-        assert!(!a.color_open && !a.outline_color_open && !a.session.shape_open);
+        assert!(!a.color_open && !a.outline_color_open && !a.text_style_open);
     }
 
     #[test]

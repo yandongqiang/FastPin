@@ -390,10 +390,7 @@ fn visible_items(_tool: Tool) -> Vec<&'static str> {
 fn toolbar_layout(n: usize) -> (f64, f64, f64, f64, f64) {
     let (bw, bh) = toolbar::bar_size(n);
     let (sw, sh) = toolbar::swatches_size(theme::SWATCHES.len());
-    // The shape picker is a two-button bar (44 px tall); reserve room above
-    // the toolbar for whichever popup is taller.
-    let (pw, ph) = toolbar::shape_popup_size();
-    // The text-style popup shares the same top slot.
+    // The colour palette and the text-style popup share the top slot.
     let (tw, th) = toolbar::text_style_size(theme::SWATCHES.len());
     // Every second row must fit inside the fixed window frame. Measure every
     // tool that can own a property row: Text and SpeechBubble now carry frame,
@@ -419,8 +416,8 @@ fn toolbar_layout(n: usize) -> (f64, f64, f64, f64, f64) {
     // Rect frame keeps the corner slider, i.e. the widest possible row.
     .map(|tool| toolbar::props_size(&annotate::prop_cells(tool, TextFrame::Rect)).0)
     .fold(0.0, f64::max);
-    let w = bw.max(sw).max(pw).max(tw).max(props_w);
-    let bar_y = sh.max(ph).max(th) + toolbar::ANCHOR_GAP;
+    let w = bw.max(sw).max(tw).max(props_w);
+    let bar_y = sh.max(th) + toolbar::ANCHOR_GAP;
     let props_h = toolbar::H + toolbar::ANCHOR_GAP;
     (w, bar_y + bh + props_h, (w - bw) / 2.0, bar_y, bw)
 }
@@ -615,7 +612,7 @@ impl Render for PinToolbar {
         let (w, _, _, bar_y, _) = toolbar_layout(ITEMS.len());
         let bar_w = toolbar::bar_size(items.len()).0;
         let bar_x = (w - bar_w) / 2.0;
-        let (model, swatches, shape_popup, props, outline_swatches, text_style) = {
+        let (model, swatches, props, outline_swatches, text_style) = {
             let e = edit.borrow();
             let model = e
                 .ann
@@ -629,16 +626,6 @@ impl Render for PinToolbar {
                 let bar = Rect::new(bar_x, bar_y, bar_w, toolbar::H);
                 let x = (toolbar::item_center_x(bar, idx) - sw / 2.0).clamp(0.0, (w - sw).max(0.0));
                 e.ann.color_swatches_model((x as f32, 0.0))
-            });
-            let shape_popup = e.ann.session.shape_open.then(|| {
-                let (pw, _) = toolbar::shape_popup_size();
-                let idx = items
-                    .iter()
-                    .position(|id| *id == toolbar::SHAPE)
-                    .unwrap_or(0);
-                let bar = Rect::new(bar_x, bar_y, bar_w, toolbar::H);
-                let x = (toolbar::item_center_x(bar, idx) - pw / 2.0).clamp(0.0, (w - pw).max(0.0));
-                e.ann.shape_popup_model((x as f32, 0.0))
             });
             // The properties row under the bar, centred inside the fixed
             // window frame. Content follows the active tool, exactly like the
@@ -684,21 +671,13 @@ impl Render for PinToolbar {
                 let y = (bar_y - toolbar::ANCHOR_GAP - th).max(0.0);
                 e.ann.text_style_model((x as f32, y as f32))
             });
-            (
-                model,
-                swatches,
-                shape_popup,
-                props,
-                outline_swatches,
-                text_style,
-            )
+            (model, swatches, props, outline_swatches, text_style)
         };
         div()
             .size_full()
             .child(annotation::toolbar_element(model, cx))
             .children(swatches.map(|m| annotation::color_swatches_element(m, cx)))
             .children(outline_swatches.map(|m| annotation::outline_swatches_element(m, cx)))
-            .children(shape_popup.map(|m| annotation::shape_popup_element(m, cx)))
             .children(text_style.map(|m| annotation::text_style_element(m, cx)))
             .children(props.map(|m| annotation::props_element(m, cx)))
     }

@@ -222,41 +222,6 @@ impl OverlayView {
             cx,
         ))
     }
-
-    /// The rect / ellipse picker, centred on the shape button and placed like
-    /// the colour popup. Its icon sub-buttons route through `handle_toolbar`
-    /// exactly like bar items.
-    pub(super) fn shape_popup_element(
-        &self,
-        scale: f32,
-        cx: &mut Context<Self>,
-        items: &[&'static str],
-        geom: Option<Rect>,
-        mon: Rect,
-    ) -> Option<impl IntoElement> {
-        if !self.ann.session.shape_open {
-            return None;
-        }
-        let index = items.iter().position(|id| *id == toolbar::SHAPE)?;
-        // toolbar_geom is physical; the element tree is logical.
-        let s = scale.max(0.01) as f64;
-        let bar = geom?;
-        let bar = Rect::new(bar.x / s, bar.y / s, bar.width / s, bar.height / s);
-        let mon = Rect::new(mon.x / s, mon.y / s, mon.width / s, mon.height / s);
-        let (w, h) = toolbar::shape_popup_size();
-        let pos = toolbar::place_swatches(
-            toolbar::item_center_x(bar, index),
-            bar,
-            w,
-            h,
-            mon,
-            toolbar::ANCHOR_GAP,
-        );
-        Some(annotation::shape_popup_element(
-            self.ann.shape_popup_model((pos.x as f32, pos.y as f32)),
-            cx,
-        ))
-    }
 }
 
 /// The capture overlay owns its annotation state and is its own canvas, so

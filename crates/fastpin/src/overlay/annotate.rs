@@ -399,15 +399,15 @@ pub fn handle_common_toolbar(
     if handle_props(session, id) {
         return true;
     }
-    // The shape button folds rect + ellipse into one picker. Opening it also
-    // makes sure a shape tool is active, so the very next click draws a shape;
-    // the two sub-options pick which one and dismiss the picker.
+    // The shape button only switches to the shape tool; rect / ellipse are
+    // picked directly on the second row, next to the rest of the shape
+    // properties. Entering from another tool defaults to rect; clicking the
+    // button while already drawing a shape keeps the current kind.
     if id == toolbar::SHAPE {
         if !session.tool.is_shape() {
             session.tool = Tool::Rect;
-            crate::perf::log_diag("tool -> Rect (shape picker default)");
+            crate::perf::log_diag("tool -> Rect (shape)");
         }
-        session.shape_open = !session.shape_open;
         session.cancel_draft();
         return true;
     }
@@ -417,8 +417,7 @@ pub fn handle_common_toolbar(
         } else {
             Tool::Ellipse
         };
-        crate::perf::log_diag(&format!("tool -> {:?} (shape sub-option)", session.tool));
-        session.shape_open = false;
+        crate::perf::log_diag(&format!("tool -> {:?} (shape kind)", session.tool));
         session.cancel_draft();
         return true;
     }
@@ -431,12 +430,9 @@ pub fn handle_common_toolbar(
             session.tool = Tool::Arrow;
             crate::perf::log_diag("tool -> Arrow (default variant)");
         }
-        session.shape_open = false;
         session.cancel_draft();
         return true;
     }
-    // Any other button dismisses the shape picker.
-    session.shape_open = false;
     // Clicking the spotlight button while the spotlight tool is active toggles
     // the cutout kind between rect and ellipse; the button still switches the
     // tool to Spotlight so a non-spotlight user can reach it in one click.
@@ -529,7 +525,6 @@ pub fn handle_text_style_toolbar(
             *text_style_open = !*text_style_open;
             *color_open = false;
             *outline_color_open = false;
-            session.shape_open = false;
         }
         toolbar::PROP_TEXT_BOLD => session.toggle_text_bold(),
         toolbar::PROP_TEXT_ALIGN_LEFT => session.set_text_align(TextAlign::Left),
@@ -667,6 +662,10 @@ pub fn prop_cells(tool: Tool, frame: TextFrame) -> Vec<toolbar::PropCell> {
     use toolbar::PropCell::Btn;
     let mut cells: Vec<toolbar::PropCell> = Vec::new();
     if tool.is_shape() {
+        // 矩形/椭圆是第二行最前面的形状类型组，与后面的描边、填充、线宽、
+        // 线型用一条竖线分开；不再单独弹一个子选项条。
+        cells.push(Btn(toolbar::SHAPE_RECT));
+        cells.push(Btn(toolbar::SHAPE_ELLIPSE));
         cells.push(Btn(toolbar::PROP_STROKE));
         cells.push(Btn(toolbar::PROP_FILL));
         cells.push(toolbar::PropCell::WidthSlider);
@@ -815,6 +814,12 @@ pub struct PropsModel {
 }
 
 fn prop_active(model: &PropsModel, id: &str) -> bool {
+    if id == toolbar::SHAPE_RECT {
+        return model.tool == Tool::Rect;
+    }
+    if id == toolbar::SHAPE_ELLIPSE {
+        return model.tool == Tool::Ellipse;
+    }
     if id == toolbar::PROP_STROKE {
         return model.stroke_enabled;
     }
@@ -906,6 +911,23 @@ pub fn props_element<V: 'static>(
     };
     let cells = prop_cells(tool, frame);
     let mut children: Vec<AnyElement> = Vec::with_capacity(cells.len());
+    // 形状行前两个格子是矩形/椭圆；在它们与其余属性之间的空隙里画一条
+    // 竖线。分隔线绝对定位，不占 flex 槽位，所以 `prop_cell_x` 和点击
+    // 命中都不受影响。
+    let mut separators: Vec<AnyElement> = Vec::new();
+    if tool.is_shape() && cells.len() > 2 {
+        let x = toolbar::prop_group_separator_x(&cells, 2);
+        separators.push(
+            div()
+                .absolute()
+                .left(px(x as f32))
+                .top(px(9.))
+                .w(px(1.))
+                .h(px(26.))
+                .bg(theme::secondary_fg().opacity(0.18))
+                .into_any_element(),
+        );
+    }
     for (i, cell) in cells.iter().enumerate() {
         match *cell {
             toolbar::PropCell::Btn(id) => {
@@ -967,22 +989,29 @@ pub fn props_element<V: 'static>(
         .absolute()
         .left(px(origin.0))
         .top(px(origin.1))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(toolbar::ITEM_GAP as f32))
-        .px(px(toolbar::PAD as f32))
-        .py(px(toolbar::PAD as f32))
-        .rounded_xl()
-        .bg(theme::surface())
-        .border_1()
-        .border_color(theme::border())
-        .shadow(chrome_shadow())
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .children(children)
+        // The inner row is the positioned ancestor for the painted group
+        // divider, so it lands in the gap rather than at the window origin.
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(toolbar::ITEM_GAP as f32))
+                .px(px(toolbar::PAD as f32))
+                .py(px(toolbar::PAD as f32))
+                .rounded_xl()
+                .bg(theme::surface())
+                .border_1()
+                .border_color(theme::border())
+                .shadow(chrome_shadow())
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .children(separators)
+                .children(children),
+        )
 }
 
 /// The width cell: track + `12px` readout, sized to `toolbar::SLIDER_W`.
@@ -2029,7 +2058,6 @@ pub struct ToolbarModel {
     pub color_open: bool,
     pub stroke: u32,
     pub line_style: LineStyle,
-    pub shape_open: bool,
 }
 
 fn chrome_shadow() -> Vec<BoxShadow> {
@@ -2056,7 +2084,6 @@ pub fn toolbar_element<V: 'static>(
         color_open,
         stroke,
         line_style,
-        shape_open,
     } = model;
     // Separators are painted in the gaps instead of occupying layout space:
     // hit-testing (`toolbar_item_at`) assumes one uniform BTN + ITEM_GAP pitch,
@@ -2083,7 +2110,7 @@ pub fn toolbar_element<V: 'static>(
         let active = if is_color {
             color_open
         } else if *id == toolbar::SHAPE {
-            shape_open || tool_id == toolbar::RECT || tool_id == toolbar::ELLIPSE
+            tool_id == toolbar::RECT || tool_id == toolbar::ELLIPSE
         } else if *id == toolbar::ARROW_GROUP {
             tool_id == toolbar::ARROW
                 || tool_id == toolbar::POLYLINE_ARROW
@@ -2458,67 +2485,6 @@ pub fn text_style_element<V: 'static>(
                 .child(auto_chip)
                 .children(swatches),
         )
-}
-
-/// The rect / ellipse picker that the merged shape button opens. Both entries
-/// are icon-only buttons; `on_item` receives SHAPE_RECT / SHAPE_ELLIPSE.
-pub struct ShapePopupModel {
-    /// Logical, window-local top-left of the popup.
-    pub origin: (f32, f32),
-    /// The active shape, highlighted in the picker.
-    pub current: Tool,
-}
-
-pub fn shape_popup_element<V: 'static>(
-    model: ShapePopupModel,
-    on_item: OnItem<V>,
-    cx: &mut Context<V>,
-) -> impl IntoElement {
-    let ShapePopupModel { origin, current } = model;
-    div()
-        .absolute()
-        .left(px(origin.0))
-        .top(px(origin.1))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(toolbar::ITEM_GAP as f32))
-        .p(px(toolbar::PAD as f32))
-        .rounded_xl()
-        .bg(theme::surface())
-        .border_1()
-        .border_color(theme::border())
-        .shadow(chrome_shadow())
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        // 两个形状按钮合成一条工具栏，中间用竖线分隔。
-        .child(toolbar_button(
-            toolbar::SHAPE_RECT,
-            current == Tool::Rect,
-            false,
-            None,
-            on_item.clone(),
-            cx,
-        ))
-        .child(
-            div()
-                .w(px(toolbar::SHAPE_SEPARATOR_W as f32))
-                .flex_none()
-                .justify_center()
-                .text_size(px(14.))
-                .text_color(theme::secondary_fg())
-                .child("|"),
-        )
-        .child(toolbar_button(
-            toolbar::SHAPE_ELLIPSE,
-            current == Tool::Ellipse,
-            false,
-            None,
-            on_item,
-            cx,
-        ))
 }
 
 /// Hover label for a toolbar button. gpui owns the show delay and placement; this
@@ -2975,6 +2941,69 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// 形状行的前两个格子是矩形/椭圆，后面才是描边、填充、线宽和线型；
+    /// 渲染时在这两组之间画一条竖线。
+    #[test]
+    fn shape_row_puts_rect_and_ellipse_before_the_other_properties() {
+        let cells = prop_cells(Tool::Rect, TextFrame::None);
+        assert_eq!(
+            &cells[..2],
+            &[
+                PropCell::Btn(toolbar::SHAPE_RECT),
+                PropCell::Btn(toolbar::SHAPE_ELLIPSE),
+            ]
+        );
+        assert_eq!(
+            &cells[2..],
+            &[
+                PropCell::Btn(toolbar::PROP_STROKE),
+                PropCell::Btn(toolbar::PROP_FILL),
+                PropCell::WidthSlider,
+                PropCell::Btn(toolbar::LINE_SOLID),
+                PropCell::Btn(toolbar::LINE_DASHED),
+                PropCell::Btn(toolbar::LINE_CLOUD),
+            ]
+        );
+        assert_eq!(prop_cells(Tool::Ellipse, TextFrame::None), cells);
+    }
+
+    #[test]
+    fn shape_kind_buttons_switch_between_rect_and_ellipse() {
+        for (id, want) in [
+            (toolbar::SHAPE_RECT, Tool::Rect),
+            (toolbar::SHAPE_ELLIPSE, Tool::Ellipse),
+        ] {
+            let mut s = Session::new();
+            let mut text = None;
+            let mut color_open = false;
+            assert!(handle_common_toolbar(
+                &mut s,
+                &mut text,
+                &mut color_open,
+                id
+            ));
+            assert_eq!(s.tool, want, "{id}");
+        }
+        // 形状主按钮只切到形状工具，并保留当前种类。
+        let mut s = Session::new();
+        let mut text = None;
+        let mut color_open = false;
+        assert!(handle_common_toolbar(
+            &mut s,
+            &mut text,
+            &mut color_open,
+            toolbar::SHAPE_ELLIPSE
+        ));
+        s.tool = Tool::Select;
+        assert!(handle_common_toolbar(
+            &mut s,
+            &mut text,
+            &mut color_open,
+            toolbar::SHAPE
+        ));
+        assert_eq!(s.tool, Tool::Rect, "离开形状工具后回来用默认矩形");
     }
 
     /// Shape and arrow rows swapped the four width presets for one slider;

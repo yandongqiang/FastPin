@@ -7,7 +7,7 @@ pub const COLOR: &str = "color";
 pub const SELECT: &str = "select";
 pub const RECT: &str = "rect";
 pub const ELLIPSE: &str = "ellipse";
-/// The merged shape button and its two picker sub-options.
+/// The shape tool button and the two shape kinds it exposes on the second row.
 pub const SHAPE: &str = "shape";
 pub const SHAPE_RECT: &str = "shapeRect";
 pub const SHAPE_ELLIPSE: &str = "shapeEllipse";
@@ -373,18 +373,10 @@ pub fn bar_size(n: usize) -> (f64, f64) {
     (w, H)
 }
 
-/// 矩形/椭圆合并成一个弹出条后的尺寸：比两个按钮多一个 `|` 分隔符和两侧间距。
-pub const SHAPE_SEPARATOR_W: f64 = 6.0;
-
-pub fn shape_popup_size() -> (f64, f64) {
-    let (w, h) = bar_size(2);
-    (w + SHAPE_SEPARATOR_W + ITEM_GAP, h)
-}
-
 /// Every svg the toolbar can request, including sub-tool icons that are not
-/// themselves entries in `PHASE1_ITEMS` (the two shape sub-options). Keeping
-/// this explicit means `AssetSource::list` stays complete even when a button is
-/// merged into a picker and disappears from the main bar.
+/// themselves entries in `PHASE1_ITEMS` (the two shape kinds on the properties
+/// row). Keeping this explicit means `AssetSource::list` stays complete even
+/// when a button only appears on the second row.
 pub const TOOLBAR_ICONS: &[&str] = &[
     "toolbar/select.svg",
     "toolbar/rect.svg",
@@ -902,6 +894,13 @@ pub fn prop_cell_x(cells: &[PropCell], index: usize) -> f64 {
         .sum::<f64>()
 }
 
+/// X of the painted group divider before cell `index`, i.e. the middle of the
+/// gap that flex leaves there. The line is drawn, not laid out, so the slots
+/// and the hit test stay exactly where `prop_cell_x` puts them.
+pub fn prop_group_separator_x(cells: &[PropCell], index: usize) -> f64 {
+    prop_cell_x(cells, index) - ITEM_GAP / 2.0
+}
+
 /// Same chrome as the main bar (padding, gap, height), but the cells differ.
 pub fn props_size(cells: &[PropCell]) -> (f64, f64) {
     if cells.is_empty() {
@@ -971,18 +970,8 @@ mod tests {
     }
 
     #[test]
-    fn shape_popup_reserves_room_for_the_separator() {
-        let (plain, _) = bar_size(2);
-        let (merged, _) = shape_popup_size();
-        assert!(
-            merged > plain,
-            "合并后的弹出条要比两个按钮更宽，才能放下 | 分隔符"
-        );
-    }
-
-    #[test]
     fn shape_subbuttons_are_not_customizable() {
-        // 真正渲染矩形/圆形的是形状选择器的两个子按钮；它们从不经过显隐列表。
+        // 真正渲染矩形/圆形的是第二行属性条里的两个形状按钮；它们从不经过显隐列表。
         for id in [RECT, ELLIPSE, SHAPE_RECT, SHAPE_ELLIPSE] {
             assert!(!CUSTOMIZABLE.contains(&id), "{id} 不应出现在设置页");
             assert!(!PHASE1_ITEMS.contains(&id), "{id} 不应出现在截屏工具栏");
@@ -1372,6 +1361,8 @@ mod tests {
             PROP_BADGE_HOLLOW,
             PROP_BADGE_SQUARE,
             PROP_TEXT_DIAMOND,
+            SHAPE_RECT,
+            SHAPE_ELLIPSE,
         ];
         for id in ids {
             let path = icon_path(id).unwrap_or_else(|| panic!("{id} has no icon"));
@@ -1540,6 +1531,31 @@ mod tests {
         assert!(!starts_group(SAVE));
         // Purely painted: the bar width is still the slot formula.
         assert_eq!(bar_size(12), (462.0, 44.0));
+    }
+
+    /// The shape row paints one divider between rect+ellipse and the rest, in
+    /// the gap, without changing the row width or any cell offset.
+    #[test]
+    fn shape_row_divider_sits_in_the_gap() {
+        let cells = [
+            PropCell::Btn(SHAPE_RECT),
+            PropCell::Btn(SHAPE_ELLIPSE),
+            PropCell::Btn(PROP_STROKE),
+            PropCell::Btn(PROP_FILL),
+            PropCell::WidthSlider,
+            PropCell::Btn(LINE_SOLID),
+            PropCell::Btn(LINE_DASHED),
+            PropCell::Btn(LINE_CLOUD),
+        ];
+        let ellipse_right = prop_cell_x(&cells, 2) - ITEM_GAP;
+        let rest_left = prop_cell_x(&cells, 2);
+        let x = prop_group_separator_x(&cells, 2);
+        assert!(x > ellipse_right && x < rest_left, "{x}");
+        // The row still measures exactly its cells plus padding and gaps.
+        assert_eq!(
+            props_size(&cells).0,
+            prop_cell_x(&cells, cells.len()) - ITEM_GAP + PAD
+        );
     }
 
     #[test]

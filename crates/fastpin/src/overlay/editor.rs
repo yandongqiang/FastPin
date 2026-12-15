@@ -1415,8 +1415,6 @@ pub struct Session {
     pub stroke: u32,
     /// Line style applied to newly created elements.
     pub line_style: LineStyle,
-    /// Whether the shape picker (rect / ellipse) is expanded.
-    pub shape_open: bool,
     /// Outline / shaft on or off for new shapes and arrows.
     pub stroke_enabled: bool,
     /// Fill the interior of new rect / ellipse elements and framed text.
@@ -1626,7 +1624,6 @@ impl Session {
             view: None,
             stroke: ann.stroke_argb(),
             line_style: LineStyle::Solid,
-            shape_open: false,
             stroke_enabled: true,
             fill_enabled: false,
             alpha: 100,

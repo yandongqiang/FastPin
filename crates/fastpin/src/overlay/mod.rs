@@ -307,13 +307,6 @@ impl Render for OverlayView {
                     active_monitor,
                 ))
                 .children(self.text_style_popup_element(scale, cx, toolbar_geom, active_monitor))
-                .children(self.shape_popup_element(
-                    scale,
-                    cx,
-                    &visible_items,
-                    toolbar_geom,
-                    active_monitor,
-                ))
                 .children(self.panel_element(scale, window, cx, toolbar_geom, active_monitor))
                 .children(self.text_layer(scale, &marks))
             })

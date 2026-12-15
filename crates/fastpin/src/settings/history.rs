@@ -66,10 +66,10 @@ impl HistoryState {
             confirm_clear: false,
             filter: "all".to_string(),
             view_mode: HistoryViewMode::Grid,
-            // 近似值：页面内容区宽度 ≈ min(视口宽 - 导航(200) - 内边距(24*2), 内容最大宽)。
-            // 首帧由 canvas prepaint 用真实宽度覆盖。
+            // 近似值：页面内容区宽度 ≈ 视口宽 - 导航(200) - 内边距(24*2)。
+            // 历史页不套 `CONTENT_MAX_W`，首帧由 canvas prepaint 用真实宽度覆盖。
             grid_width: Rc::new(Cell::new(
-                (f32::from(window.viewport_size().width) - 248.0).clamp(240.0, CONTENT_MAX_W),
+                (f32::from(window.viewport_size().width) - 248.0).max(240.0),
             )),
             revision_seen: crate::history::history_revision(),
             poll_running: false,
@@ -89,16 +89,25 @@ fn history_matches_filter(source: &str, filter: &str) -> bool {
     filter == "all" || source == filter
 }
 
-/// 缩略图显示宽度固定（THUMB - 2 * PAD），高度按原图宽高比计算。
-/// 极端比例做 clamp，避免过高/过宽的图片把等高行撑得失衡。
-fn thumb_height(width: u32, height: u32) -> f32 {
-    const THUMB_W: f32 = 176.0; // THUMB(200) - 2 * PAD(12)
+/// Height of a `thumb_w`-wide preview for an image of `width × height`.
+/// 极端比例做 clamp，避免过高/过宽的图片把瀑布流列撑得失衡。
+fn thumb_height(thumb_w: f32, width: u32, height: u32) -> f32 {
     const MIN_H: f32 = 48.0;
-    const MAX_H: f32 = THUMB_W * 2.0;
     if width == 0 || height == 0 {
-        return THUMB_W;
+        return thumb_w;
     }
-    (THUMB_W * height as f32 / width as f32).clamp(MIN_H, MAX_H)
+    (thumb_w * height as f32 / width as f32).clamp(MIN_H, thumb_w * 2.0)
+}
+
+/// 宫格列数与卡片宽度。卡片最窄 300（窄窗口放不下两张就退成单列），
+/// 再把剩余宽度均分给每一列，所以窄窗口是一列、宽窗口会多出几列，
+/// 且始终铺满容器。
+fn gallery_geometry(inner_w: f32) -> (usize, f32) {
+    const MIN_CARD_W: f32 = 300.0;
+    const GAP: f32 = 16.0;
+    let cols = (((inner_w + GAP) / (MIN_CARD_W + GAP)).floor() as usize).max(1);
+    let card_w = (inner_w - (cols - 1) as f32 * GAP) / cols as f32;
+    (cols, card_w.max(1.0))
 }
 
 /// Modification time of a history image in unix millis, used to decide whether
@@ -921,8 +930,6 @@ impl SettingsView {
     /// history window so clicking "历史图片" in the nav shows the actual captured
     /// images — not a near-empty action page that looks like "nothing loaded".
     pub(super) fn page_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        const CARD_W: f32 = 240.0;
-        const THUMB: f32 = 200.0;
         const PAD: f32 = 12.0;
 
         // Only records matching the source filter are shown and counted.
@@ -1000,7 +1007,7 @@ impl SettingsView {
             });
 
         const GAP: f32 = 16.0;
-        // 卡片中除缩略图以外的固定高度估算：上下内边距 + 图文间距 + 两行文字 + 边框。
+        // 卡片中除缩略图以外的固定高度估算：上下内边距 + 边框。
         // 只用于瀑布流列高平衡，不影响卡片真实布局。
         // Grid cards show the image only, so the chrome is just the card padding.
         const CARD_CHROME_H: f32 = 2.0 * PAD + 2.0;
@@ -1058,14 +1065,18 @@ impl SettingsView {
             }
             list
         } else {
-            // 宫格模式：Masonry 瀑布流。按容器宽度计算列数，每张图投放到最矮列。
-            let w = width_cell.get().max(CARD_W + 2.0 * PAD);
-            let cols = ((w - 2.0 * PAD + GAP) / (CARD_W + GAP)).floor().max(1.0) as usize;
+            // 宫格模式：Masonry 瀑布流。列数由实测容器宽度决定：窄窗口一列，
+            // 宽窗口多列；每列等宽并均分剩余空间，保证宫格铺满整行。
+            let w = width_cell.get();
+            let inner_w = (w - 2.0 * PAD).max(1.0);
+            let (cols, card_w) = gallery_geometry(inner_w);
+            let thumb_w = (card_w - 2.0 * PAD).max(1.0);
             let mut col_heights = vec![0.0f32; cols];
             let mut placements: Vec<((f32, f32), &HistoryRecord, usize)> =
                 Vec::with_capacity(visible.len());
             for (i, record) in visible.iter().enumerate() {
-                let card_h = thumb_height(record.width, record.height) + CARD_CHROME_H + GAP;
+                let card_h =
+                    thumb_height(thumb_w, record.width, record.height) + CARD_CHROME_H + GAP;
                 // 投放到当前最矮的一列；相同高度时保留靠左的优先级。
                 let col = col_heights
                     .iter()
@@ -1073,7 +1084,7 @@ impl SettingsView {
                     .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
                     .map(|(c, _)| c)
                     .unwrap_or(0);
-                let x = PAD + col as f32 * (CARD_W + GAP);
+                let x = PAD + col as f32 * (card_w + GAP);
                 let y = col_heights[col];
                 col_heights[col] += card_h;
                 placements.push(((x, y), *record, i));
@@ -1106,14 +1117,14 @@ impl SettingsView {
                 let selected = self.history.selected.as_ref() == Some(&record.id);
                 let id = record.id.clone();
                 let thumb = self.history.thumbs.get(&record.id).and_then(|t| t.clone());
-                let thumb_h = thumb_height(record.width, record.height);
+                let thumb_h = thumb_height(thumb_w, record.width, record.height);
                 grid = grid.child(
                     div()
                         .id(("settings-history-card", i))
                         .absolute()
                         .left(px(x))
                         .top(px(y))
-                        .w(px(CARD_W))
+                        .w(px(card_w))
                         .flex()
                         .flex_col()
                         .gap(px(8.))
@@ -1140,10 +1151,10 @@ impl SettingsView {
                                 cx.notify();
                             }),
                         )
-                        // 缩略图宽度固定，高度按原图比例（record.width/height）计算。
+                        // 缩略图宽度跟随列宽，高度按原图比例（record.width/height）计算。
                         .child(
                             div()
-                                .w(px(THUMB - 2.0 * PAD))
+                                .w_full()
                                 .h(px(thumb_h))
                                 .rounded(theme::radius().min(theme::radius_lg()))
                                 .bg(theme::muted())
@@ -1152,13 +1163,13 @@ impl SettingsView {
                                 .justify_center()
                                 .child(match thumb {
                                     Some(image) => img(ImageSource::Render(image))
-                                        .w(px(THUMB - 2.0 * PAD))
+                                        .w_full()
                                         .h(px(thumb_h))
                                         .object_fit(gpui::ObjectFit::Contain)
                                         .rounded(theme::radius().min(theme::radius_lg()))
                                         .into_any_element(),
                                     None => div()
-                                        .w(px(THUMB - 2.0 * PAD))
+                                        .w_full()
                                         .h(px(thumb_h))
                                         .rounded(theme::radius().min(theme::radius_lg()))
                                         .bg(theme::muted())
@@ -1297,15 +1308,48 @@ mod tests {
     #[test]
     fn history_thumb_height_follows_aspect_ratio_with_clamp() {
         // 16:9 → 176 * 9 / 16 = 99
-        assert_eq!(thumb_height(1920, 1080), 99.0);
+        assert_eq!(thumb_height(176.0, 1920, 1080), 99.0);
         // 1:1 → 176
-        assert_eq!(thumb_height(1000, 1000), 176.0);
+        assert_eq!(thumb_height(176.0, 1000, 1000), 176.0);
         // 极宽图 → 下限 48
-        assert_eq!(thumb_height(10000, 100), 48.0);
+        assert_eq!(thumb_height(176.0, 10000, 100), 48.0);
         // 极高图 → 上限 176 * 2 = 352
-        assert_eq!(thumb_height(100, 10000), 352.0);
+        assert_eq!(thumb_height(176.0, 100, 10000), 352.0);
         // 尺寸缺失时回退方形
-        assert_eq!(thumb_height(0, 0), 176.0);
+        assert_eq!(thumb_height(176.0, 0, 0), 176.0);
+    }
+
+    #[test]
+    fn gallery_columns_follow_the_container_width() {
+        const GAP: f32 = 16.0;
+        // 最小窗口（860）的内容宽约 612：退成单列。
+        let (cols, card_w) = gallery_geometry(612.0);
+        assert_eq!(cols, 1);
+        assert_eq!(card_w, 612.0);
+
+        // 窄窗口单列；默认窗口两列；宽窗口更多列。
+        let (cols, card_w) = gallery_geometry(520.0);
+        assert_eq!(cols, 1);
+        assert_eq!(card_w, 520.0);
+
+        let (cols, card_w) = gallery_geometry(728.0);
+        assert_eq!(cols, 2);
+        assert_eq!(card_w, (728.0 - GAP) / 2.0);
+
+        let (cols, card_w) = gallery_geometry(1252.0);
+        assert_eq!(cols, 4);
+        assert_eq!(card_w, (1252.0 - 3.0 * GAP) / 4.0);
+
+        // 每列等宽且铺满容器（误差只来自浮点）。
+        for inner in [520.0, 728.0, 900.0, 1252.0, 1800.0] {
+            let (cols, card_w) = gallery_geometry(inner);
+            assert!(cols >= 1);
+            assert!(card_w >= 300.0 || cols == 1, "inner={inner} card={card_w}");
+            assert!(
+                (cols as f32 * card_w + (cols - 1) as f32 * GAP - inner).abs() < 0.01,
+                "inner={inner}"
+            );
+        }
     }
 
     #[test]

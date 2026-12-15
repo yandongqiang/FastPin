@@ -2,11 +2,15 @@
 
 use super::*;
 
-/// Short values sit beside their label rather than stretching the row.
-pub(super) const INLINE_FIELD_W: f32 = 220.;
+/// Closed dropdown width. Wide enough for the longest model label
+/// (`轻量・仅中英（Haidass 143M，188 MB）`) without clipping; the row stacks the
+/// control below its label when the window cannot spare this width.
+pub(super) const INLINE_FIELD_W: f32 = 320.;
 
-/// Gap between the closed dropdown and its option list.
-pub(super) const DROPDOWN_TOP: f32 = widgets::ROW_MIN_H + 4.;
+/// Offset from a field's top edge to its open option list: the 32px field plus
+/// a 4px gap. Measured from the field itself rather than the row, so a row that
+/// wrapped its control onto a second line still opens the list right below it.
+pub(super) const DROPDOWN_TOP: f32 = 36.;
 /// 标题栏搜索框的高度；标题栏本身 34px。
 pub(super) const SEARCH_H: f32 = 26.;
 
@@ -95,25 +99,26 @@ impl SettingsView {
                 cx.notify();
             }),
         );
-        div()
-            .relative()
-            .child(widgets::row(header, desc).child(widgets::control(field)))
-            .when(open, |el| {
-                el.child(deferred(
-                    div()
-                        .absolute()
-                        .top(px(DROPDOWN_TOP))
-                        .right(px(16.))
-                        .w(px(INLINE_FIELD_W))
-                        .child(
-                            widgets::select_list(SharedString::from(format!(
-                                "select-list-{}",
-                                which as u8
-                            )))
-                            .children(rows),
-                        ),
-                ))
-            })
+        // The open list hangs off the control itself: the row wraps the control
+        // below the label on narrow windows, so anchoring to the row would
+        // overlay the field instead of sitting under it.
+        let control = widgets::control(field).relative().when(open, |el| {
+            el.child(deferred(
+                div()
+                    .absolute()
+                    .top(px(DROPDOWN_TOP))
+                    .right(px(0.))
+                    .w(px(INLINE_FIELD_W))
+                    .child(
+                        widgets::select_list(SharedString::from(format!(
+                            "select-list-{}",
+                            which as u8
+                        )))
+                        .children(rows),
+                    ),
+            ))
+        });
+        widgets::row(header, desc).child(control)
     }
 
     /// 从配置枚举的 `ALL`/`id`/`label` 生成一行下拉，截屏页新增的枚举共用它。

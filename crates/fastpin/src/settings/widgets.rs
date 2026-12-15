@@ -18,6 +18,14 @@ pub const CONTENT_MAX_W: f32 = 760.;
 /// The toolbar grid stays four to a row, like Citepix's wrap grid.
 pub const TOOLBAR_COLUMNS: usize = 4;
 
+/// Narrowest the label column may get before the control drops to its own line.
+/// Keeps long Chinese descriptions beside their control on wide windows and
+/// stacks them into one column on narrow ones instead of squeezing both.
+const ROW_LABEL_MIN_W: f32 = 260.;
+/// Vertical gap when a row stacks. Horizontal rows keep the wider label/control
+/// gap so the two columns still read as one row.
+const ROW_STACK_GAP: f32 = 10.;
+
 // ---- palette ---------------------------------------------------------------
 //
 // Everything here goes through `overlay::theme`, whose snapshot follows the
@@ -217,10 +225,16 @@ pub fn row(title: impl Into<SharedString>, desc: impl Into<SharedString>) -> Div
         .py(px(14.))
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(24.))
-        .child(label(title, Some(desc.into())).flex_1())
+        .gap_x(px(24.))
+        .gap_y(px(ROW_STACK_GAP))
+        .child(
+            label(title, Some(desc.into()))
+                .flex_1()
+                .min_w(px(ROW_LABEL_MIN_W)),
+        )
 }
 
 /// Label on top, content stretched below — for inputs, paths and grids.
@@ -280,11 +294,17 @@ pub fn unsupported_row(title: impl Into<SharedString>, desc: impl Into<SharedStr
         .py(px(14.))
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(24.))
+        .gap_x(px(24.))
+        .gap_y(px(ROW_STACK_GAP))
         .bg(muted_bg())
-        .child(label(title, Some(desc.into())).flex_1())
+        .child(
+            label(title, Some(desc.into()))
+                .flex_1()
+                .min_w(px(ROW_LABEL_MIN_W)),
+        )
         .child(
             div()
                 .flex_none()
@@ -577,15 +597,22 @@ pub fn select(
         .hover(|s| s.bg(hover_bg()))
         .child(
             div()
+                .min_w(px(0.))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
                 .text_size(px(12.))
                 .text_color(crate::overlay::theme::primary_fg())
                 .child(value.into()),
         )
-        .child(icon(
-            "settings/chevron.svg",
-            12.,
-            crate::overlay::theme::secondary_fg(),
-        ))
+        .child(
+            icon(
+                "settings/chevron.svg",
+                12.,
+                crate::overlay::theme::secondary_fg(),
+            )
+            .flex_none(),
+        )
 }
 
 /// One row of an open dropdown.

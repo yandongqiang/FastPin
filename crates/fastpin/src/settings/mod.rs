@@ -423,15 +423,16 @@ impl Render for SettingsView {
                                 .overflow_y_scroll()
                                 .px(px(24.))
                                 .pb(px(24.))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .max_w(px(CONTENT_MAX_W))
-                                        .flex()
-                                        .flex_col()
-                                        .child(header)
-                                        .child(body),
-                                ),
+                                .child({
+                                    // 表单页保持一列可读宽度；历史图片是数据视图，
+                                    // 让宫格跟着窗口变宽，多放几列，而不是停在 760。
+                                    let content = div().w_full().flex().flex_col().child(header);
+                                    if self.page == Page::History {
+                                        content.child(body)
+                                    } else {
+                                        content.max_w(px(CONTENT_MAX_W)).child(body)
+                                    }
+                                }),
                         ),
                     ),
             )

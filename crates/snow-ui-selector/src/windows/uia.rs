@@ -49,7 +49,8 @@ impl UiaBackend {
         excluded_hwnds: &[HWND],
         displays: Option<&[crate::DisplayGeometry]>,
     ) -> Result<()> {
-        self.release_cache();
+        // Build first and swap only on success: releasing the old cache before
+        // a failed rebuild left every later query with no windows at all.
         let (windows, window_index) = build_uia_window_cache(excluded_hwnds, displays)?;
         self.windows = windows;
         self.window_index = window_index;

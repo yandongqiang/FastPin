@@ -153,6 +153,7 @@ impl Render for OverlayView {
         // 等待跨进程 COM（提供程序无响应时曾把截图窗口整条 UI 线程卡死）。
         if self.visible && self.phase == Phase::Selecting {
             self.poll_uia_result(window);
+            self.maybe_retry_uia(window);
         }
         if self.visible {
             window.request_animation_frame();

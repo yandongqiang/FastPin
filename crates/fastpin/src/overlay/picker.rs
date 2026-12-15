@@ -5,6 +5,9 @@ use super::*;
 
 /// 同一窗口连续超时这么多次后熔断其 UIA 候选，直到 hover 移到别的窗口。
 const UIA_TIMEOUT_TRIP: u8 = 3;
+/// UIA 失败 / 被丢弃后自动重试的间隔。鼠标停在原处不动时也要能自愈，
+/// 不能再依赖“再动一下鼠标”才重新发起查询。
+const UIA_RETRY_DELAY: Duration = Duration::from_millis(120);
 /// 鼠标每轴移动不超过这个像素数时，仍复用上一次成功应用的 UIA 结果。
 /// 与 snow-shot 对齐：refinement 在后台持续 1500ms，鼠标会自然移动，容差太小
 /// 会让每一帧回执都被判为过期、深层元素永远不落地。
@@ -98,6 +101,8 @@ pub(super) struct PickerState {
     uia_timeouts: u8,
     /// 被熔断的 UIA 提供程序所属顶层窗口；hover 移到别的窗口时解除。
     uia_blocked_hwnd: Option<HWND>,
+    /// 失败后安排的下一次自动重试时间（鼠标停住也能恢复）。
+    uia_retry_at: Option<Instant>,
 }
 
 impl PickerState {
@@ -115,6 +120,7 @@ impl PickerState {
             uia_session: 0,
             uia_timeouts: 0,
             uia_blocked_hwnd: None,
+            uia_retry_at: None,
         }
     }
 
@@ -132,6 +138,7 @@ impl PickerState {
         self.uia_session = self.uia_session.wrapping_add(1);
         self.uia_timeouts = 0;
         self.uia_blocked_hwnd = None;
+        self.uia_retry_at = None;
     }
 }
 
@@ -145,18 +152,25 @@ impl OverlayView {
         }
     }
 
+    fn schedule_uia_retry(&mut self) {
+        self.picker.uia_retry_at = Some(Instant::now() + UIA_RETRY_DELAY);
+    }
+
     /// 发起一次异步 UIA 查询。只有目标窗口与上次熔断的窗口不同时才重新启用。
     pub(super) fn request_uia(&mut self, self_hwnd: HWND, pt: POINT) {
         if !self.picker.smart_selection.wants_sub_elements() {
             self.picker.uia_pending = None;
+            self.picker.uia_retry_at = None;
             return;
         }
         let Some(target) = window_under_point(self_hwnd, pt) else {
             self.picker.uia_pending = None;
+            self.picker.uia_retry_at = None;
             return;
         };
         if self.picker.uia_blocked_hwnd == Some(target) {
             self.picker.uia_pending = None;
+            self.picker.uia_retry_at = None;
             return;
         }
         self.picker.uia_epoch = self.picker.uia_epoch.wrapping_add(1);
@@ -169,11 +183,9 @@ impl OverlayView {
             self.picker.uia_session,
         );
         if query.failed_fast {
-            // 队列满是**背压**（快速移动时请求太多），不是 provider 卡死。
-            // 过去把它计入超时，60Hz 移动下连续三次 failed_fast 就熔断整个
-            // 窗口，且熔断后不再发请求，只能重新截图恢复。这里只丢弃本次
-            // 请求，真正的超时由 poll 中"长时间收不到任何帧"来判定。
+            // worker 线程不可用：不当作熔断，稍后自动重试。
             self.picker.uia_pending = None;
+            self.schedule_uia_retry();
             return;
         }
         self.picker.uia_pending = Some(UiaPending {
@@ -183,6 +195,28 @@ impl OverlayView {
             point: pt,
             started: Instant::now(),
         });
+        self.picker.uia_retry_at = None;
+    }
+
+    /// 鼠标停在原处、上次查询失败 / 被丢弃时按间隔自动补发一次查询。
+    /// 渲染帧驱动，受限流与熔断约束（3 次失败后该窗口不再重试）。
+    pub(super) fn maybe_retry_uia(&mut self, window: &Window) {
+        if self.picker.uia_pending.is_some() {
+            return;
+        }
+        let Some(due) = self.picker.uia_retry_at else {
+            return;
+        };
+        if Instant::now() < due {
+            return;
+        }
+        self.picker.uia_retry_at = None;
+        let hwnd = crate::platform::hwnd_of(window);
+        let pt = POINT {
+            x: (self.mouse.x + self.origin_x as f64) as i32,
+            y: (self.mouse.y + self.origin_y as f64) as i32,
+        };
+        self.request_uia(hwnd, pt);
     }
 
     /// 非阻塞轮询 UIA 回执。只接受当前 epoch、当前 hover 点、当前目标窗口的
@@ -228,11 +262,27 @@ impl OverlayView {
                     // 移动会被误判为 400ms 超时，累积三次就熔断该窗口。
                     if reply.final_reply {
                         self.picker.uia_pending = None;
+                        // 这一批结果对应旧点 / 旧窗口：稍后按当前点自动重查，
+                        // 不必等鼠标再动一下。
+                        self.schedule_uia_retry();
                     } else if let Some(pending) = self.picker.uia_pending.as_mut() {
                         pending.started = Instant::now();
                     }
                     return;
                 }
+                if !reply.ok {
+                    // 查询或会话刷新失败：保留已经应用过的上一批好结果，只
+                    // 在最终失败时计数并安排自动重试。
+                    if reply.final_reply {
+                        self.picker.uia_pending = None;
+                        self.note_uia_timeout(target);
+                        self.schedule_uia_retry();
+                    } else if let Some(pending) = self.picker.uia_pending.as_mut() {
+                        pending.started = Instant::now();
+                    }
+                    return;
+                }
+                self.picker.uia_retry_at = None;
                 self.picker.uia_timeouts = 0;
                 self.picker.uia_blocked_hwnd = None;
                 let uia_rects: Vec<RECT> = reply.rects.into_iter().map(|el| el.rect).collect();
@@ -278,6 +328,7 @@ impl OverlayView {
                 if started.elapsed() > crate::uia::UIA_QUERY_TIMEOUT {
                     self.picker.uia_pending = None;
                     self.note_uia_timeout(target);
+                    self.schedule_uia_retry();
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -285,6 +336,7 @@ impl OverlayView {
                 // 过去这里只清 pending，导致熔断计数永远到不了阈值。
                 self.picker.uia_pending = None;
                 self.note_uia_timeout(target);
+                self.schedule_uia_retry();
             }
         }
     }

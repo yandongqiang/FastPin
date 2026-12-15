@@ -1,7 +1,8 @@
 //! 本地翻译（轻量・仅中英 = Haidass-Translate-143M；标准・多语言 = Hy-MT3-1.8B）。
 //!
-//! - 模型与 llama.cpp 运行时都按需下载到 `%LOCALAPPDATA%\FastPin\`：
-//!   `models\<档案目录>\<gguf>` 与 `runtime\llama-<版本>\`。续传、SHA-256、
+//! - 模型按需下载到程序安装目录下的 `models\<档案目录>\<gguf>`，与 OCR 的
+//!   `models\` 共用一个根目录；llama.cpp 运行时仍在
+//!   `%LOCALAPPDATA%\FastPin\runtime\llama-<版本>\`。续传、SHA-256、
 //!   逐跳主机白名单见 `crate::sidecar`（与录屏的 FFmpeg 共用）。
 //! - 翻译时拉起 llama-server 子进程（只听 127.0.0.1、随机端口 + key、CPU、
 //!   Job 对象保证随 FastPin 退出），空闲按设置「本地模型空闲卸载」结束（`config::local_model_idle`），见 `server.rs`。
@@ -40,7 +41,7 @@ pub fn should_stop(idle_for: Duration, limit: Duration) -> bool {
 fn root() -> Result<PathBuf, String> {
     std::env::var_os("LOCALAPPDATA")
         .map(|r| PathBuf::from(r).join("FastPin"))
-        .ok_or_else(|| "找不到 %LOCALAPPDATA%，无法保存本地翻译模型".to_string())
+        .ok_or_else(|| "找不到 %LOCALAPPDATA%，无法保存本地翻译运行时".to_string())
 }
 
 /// `%LOCALAPPDATA%\FastPin\runtime\llama-b13043`
@@ -50,13 +51,37 @@ pub fn runtime_dir() -> Result<PathBuf, String> {
         .join(format!("llama-{RUNTIME_VERSION}")))
 }
 
-/// `%LOCALAPPDATA%\FastPin\models\<档案目录>`
+/// `<安装目录>\models\<档案目录>`。模型与 OCR 模型同目录树，
+/// 便于便携版和按用户安装随程序一起搬走。
 pub fn model_dir(profile: &ModelProfile) -> Result<PathBuf, String> {
-    Ok(root()?.join("models").join(profile.model_dir))
+    let app = app_dir().ok_or_else(|| "找不到程序安装目录，无法保存本地翻译模型".to_string())?;
+    Ok(app.join("models").join(profile.model_dir))
+}
+
+/// 旧版本把模型放在 `%LOCALAPPDATA%\FastPin\models\<档案目录>`。升级后只在
+/// 新位置没有完整模型时回退到旧文件，避免用户白白重下 188 MB / 1.9 GB；
+/// 新的下载仍然写到安装目录。
+fn legacy_model_dir(profile: &ModelProfile) -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|r| {
+        PathBuf::from(r)
+            .join("FastPin")
+            .join("models")
+            .join(profile.model_dir)
+    })
 }
 
 pub fn model_path(profile: &ModelProfile) -> Result<PathBuf, String> {
-    Ok(model_dir(profile)?.join(profile.model.file_name))
+    let primary = model_dir(profile)?.join(profile.model.file_name);
+    if download::installed(&primary, profile.model.size) {
+        return Ok(primary);
+    }
+    if let Some(legacy) = legacy_model_dir(profile) {
+        let path = legacy.join(profile.model.file_name);
+        if download::installed(&path, profile.model.size) {
+            return Ok(path);
+        }
+    }
+    Ok(primary)
 }
 
 /// 解压完成后写入的标记：内容是运行时 zip 的 SHA-256，换版本即失效。
@@ -365,6 +390,22 @@ pub fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_dir_sits_under_the_install_models_folder() {
+        let dir = model_dir(&profile::HAIDASS).expect("current exe has a parent");
+        let app = app_dir().expect("current exe has a parent");
+        assert_eq!(dir.parent(), Some(app.join("models").as_path()));
+        assert_eq!(
+            dir.file_name().and_then(|n| n.to_str()),
+            Some(profile::HAIDASS.model_dir)
+        );
+        assert!(
+            model_path(&profile::HAIDASS)
+                .unwrap()
+                .ends_with(profile::HAIDASS.model.file_name)
+        );
+    }
 
     #[test]
     fn idle_stop_threshold() {

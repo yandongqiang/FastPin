@@ -264,7 +264,7 @@ impl Default for CloudApi {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Ocr {
-    /// Overrides the default `<exe dir>\models\v6`.
+    /// Overrides the default `<exe dir>\models`.
     pub models_dir: Option<PathBuf>,
     /// 本地识别 or 云端识别。默认本地，保持旧配置行为。
     pub provider: RecognitionProvider,
@@ -3079,7 +3079,7 @@ mod tests {
         let s = parse(
             r#"{
               "translation": {"baseUrl": "https://api.example.com/v1", "timeoutSeconds": "30"},
-              "ocr": {"modelsDir": "D:/models/v6"}
+              "ocr": {"modelsDir": "D:/models"}
             }"#,
         );
         assert_eq!(s.translation.base_url, "https://api.example.com/v1");
@@ -3087,7 +3087,7 @@ mod tests {
         assert_eq!(s.translation.timeout_seconds, 30);
         assert_eq!(
             s.ocr.models_dir.as_deref(),
-            Some(std::path::Path::new("D:/models/v6"))
+            Some(std::path::Path::new("D:/models"))
         );
     }
 
@@ -3129,7 +3129,7 @@ mod tests {
     fn keys_are_camel_case() {
         let s = parse(
             r#"{
-              "ocr": {"modelsDir": "D:/models/v6"},
+              "ocr": {"modelsDir": "D:/models"},
               "screenshot": {"hiddenToolbarItems": ["text", "redo"]},
               "translation": {
                 "baseUrl": "https://x/v1",
@@ -3142,7 +3142,7 @@ mod tests {
         );
         assert_eq!(
             s.ocr.models_dir.as_deref(),
-            Some(std::path::Path::new("D:/models/v6"))
+            Some(std::path::Path::new("D:/models"))
         );
         assert_eq!(s.screenshot.hidden_toolbar_items, ["text", "redo"]);
         assert_eq!(s.translation.base_url, "https://x/v1");
@@ -3265,7 +3265,7 @@ mod tests {
         before.translation.timeout_seconds = 60;
         before.translation.allow_insecure_http = true;
         before.screenshot.hidden_toolbar_items = vec!["text".into()];
-        before.ocr.models_dir = Some(PathBuf::from("D:/models/v6"));
+        before.ocr.models_dir = Some(PathBuf::from("D:/models"));
 
         let json = serde_json::to_string_pretty(&before).expect("serializes");
         // 翻译字段全部走 camelCase，和老字段保持同一套命名约定。

@@ -45,7 +45,7 @@ pub enum LangSupport {
 pub struct ModelProfile {
     /// 配置里存的档位 id，也是 `models\<dir>` 的目录名来源。
     pub tier: &'static str,
-    /// `%LOCALAPPDATA%\FastPin\models\<model_dir>`。
+    /// `<安装目录>\models\<model_dir>`。
     pub model_dir: &'static str,
     /// 设置页显示名。
     pub label: &'static str,

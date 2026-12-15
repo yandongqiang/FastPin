@@ -11,9 +11,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    actions, canvas, div, point, prelude::*, px, size, App, BorderStyle, Bounds, Context,
-    CursorStyle, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, SharedString, Stateful, Window,
+    App, BorderStyle, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
+    KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Render, SharedString, Stateful, Window, actions, canvas, div, point, prelude::*, px, size,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
@@ -823,14 +823,14 @@ impl TableWindowView {
                         BorderStyle::Solid,
                     ));
                 }
-                if let Some((r, c)) = editing {
-                    if let Some(span) = doc.span_range_at(r, c) {
-                        window.paint_quad(gpui::outline(
-                            rect(r, c, span.rows(), span.cols()),
-                            theme::accent(),
-                            BorderStyle::Solid,
-                        ));
-                    }
+                if let Some((r, c)) = editing
+                    && let Some(span) = doc.span_range_at(r, c)
+                {
+                    window.paint_quad(gpui::outline(
+                        rect(r, c, span.rows(), span.cols()),
+                        theme::accent(),
+                        BorderStyle::Solid,
+                    ));
                 }
             },
         )
@@ -888,42 +888,40 @@ impl TableWindowView {
             }
         }
 
-        if let Some((row, col)) = editing {
-            if let Some(span) = self.doc.span_range_at(row, col) {
-                let focus = self.focus_handle.clone();
-                grid = grid.child(
-                    div()
-                        .absolute()
-                        .left(px(col as f32 * CELL_W + 2.0))
-                        .top(px(row as f32 * ROW_H + 2.0))
-                        .w(px(span.cols() as f32 * CELL_W - 4.0))
-                        .h(px(span.rows() as f32 * ROW_H - 4.0))
-                        .bg(theme::surface_solid())
-                        .capture_key_down(cx.listener(
-                            move |this, event: &KeyDownEvent, window, cx| {
-                                match event.keystroke.key.as_str() {
-                                    "escape" => {
-                                        this.cancel_edit(cx);
-                                        window.focus(&focus, cx);
-                                    }
-                                    "enter" => {
-                                        this.commit_edit(cx);
-                                        window.focus(&focus, cx);
-                                    }
-                                    _ => {}
-                                }
-                            },
-                        ))
-                        .child(
-                            Input::new(&self.input)
-                                .appearance(false)
-                                .bordered(false)
-                                .focus_bordered(false)
-                                .w_full()
-                                .h_full(),
-                        ),
-                );
-            }
+        if let Some((row, col)) = editing
+            && let Some(span) = self.doc.span_range_at(row, col)
+        {
+            let focus = self.focus_handle.clone();
+            grid = grid.child(
+                div()
+                    .absolute()
+                    .left(px(col as f32 * CELL_W + 2.0))
+                    .top(px(row as f32 * ROW_H + 2.0))
+                    .w(px(span.cols() as f32 * CELL_W - 4.0))
+                    .h(px(span.rows() as f32 * ROW_H - 4.0))
+                    .bg(theme::surface_solid())
+                    .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        match event.keystroke.key.as_str() {
+                            "escape" => {
+                                this.cancel_edit(cx);
+                                window.focus(&focus, cx);
+                            }
+                            "enter" => {
+                                this.commit_edit(cx);
+                                window.focus(&focus, cx);
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(
+                        Input::new(&self.input)
+                            .appearance(false)
+                            .bordered(false)
+                            .focus_bordered(false)
+                            .w_full()
+                            .h_full(),
+                    ),
+            );
         }
 
         div()

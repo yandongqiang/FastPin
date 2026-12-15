@@ -121,14 +121,14 @@ fn show_overlay_inner(
         None => return Err(crate::error::Error::new("GPU context unavailable")),
     };
 
-    if let Some(handle) = OVERLAY_WINDOW.with(|slot| *slot.borrow()) {
-        if let Ok(entity) = handle.entity(cx) {
-            let _ = handle.update(cx, |view, window, cx| {
-                view.reset_from_capture(cap, perf, swap, copy_only, smart_selection, window, cx);
-                view.attach_and_show(window, cx);
-            });
-            return Ok(entity);
-        }
+    if let Some(handle) = OVERLAY_WINDOW.with(|slot| *slot.borrow())
+        && let Ok(entity) = handle.entity(cx)
+    {
+        let _ = handle.update(cx, |view, window, cx| {
+            view.reset_from_capture(cap, perf, swap, copy_only, smart_selection, window, cx);
+            view.attach_and_show(window, cx);
+        });
+        return Ok(entity);
     }
 
     let bounds = Bounds {
@@ -455,9 +455,9 @@ impl OverlayView {
         // arrives. Both callbacks are bound to this capture's generation: if another
         // screenshot has already started, they must not hide its (reused) window
         // while that new view still thinks it is visible.
-        let gen = OVERLAY_GENERATION.with(|g| g.get());
+        let capture_gen = OVERLAY_GENERATION.with(|g| g.get());
         window.on_next_frame(move |window, _cx| {
-            if OVERLAY_GENERATION.with(|g| g.get()) != gen {
+            if OVERLAY_GENERATION.with(|g| g.get()) != capture_gen {
                 return;
             }
             let _ = window.wait_for_commit_completion();
@@ -468,7 +468,7 @@ impl OverlayView {
                 .timer(Duration::from_millis(80))
                 .await;
             cx.update(|cx| {
-                if OVERLAY_GENERATION.with(|g| g.get()) != gen {
+                if OVERLAY_GENERATION.with(|g| g.get()) != capture_gen {
                     return;
                 }
                 if let Some(handle) = OVERLAY_WINDOW.with(|s| *s.borrow()) {

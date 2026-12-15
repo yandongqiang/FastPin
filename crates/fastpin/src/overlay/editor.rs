@@ -843,10 +843,10 @@ fn tail_bases(el: &Element) -> TailBases {
             const { std::cell::RefCell::new(None) };
     }
     BASES.with(|slot| {
-        if let Some((key, bases)) = slot.borrow().as_ref() {
-            if key == el {
-                return bases.clone();
-            }
+        if let Some((key, bases)) = slot.borrow().as_ref()
+            && key == el
+        {
+            return bases.clone();
         }
         let bases = text_geometry(el).map(|g| g.bases).unwrap_or_default();
         *slot.borrow_mut() = Some((el.clone(), bases.clone()));
@@ -887,11 +887,7 @@ pub const ROTATE_SNAP: f64 = std::f64::consts::PI / 12.0;
 pub fn normalize_rotation(a: f64) -> f64 {
     let tau = std::f64::consts::TAU;
     let r = a.rem_euclid(tau);
-    if r > std::f64::consts::PI {
-        r - tau
-    } else {
-        r
-    }
+    if r > std::f64::consts::PI { r - tau } else { r }
 }
 
 /// 绕 `c` 旋转 `angle` 弧度（屏幕坐标 y 向下，正角度顺时针）。
@@ -1178,25 +1174,24 @@ impl History {
         coalesce: bool,
     ) {
         let gesture = coalesce.then(current_style_gesture);
-        if let Some(g) = gesture {
-            if let Some(Command::Replace {
+        if let Some(g) = gesture
+            && let Some(Command::Replace {
                 id: top,
                 before: top_before,
                 after: top_after,
                 gesture: Some(top_gesture),
             }) = self.undo.last_mut()
-            {
-                if *top == id && *top_gesture == g {
-                    let unchanged = **top_before == after;
-                    **top_after = after.clone();
-                    put_element(doc, after);
-                    if unchanged {
-                        self.undo.pop();
-                    }
-                    self.redo.clear();
-                    return;
-                }
+            && *top == id
+            && *top_gesture == g
+        {
+            let unchanged = **top_before == after;
+            **top_after = after.clone();
+            put_element(doc, after);
+            if unchanged {
+                self.undo.pop();
             }
+            self.redo.clear();
+            return;
         }
         self.execute(
             doc,
@@ -1261,10 +1256,10 @@ fn apply(doc: &mut Vec<Element>, cmd: &Command, undo: bool) {
         }
         Command::Tail { id, before, after } => {
             let target = if undo { before } else { after };
-            if let Some(el) = doc.iter_mut().find(|e| e.id == *id) {
-                if let Shape::Text { tails: Some(t), .. } = &mut el.shape {
-                    t.clone_from(target);
-                }
+            if let Some(el) = doc.iter_mut().find(|e| e.id == *id)
+                && let Shape::Text { tails: Some(t), .. } = &mut el.shape
+            {
+                t.clone_from(target);
             }
         }
         Command::Replace { before, after, .. } => {
@@ -2122,23 +2117,22 @@ impl Session {
                         tails: Some(tails), ..
                     },
                 ) = (body, &mut el.shape)
+                    && drag.index < tails.len()
                 {
-                    if drag.index < tails.len() {
-                        match drag.kind {
-                            // 尖端拖进主体：删掉这条尾巴（Snow Shot 同款），这次
-                            // 拖动剩下的移动不再生效；松开时记一条撤销。
-                            BubbleDragKind::TailTip | BubbleDragKind::AddTail => {
-                                if bubble::swallows(&body, pt) {
-                                    tails.remove(drag.index);
-                                    drag.deleted = true;
-                                } else {
-                                    tails[drag.index].tip = pt;
-                                }
+                    match drag.kind {
+                        // 尖端拖进主体：删掉这条尾巴（Snow Shot 同款），这次
+                        // 拖动剩下的移动不再生效；松开时记一条撤销。
+                        BubbleDragKind::TailTip | BubbleDragKind::AddTail => {
+                            if bubble::swallows(&body, pt) {
+                                tails.remove(drag.index);
+                                drag.deleted = true;
+                            } else {
+                                tails[drag.index].tip = pt;
                             }
-                            BubbleDragKind::TailBase => {
-                                let t = &mut tails[drag.index];
-                                t.base_width = bubble::base_width_from_point(&body, t, pt);
-                            }
+                        }
+                        BubbleDragKind::TailBase => {
+                            let t = &mut tails[drag.index];
+                            t.base_width = bubble::base_width_from_point(&body, t, pt);
                         }
                     }
                 }
@@ -2175,17 +2169,12 @@ impl Session {
         self.dragging = false;
         // 旋转：手势中直接改元素，松开时换回快照、记一条整元素替换（一条撤销）。
         if let Some(rot) = self.rotate.take() {
-            if let Some(after) = self.elements.iter().find(|e| e.id == rot.id).cloned() {
-                if after != rot.original {
-                    let id = rot.id;
-                    self.history.execute_replace(
-                        &mut self.elements,
-                        id,
-                        rot.original,
-                        after,
-                        false,
-                    );
-                }
+            if let Some(after) = self.elements.iter().find(|e| e.id == rot.id).cloned()
+                && after != rot.original
+            {
+                let id = rot.id;
+                self.history
+                    .execute_replace(&mut self.elements, id, rot.original, after, false);
             }
             return PressKind::Capture;
         }
@@ -2200,41 +2189,41 @@ impl Session {
                     Shape::Text { tails: Some(t), .. } => Some(t.clone()),
                     _ => None,
                 });
-            if let Some(after) = current {
-                if after != drag.original {
-                    if let Some(el) = self.elements.iter_mut().find(|e| e.id == drag.id) {
-                        if let Shape::Text { tails: Some(t), .. } = &mut el.shape {
-                            t.clone_from(&drag.original);
-                        }
-                    }
-                    self.history.execute(
-                        &mut self.elements,
-                        Command::Tail {
-                            id: drag.id,
-                            before: drag.original,
-                            after,
-                        },
-                    );
+            if let Some(after) = current
+                && after != drag.original
+            {
+                if let Some(el) = self.elements.iter_mut().find(|e| e.id == drag.id)
+                    && let Shape::Text { tails: Some(t), .. } = &mut el.shape
+                {
+                    t.clone_from(&drag.original);
                 }
+                self.history.execute(
+                    &mut self.elements,
+                    Command::Tail {
+                        id: drag.id,
+                        before: drag.original,
+                        after,
+                    },
+                );
             }
             return PressKind::Capture;
         }
         if std::mem::take(&mut self.moving) {
             let reedit = self.reedit.take();
-            if let Some(id) = self.selected_id {
-                if self.move_dx != 0.0 || self.move_dy != 0.0 {
-                    if let Some(el) = self.elements.iter_mut().find(|e| e.id == id) {
-                        el.move_by(-self.move_dx, -self.move_dy);
-                    }
-                    self.history.execute(
-                        &mut self.elements,
-                        Command::Move {
-                            id,
-                            dx: self.move_dx,
-                            dy: self.move_dy,
-                        },
-                    );
+            if let Some(id) = self.selected_id
+                && (self.move_dx != 0.0 || self.move_dy != 0.0)
+            {
+                if let Some(el) = self.elements.iter_mut().find(|e| e.id == id) {
+                    el.move_by(-self.move_dx, -self.move_dy);
                 }
+                self.history.execute(
+                    &mut self.elements,
+                    Command::Move {
+                        id,
+                        dx: self.move_dx,
+                        dy: self.move_dy,
+                    },
+                );
             }
             // 再次单击已选中的文字 / 气泡（没拖动）：进入文字编辑。
             return match reedit {
@@ -5201,10 +5190,11 @@ mod tests {
         assert!(left > body.x + 1.0, "left text jammed against the border");
         s.set_text_align(TextAlign::Center);
         let p = text_placement(&el(&s)).unwrap();
-        assert!(p
-            .lines
-            .iter()
-            .all(|l| (l.1 - (left + width / 2.0)).abs() < 1e-9));
+        assert!(
+            p.lines
+                .iter()
+                .all(|l| (l.1 - (left + width / 2.0)).abs() < 1e-9)
+        );
         // 对齐不改换行和垂直位置。
         let ys = |p: &TextPlacement| p.lines.iter().map(|l| l.2).collect::<Vec<_>>();
         assert_eq!(ys(&p), ys(&start));

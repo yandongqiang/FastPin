@@ -33,41 +33,41 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    actions, canvas, div, fill, hsla, img, outline, point, prelude::*, px, rgb, rgba, size, white,
     App, BorderStyle, Bounds, BoxShadow, ContentMask, Context, CursorStyle, ElementInputHandler,
     Entity, EntityInputHandler, FocusHandle, Focusable, Hsla, ImageSource, InteractiveElement,
     KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PathBuilder, Pixels, Point as GpuiPoint, RenderImage, SharedString, Subscription,
     UTF16Selection, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions,
+    WindowOptions, actions, canvas, div, fill, hsla, img, outline, point, prelude::*, px, rgb,
+    rgba, size, white,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF,
+    ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
-    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WHEEL_DELTA,
+    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClientRect, GetCursorPos, GetWindowLongPtrW,
+    GetWindowRect, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SW_HIDE,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WHEEL_DELTA,
     WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use gpui_component::input::{Textarea, TextareaState};
 
-use crate::capture::{crop_sdr_bgra, CapturedDesktop, Gpu, WgcLive};
+use crate::capture::{CapturedDesktop, Gpu, WgcLive, crop_sdr_bgra};
 use crate::error::Result;
 use crate::geom::{
-    hit_test, move_rect, physical_source_rect, resize_rect, Point, Rect, SelectionHitKind,
+    Point, Rect, SelectionHitKind, hit_test, move_rect, physical_source_rect, resize_rect,
 };
 use crate::gpui_bridge::present_freeze_from_texture;
 use crate::longcapture::Axis;
 use crate::longworker::{
-    Done, Job, LongWorker, Outcome, Poll, Rebase, ResultGate, StopReason, Verdict, FINISH_WAIT,
+    Done, FINISH_WAIT, Job, LongWorker, Outcome, Poll, Rebase, ResultGate, StopReason, Verdict,
 };
 use crate::orb_stitcher::OrbStitcher;
 use crate::overlay::editor::{Element, Session, Tool};
@@ -80,11 +80,11 @@ pub(crate) use chrome::toolbar_items_for;
 use display::DisplayState;
 use input::PressState;
 use lifecycle::*;
-pub(crate) use lifecycle::{bench_auto_hide_enabled, show_overlay, OverlayResult};
-use long::{set_long_passthrough, LongCaptureState};
+pub(crate) use lifecycle::{OverlayResult, bench_auto_hide_enabled, show_overlay};
+use long::{LongCaptureState, set_long_passthrough};
 use paint::*;
 use picker::*;
-use recognize::{missing_regions_warning, RecognitionState};
+use recognize::{RecognitionState, missing_regions_warning};
 pub(crate) use record_entry::set_next_record_mode;
 
 actions!(

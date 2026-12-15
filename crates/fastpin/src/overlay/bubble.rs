@@ -1783,9 +1783,11 @@ mod tests {
         let left = line_origins(b.bounds, Some((&b, 2.0, 0.0)), &layout, TextAlign::Left);
         let right = line_origins(b.bounds, Some((&b, 2.0, 0.0)), &layout, TextAlign::Right);
         assert!(left.iter().all(|o| (o.1 - content.x).abs() < 1e-9));
-        assert!(right
-            .iter()
-            .all(|o| (o.1 - (content.x + content.width)).abs() < 1e-9));
+        assert!(
+            right
+                .iter()
+                .all(|o| (o.1 - (content.x + content.width)).abs() < 1e-9)
+        );
         // 对齐只动水平落点，垂直位置不变。
         assert_eq!(left[1].2, right[1].2);
         // 纯文字在外接框里对齐。
@@ -1932,10 +1934,11 @@ mod tests {
                 }
             }
             for t in &tails {
-                assert!(g
-                    .outline
-                    .iter()
-                    .any(|p| (p.x - t.tip.x).hypot(p.y - t.tip.y) < 1e-6));
+                assert!(
+                    g.outline
+                        .iter()
+                        .any(|p| (p.x - t.tip.x).hypot(p.y - t.tip.y) < 1e-6)
+                );
             }
         }
     }

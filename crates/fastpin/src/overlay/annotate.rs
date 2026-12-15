@@ -14,20 +14,20 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    div, fill, point, prelude::*, px, rgb, size, svg, white, AnyElement, AnyView, Bounds,
-    BoxShadow, Context, CursorStyle, FontWeight, MouseButton, MouseDownEvent, Pixels, Render,
-    SharedString, UTF16Selection, Window,
+    AnyElement, AnyView, Bounds, BoxShadow, Context, CursorStyle, FontWeight, MouseButton,
+    MouseDownEvent, Pixels, Render, SharedString, UTF16Selection, Window, div, fill, point,
+    prelude::*, px, rgb, size, svg, white,
 };
 
 use crate::geom::{Point, Rect};
 use crate::overlay::composite::{
-    element_coverage, spotlight_dim_mask, stroke_mask, CoverageRun, ElementRuns,
+    CoverageRun, ElementRuns, element_coverage, spotlight_dim_mask, stroke_mask,
 };
 use crate::overlay::editor::{
-    add_tail_handle, badge_font_size, element_text_argb, rotate_handle, rotated_corners,
-    rotation_center, spotlight_dim_argb, tail_handles, text_placement, ArrowEnds, ArrowHead,
-    BadgeStyle, Element, LineStyle, PressKind, Session, Shape, SpotlightKind, TextAlign, TextFrame,
-    Tool, TEXT_FONT_SIZE,
+    ArrowEnds, ArrowHead, BadgeStyle, Element, LineStyle, PressKind, Session, Shape, SpotlightKind,
+    TEXT_FONT_SIZE, TextAlign, TextFrame, Tool, add_tail_handle, badge_font_size,
+    element_text_argb, rotate_handle, rotated_corners, rotation_center, spotlight_dim_argb,
+    tail_handles, text_placement,
 };
 use crate::overlay::{text_edit, text_raster, theme, toolbar};
 
@@ -1261,10 +1261,10 @@ pub fn mosaic_tiles(
             _ => None,
         })
         .collect();
-    if let Some((cached_key, tiles)) = cache.borrow().as_ref() {
-        if *cached_key == key {
-            return tiles.clone();
-        }
+    if let Some((cached_key, tiles)) = cache.borrow().as_ref()
+        && *cached_key == key
+    {
+        return tiles.clone();
     }
     for el in marks {
         let Shape::Mosaic { points, block_size } = &el.shape else {
@@ -1350,10 +1350,10 @@ pub type MaskCache = RefCell<Option<MarkMasks>>;
 /// pen stroke and showed no gain: the cost is the per-frame element clone,
 /// not re-rasterization, so the simpler whole-list key stays.
 pub fn mark_masks(cache: &MaskCache, marks: &[Element]) -> Vec<Option<Rc<ElementRuns>>> {
-    if let Some((key, masks)) = cache.borrow().as_ref() {
-        if key.as_slice() == marks {
-            return masks.clone();
-        }
+    if let Some((key, masks)) = cache.borrow().as_ref()
+        && key.as_slice() == marks
+    {
+        return masks.clone();
     }
     let masks: Vec<Option<Rc<ElementRuns>>> = marks
         .iter()
@@ -1392,10 +1392,11 @@ pub fn spotlight_dim_runs(
         .filter(|el| matches!(el.shape, Shape::Spotlight { .. }))
         .cloned()
         .collect();
-    if let Some((key, key_bounds, runs)) = cache.borrow().as_ref() {
-        if key.as_slice() == spots && *key_bounds == bounds {
-            return runs.clone();
-        }
+    if let Some((key, key_bounds, runs)) = cache.borrow().as_ref()
+        && key.as_slice() == spots
+        && *key_bounds == bounds
+    {
+        return runs.clone();
     }
     // `spotlight_dim_mask` filters spotlights itself, so pass only that subset:
     // identical pixels, without re-scanning unrelated annotations.

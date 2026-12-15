@@ -77,7 +77,9 @@ pub const HAIDASS: ModelProfile = ModelProfile {
         file_name: "haidass-translate-143m-q8_0.gguf",
         size: 188_214_496,
         sha256: "37b8c73c9323fb17687ba286968e92f88387e659f5162526b03bf34b5f3fe990",
-        urls: &["https://huggingface.co/umeiko/Haidass-Translate-143M-GGUF/resolve/main/haidass-translate-143m-q8_0.gguf"],
+        urls: &[
+            "https://huggingface.co/umeiko/Haidass-Translate-143M-GGUF/resolve/main/haidass-translate-143m-q8_0.gguf",
+        ],
         range_prefix: false,
     },
     template: TemplateMode::RawQwen3,
@@ -142,7 +144,9 @@ pub const RUNTIME_ZIP: RemoteFile = RemoteFile {
     file_name: "llama-b13043-bin-win-cpu-x64.zip",
     size: 25_633_911,
     sha256: "cda6bd83045242f4d1490bc7ff7bf44720db61e71175d23a67c7a86cc5d57886",
-    urls: &["https://github.com/ggml-org/llama.cpp/releases/download/b13043/llama-b13043-bin-win-cpu-x64.zip"],
+    urls: &[
+        "https://github.com/ggml-org/llama.cpp/releases/download/b13043/llama-b13043-bin-win-cpu-x64.zip",
+    ],
     range_prefix: false,
 };
 
@@ -188,11 +192,12 @@ mod tests {
     fn profiles_are_well_formed() {
         for p in PROFILES {
             assert_eq!(p.model.sha256.len(), 64, "{}", p.tier);
-            assert!(p
-                .model
-                .sha256
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+            assert!(
+                p.model
+                    .sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            );
             assert!(p.model.size > 0);
             assert!(p.model.urls.iter().all(|u| u.starts_with("https://")));
             assert!(p.max_chunk_tokens < p.context);

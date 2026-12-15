@@ -359,10 +359,10 @@ impl OverlayView {
     }
 
     pub(super) fn attach_and_show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(swap) = &self.display.freeze_swap {
-            if let Err(e) = window.set_background_swap_chain(Some(swap)) {
-                eprintln!("set_background_swap_chain: {e}");
-            }
+        if let Some(swap) = &self.display.freeze_swap
+            && let Err(e) = window.set_background_swap_chain(Some(swap))
+        {
+            eprintln!("set_background_swap_chain: {e}");
         }
         let hwnd = crate::platform::hwnd_of(window);
         let desired = RECT {

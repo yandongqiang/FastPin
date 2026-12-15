@@ -213,11 +213,7 @@ fn line_count(blocks: &[&Block], threshold: f64) -> usize {
             count += 1;
         }
     }
-    if ys.is_empty() {
-        0
-    } else {
-        count + 1
-    }
+    if ys.is_empty() { 0 } else { count + 1 }
 }
 
 fn median_height(blocks: &[Block]) -> f64 {

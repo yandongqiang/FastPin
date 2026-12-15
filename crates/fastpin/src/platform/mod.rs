@@ -4,19 +4,18 @@ mod tray;
 pub(crate) mod tray_menu;
 
 pub use hook::{
-    action_from_wparam, action_wparam, apply_bindings, hook_target, install_ll_hook,
-    register_emergency_quit, register_fallback_hotkeys, set_hook_target, start_recording,
-    stop_recording, uninstall_ll_hook, unpack_hotkey, unregister_fallback_hotkeys,
-    EMERGENCY_QUIT_ID,
+    EMERGENCY_QUIT_ID, action_from_wparam, action_wparam, apply_bindings, hook_target,
+    install_ll_hook, register_emergency_quit, register_fallback_hotkeys, set_hook_target,
+    start_recording, stop_recording, uninstall_ll_hook, unpack_hotkey, unregister_fallback_hotkeys,
 };
 pub use instance::SingleInstance;
 pub use tray::{
-    add_tray_icon, handle_tray, load_app_icon, remove_tray_icon, taskbar_created_message,
-    TrayCommand,
+    TrayCommand, add_tray_icon, handle_tray, load_app_icon, remove_tray_icon,
+    taskbar_created_message,
 };
 
 use windows::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 
 pub fn set_dpi_aware() {

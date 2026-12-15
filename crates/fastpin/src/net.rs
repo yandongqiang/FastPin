@@ -220,12 +220,12 @@ pub(crate) fn progress_percent(received: u64, total: Option<u64>) -> Option<u32>
 /// 仅在服务端给出了 Content-Length 时校验完整性；分块传输（total 为 None）
 /// 不校验，避免误判。调用方据此把截断的安装包当失败处理并删除临时文件。
 fn ensure_complete(received: u64, total: Option<u64>) -> Result<()> {
-    if let Some(expected) = total {
-        if received != expected {
-            return Err(Error::new(format!(
-                "下载不完整：期望 {expected} 字节，实际 {received} 字节"
-            )));
-        }
+    if let Some(expected) = total
+        && received != expected
+    {
+        return Err(Error::new(format!(
+            "下载不完整：期望 {expected} 字节，实际 {received} 字节"
+        )));
     }
     Ok(())
 }
@@ -472,10 +472,12 @@ mod tests {
         assert!(msg.contains("90"), "{msg}");
 
         // 收到比声明的更多同样视为异常。
-        assert!(ensure_complete(110, Some(100))
-            .unwrap_err()
-            .to_string()
-            .contains("下载不完整"));
+        assert!(
+            ensure_complete(110, Some(100))
+                .unwrap_err()
+                .to_string()
+                .contains("下载不完整")
+        );
     }
 
     #[test]

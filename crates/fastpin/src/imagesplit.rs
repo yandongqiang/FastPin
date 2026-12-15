@@ -385,7 +385,7 @@ struct Apartment {
 
 impl Apartment {
     fn join() -> Self {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
         // SAFETY: FFI only; reserved pointer is None. The guard is a local in the
         // calling function, so init and the paired uninit happen on the same thread.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -858,30 +858,34 @@ mod tests {
 
     #[test]
     fn out_of_bounds_crops_are_rejected() {
-        assert!(crop_bgra_region(
-            &[0u8; 16],
-            2,
-            2,
-            Rect {
-                x: 1,
-                y: 1,
-                width: 2,
-                height: 2
-            }
-        )
-        .is_none());
-        assert!(crop_bgra_region(
-            &[0u8; 16],
-            2,
-            2,
-            Rect {
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 1
-            }
-        )
-        .is_none());
+        assert!(
+            crop_bgra_region(
+                &[0u8; 16],
+                2,
+                2,
+                Rect {
+                    x: 1,
+                    y: 1,
+                    width: 2,
+                    height: 2
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            crop_bgra_region(
+                &[0u8; 16],
+                2,
+                2,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 1
+                }
+            )
+            .is_none()
+        );
     }
 
     static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -970,9 +974,10 @@ mod tests {
         let b = create_staging_directory(&tmp.0).expect("second staging dir");
         assert_ne!(a, b);
         assert!(a.is_dir() && b.is_dir());
-        assert!(a
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with('.')));
+        assert!(
+            a.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+        );
     }
 
     #[test]

@@ -23,7 +23,7 @@ pub(super) struct LongCaptureState {
     status: String,
     /// Bumped per session so a stale poll task from a cancelled session
     /// cannot append into a new one.
-    gen: u64,
+    session_gen: u64,
     /// Device generation the session's GPU resources belong to. A reset makes
     /// every one of them stale, so the poll loop stops instead of spinning on
     /// failed WGC crops.
@@ -315,11 +315,7 @@ const INITIAL_LONG_AXIS: Axis = Axis::Vertical;
 /// clicked. `clicked` is that button's event; there is no other caller, which
 /// is what keeps `Axis::Horizontal` user-initiated.
 fn axis_after_bar_click(current: Axis, clicked: bool) -> Axis {
-    if clicked {
-        current.flipped()
-    } else {
-        current
-    }
+    if clicked { current.flipped() } else { current }
 }
 
 /// Whether the long-capture poll loop must keep running.
@@ -640,7 +636,7 @@ impl OverlayView {
         // 不是屏幕高 h —— 后者是常量，会让 trim 从一开始就钉在首屏。
         let initial_extent = stitcher.canvas_extent();
         self.long_seq = self.long_seq.wrapping_add(1);
-        let gen = self.long_seq;
+        let session_gen = self.long_seq;
         let gpu_generation = self
             .cap
             .as_ref()
@@ -650,7 +646,7 @@ impl OverlayView {
         // budget refusal can still be shown before the phase changes, then
         // handed to the worker, which owns it (and every later frame) for the
         // rest of the session.
-        let worker = match LongWorker::new(gen, axis, stitcher) {
+        let worker = match LongWorker::new(session_gen, axis, stitcher) {
             Ok(w) => w,
             Err(e) => {
                 self.show_panel(
@@ -673,7 +669,7 @@ impl OverlayView {
             h: result.h,
             axis,
             status: long_status_hint(axis),
-            gen,
+            session_gen,
             gpu_generation,
             maxed: false,
             live,
@@ -692,7 +688,7 @@ impl OverlayView {
             // 用增长维度初始化（横向为长边宽），不是常量屏幕高。
             trim: crate::longtrim::TrimRange::full(initial_extent.max(1) as u32),
             trim_drag: None,
-            gate: ResultGate::new(gen),
+            gate: ResultGate::new(session_gen),
             worker,
             // Filled in just below by `focus_window_under`; auto-scroll cannot
             // post anything until that window is known.
@@ -747,7 +743,7 @@ impl OverlayView {
                 }
             }
         }
-        self.spawn_long_poll(gen, cx);
+        self.spawn_long_poll(session_gen, cx);
         cx.notify();
     }
 
@@ -796,7 +792,7 @@ impl OverlayView {
         })
     }
 
-    fn spawn_long_poll(&self, gen: u64, cx: &mut Context<Self>) {
+    fn spawn_long_poll(&self, session_gen: u64, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
                 // Adaptive cadence: the interval follows the slower of the
@@ -812,7 +808,7 @@ impl OverlayView {
                     })
                     .unwrap_or(LONG_POLL);
                 cx.background_executor().timer(interval).await;
-                match this.update(cx, |this, cx| this.long_tick(gen, cx)) {
+                match this.update(cx, |this, cx| this.long_tick(session_gen, cx)) {
                     Ok(true) => {}
                     // View gone, session over, or the cap stopped the polling.
                     _ => break,
@@ -830,7 +826,7 @@ impl OverlayView {
     /// context is single-threaded, so the staging `Map` cannot move), then
     /// applies the verdict of the previous frame. All of normalize, gray, SAD,
     /// stitch and the diag write happen on the worker (P1-01).
-    fn long_tick(&mut self, gen: u64, cx: &mut Context<Self>) -> bool {
+    fn long_tick(&mut self, session_gen: u64, cx: &mut Context<Self>) -> bool {
         let started = Instant::now();
         // A device reset invalidates the live WGC session and the capture
         // generation. Stop the session with a visible reason instead of
@@ -850,7 +846,7 @@ impl OverlayView {
             return false;
         };
         if !should_keep_polling(
-            state.gen == gen,
+            state.session_gen == session_gen,
             state.maxed,
             self.phase == Phase::LongCapturing,
         ) {
@@ -893,32 +889,33 @@ impl OverlayView {
         // cannot move under the band being rendered; the pause only becomes
         // real once no job is in flight, which is exactly the state this tick
         // waits for before it submits anything.
-        if state.hover.paused() && !state.hover.want_pause() {
-            if let Some(request) = state.hover.next_request() {
-                let (epoch, revision) = (state.hover.epoch(), state.hover.content_revision());
-                let job = crate::longworker::RegionJob {
-                    generation: gen,
-                    top: request.top,
-                    bottom: request.bottom,
-                    target_width: HOVER_PREVIEW_WIDTH,
-                };
-                match state.worker.render_region(job, HOVER_PREVIEW_WAIT) {
-                    Some((pixels, w, h)) => {
-                        if state.hover.accept(request, epoch, revision, true) {
-                            let rows = (request.top, request.bottom);
-                            state.hover_rows = Some(rows);
-                            state.hover_image =
-                                render_image(&Arc::new(pixels), w, h).map(|img| (img, w, h));
-                        }
-                    }
-                    None => {
-                        state.hover.accept(request, epoch, revision, false);
-                        state.hover_image = None;
-                        state.hover_rows = None;
+        if state.hover.paused()
+            && !state.hover.want_pause()
+            && let Some(request) = state.hover.next_request()
+        {
+            let (epoch, revision) = (state.hover.epoch(), state.hover.content_revision());
+            let job = crate::longworker::RegionJob {
+                generation: session_gen,
+                top: request.top,
+                bottom: request.bottom,
+                target_width: HOVER_PREVIEW_WIDTH,
+            };
+            match state.worker.render_region(job, HOVER_PREVIEW_WAIT) {
+                Some((pixels, w, h)) => {
+                    if state.hover.accept(request, epoch, revision, true) {
+                        let rows = (request.top, request.bottom);
+                        state.hover_rows = Some(rows);
+                        state.hover_image =
+                            render_image(&Arc::new(pixels), w, h).map(|img| (img, w, h));
                     }
                 }
-                cx.notify();
+                None => {
+                    state.hover.accept(request, epoch, revision, false);
+                    state.hover_image = None;
+                    state.hover_rows = None;
+                }
             }
+            cx.notify();
         }
         let Some(state) = self.long.as_mut() else {
             return false;
@@ -1019,7 +1016,7 @@ impl OverlayView {
         // one cut the rate again instead of compounding on a stale counter.
         state.cadence.clear_pressure();
         let job = Job {
-            generation: gen,
+            generation: session_gen,
             epoch,
             seq,
             axis,
@@ -1183,17 +1180,16 @@ impl OverlayView {
                 // `reset` also drives the trim update below, so read it before
                 // the band is moved into the blit.
                 let preview_reset = frame.preview.as_ref().is_some_and(|band| band.reset);
-                if let Some(band) = frame.preview {
-                    if let Some((buf, w, h)) = apply_preview_band(
+                if let Some(band) = frame.preview
+                    && let Some((buf, w, h)) = apply_preview_band(
                         &mut state.preview_buf,
                         &mut state.preview_buf_w,
                         &mut state.preview_buf_h,
                         &band,
-                    ) {
-                        if let Some(image) = render_image(&buf, w, h) {
-                            state.preview = Some((image, w, h));
-                        }
-                    }
+                    )
+                    && let Some(image) = render_image(&buf, w, h)
+                {
+                    state.preview = Some((image, w, h));
                 }
                 // New rows confirm that scrolling works, whether they came
                 // from auto-scroll or from the user's own wheel. 横向传入的是
@@ -1313,8 +1309,8 @@ impl OverlayView {
             .and_then(|s| s.live.as_ref())
             .map(|live| live.generation);
         if live_generation == Some(current) {
-            if let Some(live) = self.long.as_ref().and_then(|s| s.live.as_ref()) {
-                if let Ok(Some((px, pw, ph, _))) = crate::app::capture_region_live(
+            if let Some(live) = self.long.as_ref().and_then(|s| s.live.as_ref())
+                && let Ok(Some((px, pw, ph, _))) = crate::app::capture_region_live(
                     cx,
                     &live.session,
                     &live.gpu,
@@ -1325,11 +1321,11 @@ impl OverlayView {
                     ay,
                     w,
                     h,
-                ) {
-                    if pw == w && ph == h {
-                        return Some((px, current));
-                    }
-                }
+                )
+                && pw == w
+                && ph == h
+            {
+                return Some((px, current));
             }
         } else if live_generation.is_some() {
             // 设备已换代：旧 WGC 会话属于旧 generation，必须丢掉，否则下一
@@ -1393,7 +1389,7 @@ impl OverlayView {
             // hands the worker a new baseline, so the two axes can never mix
             // their pixel rows.
             let epoch = state.gate.epoch().wrapping_add(1);
-            let generation = state.gen;
+            let generation = state.session_gen;
             state.worker.rebaseline(Rebase {
                 generation,
                 epoch,

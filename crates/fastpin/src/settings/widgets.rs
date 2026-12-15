@@ -7,7 +7,7 @@
 //! caller, so the view keeps `cx.listener` and these stay view-agnostic.
 
 use gpui::{
-    div, prelude::*, px, svg, CursorStyle, Div, ElementId, FontWeight, Hsla, SharedString, Stateful,
+    CursorStyle, Div, ElementId, FontWeight, Hsla, SharedString, Stateful, div, prelude::*, px, svg,
 };
 
 /// Height of a one-line row. Two-line rows grow with their description.

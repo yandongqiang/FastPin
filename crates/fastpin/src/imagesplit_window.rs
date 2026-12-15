@@ -8,19 +8,19 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{
-    actions, div, img, prelude::*, px, size, App, Bounds, Context, CursorStyle, FocusHandle,
-    Focusable, FontWeight, ImageSource, KeyBinding, MouseButton, Render, RenderImage, SharedString,
-    Window, WindowBounds, WindowHandle, WindowOptions,
+    App, Bounds, Context, CursorStyle, FocusHandle, Focusable, FontWeight, ImageSource, KeyBinding,
+    MouseButton, Render, RenderImage, SharedString, Window, WindowBounds, WindowHandle,
+    WindowOptions, actions, div, img, prelude::*, px, size,
 };
 
 use crate::config::ImageFormat;
 use crate::imagesplit::{
-    calculate_layout, export_split_images, SplitDirection, SplitExportResult, SplitLayout,
-    SplitSettings, SplitType, SplitUnit,
+    SplitDirection, SplitExportResult, SplitLayout, SplitSettings, SplitType, SplitUnit,
+    calculate_layout, export_split_images,
 };
 use crate::overlay::theme;
 
@@ -343,10 +343,10 @@ impl SplitWindowView {
     }
 
     fn on_open_folder(&mut self, _cx: &mut Context<Self>) {
-        if let Some(result) = &self.export_result {
-            if result.succeeded() {
-                let _ = crate::settings::system::open_folder(&result.directory);
-            }
+        if let Some(result) = &self.export_result
+            && result.succeeded()
+        {
+            let _ = crate::settings::system::open_folder(&result.directory);
         }
     }
 

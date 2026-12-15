@@ -387,43 +387,53 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), vec![7u8; 5000]);
         // 截断一字节 → 报错且不留 .part
         fs::write(&prefix, &zip[..end - 1]).unwrap();
-        assert!(stream_entry(&prefix, target, &dest)
-            .unwrap_err()
-            .contains("截断"));
+        assert!(
+            stream_entry(&prefix, target, &dest)
+                .unwrap_err()
+                .contains("截断")
+        );
         assert!(!super::super::download::part_path(&dest).exists());
         // SHA 不符
         let bad = StreamTarget {
             sha256: &sha_hex(b"x"),
             ..target
         };
-        assert!(stream_entry(&full, bad, &dest)
-            .unwrap_err()
-            .contains("SHA-256"));
+        assert!(
+            stream_entry(&full, bad, &dest)
+                .unwrap_err()
+                .contains("SHA-256")
+        );
         // 上限
         let small = StreamTarget {
             max_size: 100,
             ..target
         };
-        assert!(stream_entry(&full, small, &dest)
-            .unwrap_err()
-            .contains("过大"));
+        assert!(
+            stream_entry(&full, small, &dest)
+                .unwrap_err()
+                .contains("过大")
+        );
         // 找不到
         let none = StreamTarget {
             entry: "c.exe",
             ..target
         };
-        assert!(stream_entry(&full, none, &dest)
-            .unwrap_err()
-            .contains("找不到"));
+        assert!(
+            stream_entry(&full, none, &dest)
+                .unwrap_err()
+                .contains("找不到")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn missing_or_corrupt_entries_fail() {
         let zip = sample();
-        assert!(extract_named(&zip, &["c.exe"])
-            .unwrap_err()
-            .contains("缺少 c.exe"));
+        assert!(
+            extract_named(&zip, &["c.exe"])
+                .unwrap_err()
+                .contains("缺少 c.exe")
+        );
         let mut bad = zip.clone();
         // 改坏 a.txt 的内容（本地头 30 + 5 字节文件名之后）。
         bad[35] ^= 0xFF;

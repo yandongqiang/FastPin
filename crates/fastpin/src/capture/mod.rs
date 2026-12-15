@@ -5,12 +5,13 @@ mod wgc;
 
 use std::time::Instant;
 
-pub use d3d::{drop_gpu_resources, Gpu, GpuShaders, RestoreGpu};
+pub use d3d::{Gpu, GpuShaders, RestoreGpu, drop_gpu_resources};
 pub use monitors::{
-    dxgi_allowed, enumerate_monitors, foreground_covers_monitor, monitor_from_foreground,
-    query_d3d_fullscreen_notification, query_monitor_exclusive, virtual_desktop, MonitorInfo,
+    MonitorInfo, dxgi_allowed, enumerate_monitors, foreground_covers_monitor,
+    monitor_from_foreground, query_d3d_fullscreen_notification, query_monitor_exclusive,
+    virtual_desktop,
 };
-pub use wgc::{start_live, WgcLive};
+pub use wgc::{WgcLive, start_live};
 
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -18,7 +19,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 
 use crate::error::{Error, Result};
-use crate::exclusive::{is_exclusive_fullscreen, ExclusiveHints};
+use crate::exclusive::{ExclusiveHints, is_exclusive_fullscreen};
 use crate::hdr::REFERENCE_WHITE_NITS;
 use crate::perf::PerfSession;
 

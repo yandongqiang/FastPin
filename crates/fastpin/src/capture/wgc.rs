@@ -1,7 +1,6 @@
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use windows::core::{IInspectable, Interface};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -14,12 +13,13 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::core::{IInspectable, Interface};
 
 use crate::error::{Error, Result};
 
-use super::d3d::{texture_desc, Gpu, RestoreGpu, TextureSlot};
-use super::monitors::MonitorInfo;
 use super::FRAME_WAIT;
+use super::d3d::{Gpu, RestoreGpu, TextureSlot, texture_desc};
+use super::monitors::MonitorInfo;
 
 pub struct WgcFrame {
     pub texture: ID3D11Texture2D,
@@ -200,10 +200,10 @@ pub fn start_live(
     let latest_handler = latest.clone();
     let token = pool.FrameArrived(
         &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |pool, _| {
-            if let Some(pool) = pool.as_ref() {
-                if let Ok(frame) = pool.TryGetNextFrame() {
-                    *latest_handler.lock().unwrap_or_else(|p| p.into_inner()) = Some(frame);
-                }
+            if let Some(pool) = pool.as_ref()
+                && let Ok(frame) = pool.TryGetNextFrame()
+            {
+                *latest_handler.lock().unwrap_or_else(|p| p.into_inner()) = Some(frame);
             }
             Ok(())
         }),
@@ -327,10 +327,10 @@ fn start_item(
     let (tx, rx) = mpsc::channel::<Direct3D11CaptureFrame>();
     let token = pool.FrameArrived(
         &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |pool, _| {
-            if let Some(pool) = pool.as_ref() {
-                if let Ok(frame) = pool.TryGetNextFrame() {
-                    let _ = tx.send(frame);
-                }
+            if let Some(pool) = pool.as_ref()
+                && let Ok(frame) = pool.TryGetNextFrame()
+            {
+                let _ = tx.send(frame);
             }
             Ok(())
         }),

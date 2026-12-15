@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use image::RgbImage;
 use oar_ocr::domain::tasks::TextDetectionConfig;
-use oar_ocr::oarocr::{OAROCRBuilder, OAROCR};
+use oar_ocr::oarocr::{OAROCR, OAROCRBuilder};
 
 use crate::error::{Error, Result};
 use reading_order::Block;

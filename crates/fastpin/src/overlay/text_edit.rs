@@ -164,11 +164,7 @@ pub fn line_edge(spans: &[(usize, usize)], caret: usize, end: bool) -> usize {
         return caret;
     }
     let (line, _) = caret_line_col(spans, caret);
-    if end {
-        spans[line].1
-    } else {
-        spans[line].0
-    }
+    if end { spans[line].1 } else { spans[line].0 }
 }
 
 /// 选区 `sel`（缓冲区字节区间，已按前后排好）落在视觉行 `span` 上的部分，

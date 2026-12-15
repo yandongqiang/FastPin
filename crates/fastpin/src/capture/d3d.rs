@@ -2,20 +2,20 @@
 
 use std::sync::{Arc, Mutex};
 
-use windows::core::{Interface, PCSTR};
-use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
+use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
-    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
-    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SAMPLER_DESC,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SAMPLER_DESC,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11Device,
+    ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIFactory1};
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
+use windows::core::{Interface, PCSTR};
 
 use crate::error::{Error, Result};
 
@@ -96,10 +96,10 @@ pub struct GpuShaders {
 impl GpuShaders {
     pub fn get_or_compile(generation: u64, device: &ID3D11Device) -> Result<Self> {
         let mut slot = GPU_SHADERS.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(existing) = slot.as_ref() {
-            if existing.generation == generation {
-                return Ok(existing.clone());
-            }
+        if let Some(existing) = slot.as_ref()
+            && existing.generation == generation
+        {
+            return Ok(existing.clone());
         }
         let compiled = Self::compile(generation, device)?;
         *slot = Some(compiled.clone());
@@ -370,10 +370,10 @@ impl Gpu {
         format: DXGI_FORMAT,
     ) -> Result<ID3D11Texture2D> {
         let device = self.device.as_raw() as usize;
-        if let Some((tex, sw, sh, sf, sd)) = &slot.tex {
-            if (*sw, *sh, *sf, *sd) == (w, h, format, device) {
-                return Ok(tex.clone());
-            }
+        if let Some((tex, sw, sh, sf, sd)) = &slot.tex
+            && (*sw, *sh, *sf, *sd) == (w, h, format, device)
+        {
+            return Ok(tex.clone());
         }
         slot.tex = None;
         let tex = match create_texture(
@@ -508,7 +508,7 @@ impl Gpu {
                     D3D11_BLEND_DESC, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO,
                     D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_ALWAYS,
                     D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
-                    D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_STENCIL_DESC,
+                    D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC,
                     D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_STENCIL_OP_KEEP,
                 };
                 let mut bd = D3D11_BLEND_DESC::default();
@@ -563,7 +563,7 @@ impl Gpu {
                 };
                 {
                     use windows::Win32::Graphics::Direct3D11::{
-                        D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
+                        D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
                     };
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                     ctx.Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
@@ -1091,8 +1091,8 @@ mod golden {
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
-        D3D11_SUBRESOURCE_DATA,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
+        D3D11CreateDevice,
     };
     use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
 

@@ -1,20 +1,20 @@
-use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 
 use arc_swap::ArcSwapOption;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
-    MOD_NOREPEAT, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey,
+    UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
+    CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
     WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::hotkey::{
-    decide, hotkey_from_mask, is_modifier_vk, key_event_from_mask, modifier_mask, vk_name, Hotkey,
-    HotkeyAction, HotkeyBindings, KeyEvent, VK_SNAPSHOT,
+    Hotkey, HotkeyAction, HotkeyBindings, KeyEvent, VK_SNAPSHOT, decide, hotkey_from_mask,
+    is_modifier_vk, key_event_from_mask, modifier_mask, vk_name,
 };
 use crate::platform::{WM_FASTPIN_HOTKEY, WM_FASTPIN_HOTKEY_RECORDED};
 
@@ -265,55 +265,58 @@ pub fn uninstall_ll_hook() {
 /// WH_KEYBOARD_LL callback, called only by the OS on the installing thread. For
 /// `code >= 0` (HC_ACTION) `lparam` points to a KBDLLHOOKSTRUCT valid for this call.
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && lparam.0 != 0 {
-        let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        let msg = wparam.0 as u32;
-        let key_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-        let key_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-        if key_up || key_down {
-            let vk = info.vkCode as u16;
-            // PrtSc 的抬键可能发生在修饰键松开之后；keydown 时锁存修饰键，
-            // keyup 用锁存值判定并清零，避免组合失效、系统截图工具弹出。
-            let ev = if vk == VK_SNAPSHOT && key_up {
-                key_event_from_mask(vk, PRTSC_MODS.swap(0, Ordering::SeqCst), true)
-            } else {
-                let ctrl = down(VK_CONTROL.0);
-                let alt = down(VK_MENU.0);
-                let shift = down(VK_SHIFT.0);
-                let win = down(VK_LWIN.0) || down(VK_RWIN.0);
-                if vk == VK_SNAPSHOT && key_down {
-                    PRTSC_MODS.store(modifier_mask(ctrl, alt, shift, win), Ordering::SeqCst);
-                }
-                KeyEvent {
-                    vk,
-                    ctrl,
-                    alt,
-                    shift,
-                    win,
-                    key_up,
-                }
-            };
-            // load_full() hands this callback an immutable Arc: no mutex, no
-            // priority-inversion risk while the UI thread rebinds a hotkey.
-            if let Some(bindings) = BINDINGS.load_full() {
-                let d = decide(&bindings, ev);
-                if d.swallow {
-                    if let Some(action) = d.action {
-                        let hwnd = HWND(TARGET.load(Ordering::SeqCst) as *mut _);
-                        let _ = PostMessageW(
-                            Some(hwnd),
-                            WM_FASTPIN_HOTKEY,
-                            WPARAM(action_wparam(action)),
-                            LPARAM(0),
-                        );
+    // SAFETY: caller contract documented above; the OS supplies a valid
+    // KBDLLHOOKSTRUCT for lparam on HC_ACTION, valid for this call only.
+    unsafe {
+        if code >= 0 && lparam.0 != 0 {
+            let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            let msg = wparam.0 as u32;
+            let key_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            let key_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            if key_up || key_down {
+                let vk = info.vkCode as u16;
+                // PrtSc 的抬键可能发生在修饰键松开之后；keydown 时锁存修饰键，
+                // keyup 用锁存值判定并清零，避免组合失效、系统截图工具弹出。
+                let ev = if vk == VK_SNAPSHOT && key_up {
+                    key_event_from_mask(vk, PRTSC_MODS.swap(0, Ordering::SeqCst), true)
+                } else {
+                    let ctrl = down(VK_CONTROL.0);
+                    let alt = down(VK_MENU.0);
+                    let shift = down(VK_SHIFT.0);
+                    let win = down(VK_LWIN.0) || down(VK_RWIN.0);
+                    if vk == VK_SNAPSHOT && key_down {
+                        PRTSC_MODS.store(modifier_mask(ctrl, alt, shift, win), Ordering::SeqCst);
                     }
-                    return LRESULT(1);
+                    KeyEvent {
+                        vk,
+                        ctrl,
+                        alt,
+                        shift,
+                        win,
+                        key_up,
+                    }
+                };
+                // load_full() hands this callback an immutable Arc: no mutex, no
+                // priority-inversion risk while the UI thread rebinds a hotkey.
+                if let Some(bindings) = BINDINGS.load_full() {
+                    let d = decide(&bindings, ev);
+                    if d.swallow {
+                        if let Some(action) = d.action {
+                            let hwnd = HWND(TARGET.load(Ordering::SeqCst) as *mut _);
+                            let _ = PostMessageW(
+                                Some(hwnd),
+                                WM_FASTPIN_HOTKEY,
+                                WPARAM(action_wparam(action)),
+                                LPARAM(0),
+                            );
+                        }
+                        return LRESULT(1);
+                    }
                 }
             }
         }
+        CallNextHookEx(None, code, wparam, lparam)
     }
-    // SAFETY: forwards the unmodified OS-supplied args to the next hook (hhk is ignored).
-    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 fn down(vk: u16) -> bool {

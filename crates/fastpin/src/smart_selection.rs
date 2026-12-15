@@ -162,12 +162,14 @@ mod tests {
     fn disabled_mode_yields_no_candidates() {
         let raw = vec![candidate(10.0, 10.0, 100.0, 100.0, 0)];
         assert!(candidates_for(SmartSelectionMode::Disabled, raw, DESKTOP, 4.0).is_empty());
-        assert!(preview_rect(
-            SmartSelectionMode::Disabled,
-            &[],
-            Point { x: 50.0, y: 50.0 }
-        )
-        .is_none());
+        assert!(
+            preview_rect(
+                SmartSelectionMode::Disabled,
+                &[],
+                Point { x: 50.0, y: 50.0 }
+            )
+            .is_none()
+        );
     }
 
     #[test]

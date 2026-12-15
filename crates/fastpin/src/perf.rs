@@ -1,8 +1,8 @@
-use std::fs::{create_dir_all, OpenOptions};
+use std::fs::{OpenOptions, create_dir_all};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::OnceLock;
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
 use crate::error::Result;
@@ -373,10 +373,10 @@ fn rotate_target(handle: &mut Option<BufWriter<std::fs::File>>, path: &Path) {
     if log_exceeds(path, LOG_ROTATE_BYTES) {
         // take() 会 drop BufWriter，未 flush 的缓冲会被静默丢弃。先显式 flush，
         // 失败则放弃本轮轮转，避免丢掉最多一批日志。
-        if let Some(f) = handle.as_mut() {
-            if f.flush().is_err() {
-                return;
-            }
+        if let Some(f) = handle.as_mut()
+            && f.flush().is_err()
+        {
+            return;
         }
         let _ = handle.take();
         rotate_file(path);
@@ -480,10 +480,10 @@ fn writer_loop(rx: Receiver<LogMsg>) {
     }
     let diag = diag_paths();
     // exe 旁目录通常已存在，尽力创建即可，不作为退出条件。
-    if let Some(p) = &diag.exe_side {
-        if let Some(parent) = p.parent() {
-            let _ = create_dir_all(parent);
-        }
+    if let Some(p) = &diag.exe_side
+        && let Some(parent) = p.parent()
+    {
+        let _ = create_dir_all(parent);
     }
 
     let app_path = dir.join("app.log");
@@ -547,10 +547,8 @@ fn writer_loop(rx: Receiver<LogMsg>) {
         if need_crash {
             rotate_target(&mut crash_f, &crash_path);
         }
-        if need_diag {
-            if let Some(p) = &diag_path {
-                rotate_target(&mut diag_f, p);
-            }
+        if need_diag && let Some(p) = &diag_path {
+            rotate_target(&mut diag_f, p);
         }
 
         for (target, line) in batch {

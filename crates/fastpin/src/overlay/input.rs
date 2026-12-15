@@ -176,12 +176,12 @@ impl OverlayView {
         }
         let scale = window.scale_factor();
         self.mouse = Self::pointer_to_capture(event.position, scale);
-        if self.phase == Phase::Active {
-            if let Some(id) = self.hit_toolbar_item(self.mouse, scale) {
-                crate::perf::log_diag(&format!("root mouse_down: toolbar hit id={id}"));
-                self.handle_toolbar(id, window, cx);
-                return;
-            }
+        if self.phase == Phase::Active
+            && let Some(id) = self.hit_toolbar_item(self.mouse, scale)
+        {
+            crate::perf::log_diag(&format!("root mouse_down: toolbar hit id={id}"));
+            self.handle_toolbar(id, window, cx);
+            return;
         }
         // 画布上的左键按下意味着选区可能被重画、移动或继续标注：先让在途的
         // OCR / 翻译结果过期，避免旧结果在新选区的面板里显示或被复制。
@@ -346,11 +346,11 @@ impl OverlayView {
         // A trim drag outranks the canvas tools: it owns the pointer from press
         // to release, even after it leaves the thumbnail. Recomputing from the
         // press-time range keeps the pointer delta authoritative.
-        if let Some(state) = self.long.as_mut() {
-            if state.drag_trim(event.position) {
-                cx.notify();
-                return;
-            }
+        if let Some(state) = self.long.as_mut()
+            && state.drag_trim(event.position)
+        {
+            cx.notify();
+            return;
         }
         self.mouse = Self::pointer_to_capture(event.position, window.scale_factor());
         self.on_move(window);
@@ -368,13 +368,12 @@ impl OverlayView {
         }
         // Ending a trim drag: release the pointer before anything else looks at
         // it, so the click that ends a drag is not also read as a canvas click.
-        if event.button == MouseButton::Left {
-            if let Some(state) = self.long.as_mut() {
-                if state.end_trim_drag() {
-                    cx.notify();
-                    return;
-                }
-            }
+        if event.button == MouseButton::Left
+            && let Some(state) = self.long.as_mut()
+            && state.end_trim_drag()
+        {
+            cx.notify();
+            return;
         }
         if event.button == MouseButton::Right {
             // 按下已经丢弃了文字草稿：这次松开到此为止，不再取消截图。

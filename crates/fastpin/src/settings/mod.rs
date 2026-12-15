@@ -29,13 +29,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    canvas, deferred, div, img, prelude::*, px, size, App, AsyncApp, Bounds, Context, CursorStyle,
-    Entity, Focusable, FontWeight, ImageSource, MouseButton, RenderImage, SharedString,
-    Subscription, Window, WindowBounds, WindowHandle, WindowOptions,
+    App, AsyncApp, Bounds, Context, CursorStyle, Entity, Focusable, FontWeight, ImageSource,
+    MouseButton, RenderImage, SharedString, Subscription, Window, WindowBounds, WindowHandle,
+    WindowOptions, canvas, deferred, div, img, prelude::*, px, size,
 };
 
 use crate::config::{CloudApi, RecognitionProvider, Settings};
@@ -49,7 +49,7 @@ use general::{DataState, LANGUAGES};
 use history::HistoryState;
 use hotkeys::HotkeyState;
 use model::{Page, RowMeta};
-use output::{parse_u32_clamped, rgba_hex, OutputState};
+use output::{OutputState, parse_u32_clamped, rgba_hex};
 use pin_page::PinPageState;
 use record::RecordState;
 use screenshot::ScreenshotState;

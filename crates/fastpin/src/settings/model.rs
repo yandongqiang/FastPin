@@ -1486,9 +1486,11 @@ mod tests {
         assert!(by_title.iter().any(|r| r.title == "水印文字"));
         // "OpenAI" only appears in the description of 接口地址.
         let by_desc = search("openai");
-        assert!(by_desc
-            .iter()
-            .any(|r| r.page == Page::Translate && r.title == "接口地址"));
+        assert!(
+            by_desc
+                .iter()
+                .any(|r| r.page == Page::Translate && r.title == "接口地址")
+        );
         // Latin matching is case-insensitive.
         assert_eq!(search("OPENAI").len(), by_desc.len());
     }
@@ -1497,9 +1499,10 @@ mod tests {
     #[test]
     fn appearance_row_search_and_reset_use_the_new_wording() {
         let hits = search("gpui-kit 内置主题");
-        assert!(hits
-            .iter()
-            .any(|r| r.page == Page::Appearance && r.title == "外观模式"));
+        assert!(
+            hits.iter()
+                .any(|r| r.page == Page::Appearance && r.title == "外观模式")
+        );
 
         let mut s = all_non_default();
         assert_eq!(s.appearance, "Catppuccin Latte");

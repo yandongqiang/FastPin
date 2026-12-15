@@ -1,8 +1,8 @@
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Foundation::{GetLastError, SetLastError};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, WIN32_ERROR};
+use windows::Win32::Foundation::{GetLastError, SetLastError};
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
+use windows::core::PCWSTR;
 
 use crate::error::{Error, Result};
 

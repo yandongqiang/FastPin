@@ -15,14 +15,14 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    actions, canvas, div, img, prelude::*, px, size, App, AsyncApp, Bounds, Context, CursorStyle,
-    FocusHandle, Focusable, FontWeight, ImageSource, KeyBinding, MouseButton, Render, RenderImage,
-    SharedString, Window, WindowBounds, WindowHandle, WindowOptions,
+    App, AsyncApp, Bounds, Context, CursorStyle, FocusHandle, Focusable, FontWeight, ImageSource,
+    KeyBinding, MouseButton, Render, RenderImage, SharedString, Window, WindowBounds, WindowHandle,
+    WindowOptions, actions, canvas, div, img, prelude::*, px, size,
 };
 use image::GenericImageView;
 
@@ -537,22 +537,24 @@ impl HistoryWindowView {
     /// tick even when several captures landed in between; the loop exits on its
     /// own once the view is gone (`this.update` then fails).
     fn start_revision_poll(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx: &mut AsyncApp| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(400))
-                .await;
-            let keep_polling = this
-                .update(cx, |this, cx| {
-                    let revision = crate::history::history_revision();
-                    if revision != this.revision_seen {
-                        this.revision_seen = revision;
-                        this.reload(cx);
-                    }
-                    true
-                })
-                .unwrap_or(false);
-            if !keep_polling {
-                break;
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                let keep_polling = this
+                    .update(cx, |this, cx| {
+                        let revision = crate::history::history_revision();
+                        if revision != this.revision_seen {
+                            this.revision_seen = revision;
+                            this.reload(cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_polling {
+                    break;
+                }
             }
         })
         .detach();
@@ -655,7 +657,7 @@ impl HistoryWindowView {
                     match rx.try_recv() {
                         Ok(status) => break status,
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            break "复制失败：后台任务中断".to_string()
+                            break "复制失败：后台任务中断".to_string();
                         }
                         Err(std::sync::mpsc::TryRecvError::Empty) => {
                             cx.background_executor()
@@ -713,7 +715,7 @@ impl HistoryWindowView {
                 match rx.try_recv() {
                     Ok(status) => break status,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        break "复制失败：后台任务中断".to_string()
+                        break "复制失败：后台任务中断".to_string();
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
                         cx.background_executor()
@@ -796,11 +798,11 @@ impl HistoryWindowView {
             Some(r) => self.store.image_path(r).parent().map(PathBuf::from),
             None => Some(self.store.root().to_path_buf()),
         };
-        if let Some(dir) = dir {
-            if let Err(e) = crate::settings::system::open_folder(&dir) {
-                self.status = format!("打开失败：{e}").into();
-                cx.notify();
-            }
+        if let Some(dir) = dir
+            && let Err(e) = crate::settings::system::open_folder(&dir)
+        {
+            self.status = format!("打开失败：{e}").into();
+            cx.notify();
         }
     }
 

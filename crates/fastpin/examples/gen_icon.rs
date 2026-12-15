@@ -19,7 +19,7 @@
 
 use std::path::PathBuf;
 
-use fastpin::brand_icon::{clear_edge_white, de_white_transparent, resize_icon, WHITE_THRESHOLD};
+use fastpin::brand_icon::{WHITE_THRESHOLD, clear_edge_white, de_white_transparent, resize_icon};
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 

@@ -11,10 +11,9 @@ use gpui::{App, Application, QuitMode};
 fn gpui_app() -> Application {
     gpui_kit::application().with_assets(crate::overlay::AppAssets)
 }
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
@@ -22,14 +21,16 @@ use windows::Win32::System::ProcessStatus::{
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    CS_HREDRAW, CS_VREDRAW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, WM_DESTROY,
-    WM_HOTKEY, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, MB_ICONERROR, MB_ICONINFORMATION,
+    MB_OK, MB_SETFOREGROUND, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    WM_DESTROY, WM_HOTKEY, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED,
 };
+use windows::core::PCWSTR;
 
 use crate::capture::{
-    capture_for_action, crop_sdr_bgra, drop_gpu_resources, prepare_capture, CapturedDesktop, Gpu,
-    GpuShaders, WgcLive,
+    CapturedDesktop, Gpu, GpuShaders, WgcLive, capture_for_action, crop_sdr_bgra,
+    drop_gpu_resources, prepare_capture,
 };
 use crate::codec::{set_clipboard_dib, write_image_file};
 use crate::error::{Error, Result};
@@ -37,15 +38,15 @@ use crate::gpui_bridge::drop_freeze_swapchain;
 use crate::hotkey::{HotkeyAction, HotkeyBindings};
 use crate::overlay::composite::apply_annotations;
 use crate::overlay::editor::Element;
-use crate::overlay::{show_overlay, OverlayResult};
-use crate::perf::{write_perf_summary, PerfSession};
+use crate::overlay::{OverlayResult, show_overlay};
+use crate::perf::{PerfSession, write_perf_summary};
 use crate::platform::{
+    EMERGENCY_QUIT_ID, SingleInstance, TrayCommand, WM_FASTPIN_HOTKEY, WM_FASTPIN_HOTKEY_RECORDED,
+    WM_FASTPIN_PIN_MENU, WM_FASTPIN_SETTINGS, WM_FASTPIN_TRAY_MENU, WM_TRAYICON,
     action_from_wparam, action_wparam, add_tray_icon, handle_tray, install_ll_hook, load_app_icon,
     register_emergency_quit, register_fallback_hotkeys, remove_tray_icon, set_dpi_aware,
     set_hook_target, taskbar_created_message, uninstall_ll_hook, unpack_hotkey,
-    unregister_fallback_hotkeys, SingleInstance, TrayCommand, EMERGENCY_QUIT_ID, WM_FASTPIN_HOTKEY,
-    WM_FASTPIN_HOTKEY_RECORDED, WM_FASTPIN_PIN_MENU, WM_FASTPIN_SETTINGS, WM_FASTPIN_TRAY_MENU,
-    WM_TRAYICON,
+    unregister_fallback_hotkeys,
 };
 
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -490,7 +491,11 @@ fn self_test() -> Result<()> {
 }
 
 fn bench_once() -> Result<()> {
-    std::env::set_var("FASTPIN_BENCH", "1");
+    // SAFETY: benchmark helpers run on the main thread before the app spawns
+    // any worker, so no other thread can observe the environment mutation.
+    unsafe {
+        std::env::set_var("FASTPIN_BENCH", "1");
+    }
     // SAFETY: CoInitializeEx on the main thread before GPUI starts; the reserved
     // argument is None. The result is ignored on purpose (S_FALSE is fine).
     unsafe {
@@ -548,7 +553,11 @@ fn bench_overlay_first(n: usize) -> Result<()> {
 }
 
 fn bench_overlay_warm(n: usize) -> Result<()> {
-    std::env::set_var("FASTPIN_BENCH", "1");
+    // SAFETY: benchmark helpers run on the main thread before the app spawns
+    // any worker, so no other thread can observe the environment mutation.
+    unsafe {
+        std::env::set_var("FASTPIN_BENCH", "1");
+    }
     // SAFETY: CoInitializeEx on the main thread before GPUI starts; the reserved
     // argument is None. The result is ignored on purpose (S_FALSE is fine).
     unsafe {
@@ -587,7 +596,11 @@ fn bench_overlay_warm(n: usize) -> Result<()> {
 }
 
 fn stress_overlay(n: usize) -> Result<()> {
-    std::env::set_var("FASTPIN_BENCH", "1");
+    // SAFETY: benchmark helpers run on the main thread before the app spawns
+    // any worker, so no other thread can observe the environment mutation.
+    unsafe {
+        std::env::set_var("FASTPIN_BENCH", "1");
+    }
     // SAFETY: CoInitializeEx on the main thread before GPUI starts; the reserved
     // argument is None. The result is ignored on purpose (S_FALSE is fine).
     unsafe {
@@ -870,22 +883,24 @@ fn boot_resident(
     // 拖出文件的宽限期时钟由 complete() 启动，真正删除靠这里的周期 sweep。
     // 复用 GPUI 后台执行器的定时器，不新增线程；任务随 app 退出而终止。
     // 退出时的账本清理在 run_tray 的收尾路径里调用 forget()。
-    cx.spawn(async move |cx| loop {
-        cx.background_executor()
-            .timer(Duration::from_secs(60))
-            .await;
-        // 三步走：锁内只摘快照、只按结果回填；阻塞的 remove_file / 删目录
-        // 放在锁外，避免慢盘或杀软扫描时卡住其它拖出的 reserve() / complete()。
-        let retention = crate::pin::drag_retention();
-        let targets = retention
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .expired_targets(Instant::now());
-        let results = crate::dragexport::Retention::finish_deletes(targets);
-        retention
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .apply_deletes(results);
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(60))
+                .await;
+            // 三步走：锁内只摘快照、只按结果回填；阻塞的 remove_file / 删目录
+            // 放在锁外，避免慢盘或杀软扫描时卡住其它拖出的 reserve() / complete()。
+            let retention = crate::pin::drag_retention();
+            let targets = retention
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .expired_targets(Instant::now());
+            let results = crate::dragexport::Retention::finish_deletes(targets);
+            retention
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .apply_deletes(results);
+        }
     })
     .detach();
     Ok(())
@@ -1056,109 +1071,113 @@ unsafe extern "system" fn hidden_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_FASTPIN_HOTKEY {
-        if let Some(action) = action_from_wparam(wparam.0) {
-            // 模态框弹着时按了截图热键：App 被外层借用，截不了图。直接丢弃
-            // 这次热键（不重投：重投会在模态循环里空转），也不弹错误框
-            // ——在别的模态框上再叠一个只会更乱。用户关掉对话框后再按即可。
-            if gpui_app_busy() {
-                crate::perf::log_app(&format!(
-                    "action {action:?} ignored: GPUI App busy (modal dialog open)"
-                ));
+    // SAFETY: the OS invokes this procedure on the thread that created the
+    // window; hwnd/msg are from its message queue and lparam is never dereferenced.
+    unsafe {
+        if msg == WM_FASTPIN_HOTKEY {
+            if let Some(action) = action_from_wparam(wparam.0) {
+                // 模态框弹着时按了截图热键：App 被外层借用，截不了图。直接丢弃
+                // 这次热键（不重投：重投会在模态循环里空转），也不弹错误框
+                // ——在别的模态框上再叠一个只会更乱。用户关掉对话框后再按即可。
+                if gpui_app_busy() {
+                    crate::perf::log_app(&format!(
+                        "action {action:?} ignored: GPUI App busy (modal dialog open)"
+                    ));
+                    return LRESULT(0);
+                }
+                if let Err(e) = dispatch_action(action) {
+                    crate::perf::log_app(&format!("action {action:?} failed: {e}"));
+                    // 全屏截图这类同步导出失败此前也只进日志，用户按了热键什么都没发生。
+                    report_error(&format!("截图失败：{e}"));
+                }
+            }
+            return LRESULT(0);
+        }
+        if msg == WM_HOTKEY {
+            if wparam.0 as i32 == EMERGENCY_QUIT_ID {
+                crate::perf::log_app("emergency quit hotkey pressed; exiting");
+                // 进程即将结束：显式冲刷后台日志队列，不能等 writer 自然退出。
+                crate::perf::flush_logs();
+                PostQuitMessage(0);
                 return LRESULT(0);
             }
-            if let Err(e) = dispatch_action(action) {
-                crate::perf::log_app(&format!("action {action:?} failed: {e}"));
-                // 全屏截图这类同步导出失败此前也只进日志，用户按了热键什么都没发生。
-                report_error(&format!("截图失败：{e}"));
+            // RegisterHotKey ids mirror action_wparam.
+            if let Some(action) = action_from_wparam(wparam.0) {
+                post_action(hwnd, action);
             }
+            return LRESULT(0);
         }
-        return LRESULT(0);
-    }
-    if msg == WM_HOTKEY {
-        if wparam.0 as i32 == EMERGENCY_QUIT_ID {
-            crate::perf::log_app("emergency quit hotkey pressed; exiting");
-            // 进程即将结束：显式冲刷后台日志队列，不能等 writer 自然退出。
-            crate::perf::flush_logs();
+        if msg == WM_FASTPIN_HOTKEY_RECORDED {
+            let hotkey = unpack_hotkey(wparam.0);
+            with_gpui_app(move |cx| crate::settings::on_hotkey_recorded(cx, hotkey));
+            return LRESULT(0);
+        }
+        if msg == WM_FASTPIN_SETTINGS {
+            with_gpui_app(crate::settings::open);
+            return LRESULT(0);
+        }
+        if msg == WM_FASTPIN_PIN_MENU {
+            let id = wparam.0 as u64;
+            if let Some(Some(items)) = with_gpui_app(|cx| crate::pin::menu_items(cx, id))
+                && let Some(cmd) = crate::pin::track_menu(hwnd, &items)
+            {
+                with_gpui_app(move |cx| crate::pin::run_menu_command(cx, id, cmd));
+            }
+            return LRESULT(0);
+        }
+        if msg == taskbar_created_message() {
+            if let Err(e) = add_tray_icon(hwnd) {
+                // 不能静默吞掉：没有托盘图标时同样需要紧急退出通路和可见提示。
+                degrade_without_tray(hwnd, &e.to_string());
+            }
+            return LRESULT(0);
+        }
+        // Tray menu runs in its own posted message, not inside WM_TRAYICON: the
+        // shell delivers WM_TRAYICON synchronously (SendMessage), so handling the
+        // popup's modal loop here would block explorer's own message pump and
+        // leave its "busy" hourglass cursor on screen for the whole menu.
+        if msg == WM_TRAYICON {
+            // shell 在我们的 WndProc 里同步等待，期间它把光标设成沙漏；先把箭头
+            // 强制回去，再转投消息立即返回。菜单循环每轮也会再强制一次。
+            crate::platform::tray_menu::reset_cursor_arrow();
+            let _ = PostMessageW(Some(hwnd), WM_FASTPIN_TRAY_MENU, WPARAM(0), lparam);
+            return LRESULT(0);
+        }
+        if msg == WM_FASTPIN_TRAY_MENU {
+            if let Some(cmd) = handle_tray(hwnd, lparam) {
+                match cmd {
+                    TrayCommand::Region => post_action(hwnd, HotkeyAction::Region),
+                    TrayCommand::Fullscreen => post_action(hwnd, HotkeyAction::Fullscreen),
+                    TrayCommand::CopyOnly => post_action(hwnd, HotkeyAction::CopyOnly),
+                    TrayCommand::Record => post_action(hwnd, HotkeyAction::Record),
+                    TrayCommand::UniversalPin => {
+                        if let Some(Err(e)) = with_gpui_app(crate::pin::create_universal_pin) {
+                            crate::perf::log_app(&format!("universal pin failed: {e}"));
+                        }
+                    }
+                    TrayCommand::CloseAllPins => {
+                        let _ = with_gpui_app(crate::pin::close_all);
+                    }
+                    // SAFETY: PostMessageW to our own window from its own proc; integers only.
+                    TrayCommand::Settings => {
+                        let _ = PostMessageW(Some(hwnd), WM_FASTPIN_SETTINGS, WPARAM(0), LPARAM(0));
+                    }
+                    TrayCommand::Exit => {
+                        remove_tray_icon(hwnd);
+                        // 与紧急退出一致：进程即将结束，显式冲刷后台日志队列。
+                        crate::perf::flush_logs();
+                        PostQuitMessage(0);
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        if msg == WM_DESTROY {
             PostQuitMessage(0);
             return LRESULT(0);
         }
-        // RegisterHotKey ids mirror action_wparam.
-        if let Some(action) = action_from_wparam(wparam.0) {
-            post_action(hwnd, action);
-        }
-        return LRESULT(0);
+        DefWindowProcW(hwnd, msg, wparam, lparam)
     }
-    if msg == WM_FASTPIN_HOTKEY_RECORDED {
-        let hotkey = unpack_hotkey(wparam.0);
-        with_gpui_app(move |cx| crate::settings::on_hotkey_recorded(cx, hotkey));
-        return LRESULT(0);
-    }
-    if msg == WM_FASTPIN_SETTINGS {
-        with_gpui_app(crate::settings::open);
-        return LRESULT(0);
-    }
-    if msg == WM_FASTPIN_PIN_MENU {
-        let id = wparam.0 as u64;
-        if let Some(Some(items)) = with_gpui_app(|cx| crate::pin::menu_items(cx, id)) {
-            if let Some(cmd) = crate::pin::track_menu(hwnd, &items) {
-                with_gpui_app(move |cx| crate::pin::run_menu_command(cx, id, cmd));
-            }
-        }
-        return LRESULT(0);
-    }
-    if msg == taskbar_created_message() {
-        if let Err(e) = add_tray_icon(hwnd) {
-            // 不能静默吞掉：没有托盘图标时同样需要紧急退出通路和可见提示。
-            degrade_without_tray(hwnd, &e.to_string());
-        }
-        return LRESULT(0);
-    }
-    // Tray menu runs in its own posted message, not inside WM_TRAYICON: the
-    // shell delivers WM_TRAYICON synchronously (SendMessage), so handling the
-    // popup's modal loop here would block explorer's own message pump and
-    // leave its "busy" hourglass cursor on screen for the whole menu.
-    if msg == WM_TRAYICON {
-        // shell 在我们的 WndProc 里同步等待，期间它把光标设成沙漏；先把箭头
-        // 强制回去，再转投消息立即返回。菜单循环每轮也会再强制一次。
-        crate::platform::tray_menu::reset_cursor_arrow();
-        let _ = PostMessageW(Some(hwnd), WM_FASTPIN_TRAY_MENU, WPARAM(0), lparam);
-        return LRESULT(0);
-    }
-    if msg == WM_FASTPIN_TRAY_MENU {
-        if let Some(cmd) = handle_tray(hwnd, lparam) {
-            match cmd {
-                TrayCommand::Region => post_action(hwnd, HotkeyAction::Region),
-                TrayCommand::Fullscreen => post_action(hwnd, HotkeyAction::Fullscreen),
-                TrayCommand::CopyOnly => post_action(hwnd, HotkeyAction::CopyOnly),
-                TrayCommand::Record => post_action(hwnd, HotkeyAction::Record),
-                TrayCommand::UniversalPin => {
-                    if let Some(Err(e)) = with_gpui_app(crate::pin::create_universal_pin) {
-                        crate::perf::log_app(&format!("universal pin failed: {e}"));
-                    }
-                }
-                TrayCommand::CloseAllPins => {
-                    let _ = with_gpui_app(crate::pin::close_all);
-                }
-                // SAFETY: PostMessageW to our own window from its own proc; integers only.
-                TrayCommand::Settings => unsafe {
-                    let _ = PostMessageW(Some(hwnd), WM_FASTPIN_SETTINGS, WPARAM(0), LPARAM(0));
-                },
-                TrayCommand::Exit => {
-                    remove_tray_icon(hwnd);
-                    // 与紧急退出一致：进程即将结束，显式冲刷后台日志队列。
-                    crate::perf::flush_logs();
-                    PostQuitMessage(0);
-                }
-            }
-        }
-        return LRESULT(0);
-    }
-    if msg == WM_DESTROY {
-        PostQuitMessage(0);
-        return LRESULT(0);
-    }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 fn dispatch_action(action: HotkeyAction) -> Result<()> {
@@ -1261,10 +1280,11 @@ pub(crate) fn complete_region_shot(
     cx: &mut App,
 ) {
     let bench = crate::overlay::bench_auto_hide_enabled();
-    if result.confirmed && !bench {
-        if let Some(cap) = cap {
-            export_annotated_region(cx, &cap, &result, source);
-        }
+    if result.confirmed
+        && !bench
+        && let Some(cap) = cap
+    {
+        export_annotated_region(cx, &cap, &result, source);
     }
     let mut sample = None;
     if let Some(perf) = perf {
@@ -1792,10 +1812,10 @@ mod tests {
         // 失败路径：临时文件被删除，目标不被创建。
         let temp3 = dir.join(format!("{IMAGE_TMP_PREFIX}{}-2.png", std::process::id()));
         let missing = dir.join("never-created.png");
-        assert!(write_image_atomically(&temp3, &missing, |_p| {
-            Err(Error::new("encode failed"))
-        })
-        .is_err());
+        assert!(
+            write_image_atomically(&temp3, &missing, |_p| { Err(Error::new("encode failed")) })
+                .is_err()
+        );
         assert!(!temp3.exists(), "失败后应删除临时文件");
         assert!(!missing.exists(), "失败后不应留下目标文件");
 

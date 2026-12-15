@@ -5,7 +5,7 @@
 //! 或切到本页时再把最新值同步回本页的快照与输入框，避免显示旧值。
 
 use super::*;
-use crate::config::{text_color_string, BubbleBodySetting, TextAlignSetting, TextFrameSetting};
+use crate::config::{BubbleBodySetting, TextAlignSetting, TextFrameSetting, text_color_string};
 
 /// 文字样式分组的输入框。
 pub(super) struct TextStyleState {

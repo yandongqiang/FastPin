@@ -8,9 +8,8 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
 
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
-use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
+use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
     GUID_ContainerFormatWebp, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA,
@@ -20,22 +19,23 @@ use windows::Win32::System::Com::StructuredStorage::{
     CreateStreamOnHGlobal, GetHGlobalFromStream, IPropertyBag2, PROPBAG2,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, IStream, CLSCTX_INPROC_SERVER, STATFLAG_NONAME, STATSTG,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, IStream, STATFLAG_NONAME, STATSTG,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
     SetClipboardData,
 };
 use windows::Win32::System::Memory::{
-    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT, PROPBAG2_TYPE_DATA};
 use windows::Win32::System::Variant::{VARIANT, VT_R4};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows::core::PCWSTR;
 
 use crate::config::ImageFormat;
 use crate::error::{Error, Result};
-use crate::image_budget::{BudgetError, BUDGET};
+use crate::image_budget::{BUDGET, BudgetError};
 
 /// Whether WIC can encode `format` on this machine.
 ///
@@ -82,21 +82,25 @@ pub fn format_available(format: ImageFormat) -> bool {
 /// No caller contract beyond the WIC FFI itself: it only creates and drops COM
 /// objects, and treats CO_E_NOTINITIALIZED as `None`. Could be a safe fn.
 unsafe fn probe_encoder(format: ImageFormat) -> Option<bool> {
-    let container = match format {
-        ImageFormat::Png => &GUID_ContainerFormatPng,
-        ImageFormat::Jpeg => &GUID_ContainerFormatJpeg,
-        ImageFormat::Webp => &GUID_ContainerFormatWebp,
-    };
-    match CoCreateInstance::<_, IWICImagingFactory>(
-        &CLSID_WICImagingFactory,
-        None,
-        CLSCTX_INPROC_SERVER,
-    ) {
-        Ok(factory) => Some(factory.CreateEncoder(container, ptr::null()).is_ok()),
-        // CO_E_NOTINITIALIZED (0x800401F0): the probe ran on a thread where
-        // COM has not been initialized, so the answer is not meaningful.
-        Err(e) if e.code().0 as u32 == 0x8004_01F0 => None,
-        Err(_) => Some(false),
+    // SAFETY: caller contract documented above; the WIC COM objects are created
+    // and dropped locally and CO_E_NOTINITIALIZED is handled.
+    unsafe {
+        let container = match format {
+            ImageFormat::Png => &GUID_ContainerFormatPng,
+            ImageFormat::Jpeg => &GUID_ContainerFormatJpeg,
+            ImageFormat::Webp => &GUID_ContainerFormatWebp,
+        };
+        match CoCreateInstance::<_, IWICImagingFactory>(
+            &CLSID_WICImagingFactory,
+            None,
+            CLSCTX_INPROC_SERVER,
+        ) {
+            Ok(factory) => Some(factory.CreateEncoder(container, ptr::null()).is_ok()),
+            // CO_E_NOTINITIALIZED (0x800401F0): the probe ran on a thread where
+            // COM has not been initialized, so the answer is not meaningful.
+            Err(e) if e.code().0 as u32 == 0x8004_01F0 => None,
+            Err(_) => Some(false),
+        }
     }
 }
 
@@ -303,29 +307,33 @@ fn wic_quality(quality: u32) -> f32 {
 /// `bag` must be the live option bag from `CreateNewFrame` (the reference type
 /// already guarantees that); `name`/`value` outlive the Write. Could be a safe fn.
 unsafe fn set_encoder_quality(bag: &IPropertyBag2, format: ImageFormat, quality: u8) -> Result<()> {
-    if !format.honours_quality() {
-        return Ok(());
+    // SAFETY: caller contract documented above; `bag` is the live option bag
+    // from CreateNewFrame and the property names/values outlive this Write.
+    unsafe {
+        if !format.honours_quality() {
+            return Ok(());
+        }
+        let name: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
+        let prop = PROPBAG2 {
+            dwType: PROPBAG2_TYPE_DATA.0 as u32,
+            vt: VT_R4,
+            cfType: 0,
+            dwHint: 0,
+            pstrName: windows::core::PWSTR(name.as_ptr() as *mut u16),
+            clsid: windows::core::GUID::zeroed(),
+        };
+        let mut value = VARIANT::default();
+        // WIC's ImageQuality is a 4-byte float, not the byte `quality` reads as
+        // elsewhere; VT_UI1 makes `IPropertyBag2::Write` fail with
+        // WINCODEC_ERR_BADIMAGE (0x88982F8E, "位图属性类型异常").
+        {
+            let inner = &mut *value.Anonymous.Anonymous;
+            inner.vt = VT_R4;
+            inner.Anonymous.fltVal = wic_quality(quality as u32);
+        }
+        bag.Write(1, &prop, &value)
+            .map_err(|e| Error::new(format!("WIC ImageQuality {quality}: {e}")))
     }
-    let name: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
-    let prop = PROPBAG2 {
-        dwType: PROPBAG2_TYPE_DATA.0 as u32,
-        vt: VT_R4,
-        cfType: 0,
-        dwHint: 0,
-        pstrName: windows::core::PWSTR(name.as_ptr() as *mut u16),
-        clsid: windows::core::GUID::zeroed(),
-    };
-    let mut value = VARIANT::default();
-    // WIC's ImageQuality is a 4-byte float, not the byte `quality` reads as
-    // elsewhere; VT_UI1 makes `IPropertyBag2::Write` fail with
-    // WINCODEC_ERR_BADIMAGE (0x88982F8E, "位图属性类型异常").
-    {
-        let inner = &mut *value.Anonymous.Anonymous;
-        inner.vt = VT_R4;
-        inner.Anonymous.fltVal = wic_quality(quality as u32);
-    }
-    bag.Write(1, &prop, &value)
-        .map_err(|e| Error::new(format!("WIC ImageQuality {quality}: {e}")))
 }
 
 /// Flattens BGRA to the packed 24bpp BGR the JPEG encoder wants. Alpha is
@@ -847,7 +855,7 @@ pub fn clipboard_bgra() -> Option<(Vec<u8>, u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
     const SIG: &[u8] = &[137, 80, 78, 71, 13, 10, 26, 10];
 

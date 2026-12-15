@@ -56,23 +56,25 @@ impl SettingsView {
             return;
         }
         self.record.poll = true;
-        cx.spawn(async move |this, cx: &mut AsyncApp| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(300))
-                .await;
-            let keep = this
-                .update(cx, |this, cx| {
-                    cx.notify();
-                    let keep =
-                        this.page == Page::Record && (ffmpeg::installing() || ffmpeg::probing());
-                    if !keep {
-                        this.record.poll = false;
-                    }
-                    keep
-                })
-                .unwrap_or(false);
-            if !keep {
-                break;
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(300))
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        cx.notify();
+                        let keep = this.page == Page::Record
+                            && (ffmpeg::installing() || ffmpeg::probing());
+                        if !keep {
+                            this.record.poll = false;
+                        }
+                        keep
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
             }
         })
         .detach();

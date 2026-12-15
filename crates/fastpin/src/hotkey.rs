@@ -1,8 +1,8 @@
 //! Hotkey matching used by the low-level hook. Tests call these functions
 //! without a message loop.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const VK_SNAPSHOT: u16 = 0x2C;
 pub const VK_A: u16 = 0x41;

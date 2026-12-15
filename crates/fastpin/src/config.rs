@@ -11,7 +11,7 @@ use std::sync::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
-    FOLDERID_Pictures, FOLDERID_Videos, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+    FOLDERID_Pictures, FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 
 use crate::error::{Error, Result};
@@ -351,10 +351,10 @@ impl Translation {
     /// 第一条，最后才回退到仍保留在内嵌字段里的旧配置。这样老用户升级后
     /// 不用重新填地址也能继续翻译。
     pub fn selected_api(&self) -> Option<&CloudApi> {
-        if !self.api_id.is_empty() {
-            if let Some(api) = self.apis.iter().find(|a| a.id == self.api_id) {
-                return Some(api);
-            }
+        if !self.api_id.is_empty()
+            && let Some(api) = self.apis.iter().find(|a| a.id == self.api_id)
+        {
+            return Some(api);
         }
         if let Some(first) = self.apis.first() {
             return Some(first);
@@ -2225,10 +2225,10 @@ fn cleanup_temp_files_in(dir: &Path) {
 /// 正常路径下 save 失败会自己删除，这里只兜底进程被强杀的情况；
 /// 任何失败都静默忽略，绝不影响启动。需要主会话在 app.rs 的启动 sweep 里接线调用。
 pub fn cleanup_stale_temp_files() {
-    if let Ok(p) = path() {
-        if let Some(parent) = p.parent() {
-            cleanup_temp_files_in(parent);
-        }
+    if let Ok(p) = path()
+        && let Some(parent) = p.parent()
+    {
+        cleanup_temp_files_in(parent);
     }
 }
 
@@ -2304,10 +2304,10 @@ fn quarantine_broken(path: &Path, text: Option<&str>) -> bool {
 
     // 读取与隔离之间文件可能被另一进程修好：内容变了就不要动它，
     // 更不能把一份有效配置搬走。读不到文本时无从比对，直接隔离以保住原文件。
-    if let Some(text) = text {
-        if std::fs::read_to_string(path).ok().as_deref() != Some(text) {
-            return false;
-        }
+    if let Some(text) = text
+        && std::fs::read_to_string(path).ok().as_deref() != Some(text)
+    {
+        return false;
     }
     for seq in 0..1024u32 {
         let candidate = if seq == 0 {
@@ -3992,7 +3992,7 @@ mod tests {
     /// 给一个叶子值找几个可能被严格反序列化接受、且和原值不同的替换值。
     /// 枚举字符串的其它变体另由 `enum_variants_from_error` 提供。
     fn leaf_alternatives(value: &serde_json::Value) -> Vec<serde_json::Value> {
-        use serde_json::{json, Value};
+        use serde_json::{Value, json};
         match value {
             Value::Bool(b) => vec![json!(!b)],
             Value::Number(n) => {

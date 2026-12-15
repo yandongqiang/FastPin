@@ -1,17 +1,17 @@
 use std::time::Instant;
 
-use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_FRAME_INFO, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication,
 };
+use windows::core::Interface;
 
 use crate::error::{Error, Result};
 
-use super::d3d::Gpu;
-use super::monitors::{dxgi_allowed, MonitorInfo};
 use super::FRAME_WAIT;
+use super::d3d::Gpu;
+use super::monitors::{MonitorInfo, dxgi_allowed};
 
 /// Per-`AcquireNextFrame` wait. The loop retries until `FRAME_WAIT` is spent.
 const ACQUIRE_SLICE_MS: u32 = 50;
@@ -67,19 +67,17 @@ fn acquire_desktop_frame(
 
         if acquired.is_ok() {
             let usable = info.LastPresentTime != 0;
-            if usable {
-                if let Some(res) = resource.as_ref() {
-                    let tex: ID3D11Texture2D = res.cast()?;
-                    let owned = gpu.copy_to_owned(ctx, &tex)?;
-                    drop(tex);
-                    drop(resource);
-                    // SAFETY: a frame is held (AcquireNextFrame succeeded) and our
-                    // references to its surface were dropped just above.
-                    unsafe {
-                        let _ = dup.ReleaseFrame();
-                    }
-                    return Ok(owned);
+            if usable && let Some(res) = resource.as_ref() {
+                let tex: ID3D11Texture2D = res.cast()?;
+                let owned = gpu.copy_to_owned(ctx, &tex)?;
+                drop(tex);
+                drop(resource);
+                // SAFETY: a frame is held (AcquireNextFrame succeeded) and our
+                // references to its surface were dropped just above.
+                unsafe {
+                    let _ = dup.ReleaseFrame();
                 }
+                return Ok(owned);
             }
             // Pointer-only wake: hand it back before asking again.
             drop(resource);

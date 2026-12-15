@@ -470,7 +470,7 @@ mod tests {
             bottom: 600,
         };
         let dw = 200.0f32; // 缩略图宽度；高度只有几十像素
-                           // 1 px = 5 列：两个手柄落在 x=40 / x=120，band 在两者之间。
+        // 1 px = 5 列：两个手柄落在 x=40 / x=120，band 在两者之间。
         assert_eq!(
             hit_test_x(40.0, dw, range, canvas),
             TrimHit::Handle(TrimEdge::Top)

@@ -301,21 +301,27 @@ mod tests {
             );
         }
         // FastPin's own toolbar SVG still resolves through the fallback.
-        assert!(AppAssets
-            .load("toolbar/select.svg")
-            .ok()
-            .flatten()
-            .is_some());
-        assert!(AppAssets
-            .load("toolbar/diamond.svg")
-            .ok()
-            .flatten()
-            .is_some());
-        assert!(AppAssets
-            .load("settings/close.svg")
-            .ok()
-            .flatten()
-            .is_some());
+        assert!(
+            AppAssets
+                .load("toolbar/select.svg")
+                .ok()
+                .flatten()
+                .is_some()
+        );
+        assert!(
+            AppAssets
+                .load("toolbar/diamond.svg")
+                .ok()
+                .flatten()
+                .is_some()
+        );
+        assert!(
+            AppAssets
+                .load("settings/close.svg")
+                .ok()
+                .flatten()
+                .is_some()
+        );
     }
 
     #[test]

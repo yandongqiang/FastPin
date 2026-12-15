@@ -2,16 +2,16 @@
 
 use std::sync::Mutex;
 
-use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
+    IDXGISwapChain1,
 };
+use windows::core::Interface;
 
 use crate::capture::RestoreGpu;
 use crate::error::{Error, Result};
@@ -80,35 +80,35 @@ fn reuse_or_create_swapchain(
     generation: u64,
 ) -> Result<IDXGISwapChain1> {
     let mut slot = FREEZE_SWAP.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((swap, w, h, gen)) = slot.as_ref() {
-        if *gen == generation {
-            if *w == width && *h == height {
-                return Ok(swap.clone());
+    if let Some((swap, w, h, frame_gen)) = slot.as_ref()
+        && *frame_gen == generation
+    {
+        if *w == width && *h == height {
+            return Ok(swap.clone());
+        }
+        // SAFETY: `swap` is the cached chain, used under the FREEZE_SWAP lock; no back
+        // buffer reference is held (present drops `buf` each time), as ResizeBuffers
+        // requires.
+        unsafe {
+            let resize = swap.ResizeBuffers(
+                FREEZE_BUFFERS,
+                width,
+                height,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            );
+            // A failed resize falls through to a fresh chain below; log it so
+            // the fallback is not silent.
+            if let Err(e) = &resize {
+                crate::perf::log_app(&format!(
+                    "freeze ResizeBuffers {width}x{height} failed: 0x{:08x}",
+                    e.code().0
+                ));
             }
-            // SAFETY: `swap` is the cached chain, used under the FREEZE_SWAP lock; no back
-            // buffer reference is held (present drops `buf` each time), as ResizeBuffers
-            // requires.
-            unsafe {
-                let resize = swap.ResizeBuffers(
-                    FREEZE_BUFFERS,
-                    width,
-                    height,
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                    DXGI_SWAP_CHAIN_FLAG(0),
-                );
-                // A failed resize falls through to a fresh chain below; log it so
-                // the fallback is not silent.
-                if let Err(e) = &resize {
-                    crate::perf::log_app(&format!(
-                        "freeze ResizeBuffers {width}x{height} failed: 0x{:08x}",
-                        e.code().0
-                    ));
-                }
-                if resize.is_ok() {
-                    let swap = swap.clone();
-                    *slot = Some((swap.clone(), width, height, generation));
-                    return Ok(swap);
-                }
+            if resize.is_ok() {
+                let swap = swap.clone();
+                *slot = Some((swap.clone(), width, height, generation));
+                return Ok(swap);
             }
         }
     }

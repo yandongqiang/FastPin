@@ -21,13 +21,13 @@
 //! megabytes (see `app::export_pixels_shared_reported`).
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{
-    actions, div, img, prelude::*, px, size, App, Bounds, Context, CursorStyle, FocusHandle,
-    Focusable, FontWeight, ImageSource, KeyBinding, MouseButton, Render, RenderImage, Window,
-    WindowBounds, WindowHandle, WindowOptions,
+    App, Bounds, Context, CursorStyle, FocusHandle, Focusable, FontWeight, ImageSource, KeyBinding,
+    MouseButton, Render, RenderImage, Window, WindowBounds, WindowHandle, WindowOptions, actions,
+    div, img, prelude::*, px, size,
 };
 
 use crate::overlay::theme;
@@ -95,22 +95,20 @@ pub fn show_long_preview(cx: &mut App, pixels: Vec<u8>, w: u32, h: u32) {
         .is_some();
 
     let pixels = Arc::new(pixels);
-    if active {
-        if let Some(handle) = last {
-            // 只克隆 Arc（廉价），即使 handle 刚好失效、替换没执行，下面的
-            // 新建窗口流程仍持有原始 pixels，不会把这次的截图弄丢。
-            let replacement = pixels.clone();
-            let done = handle
-                .update(cx, |view, window, cx| {
-                    let fit = fit_zoom(window.viewport_size().width.into(), w as f32);
-                    view.replace_result(replacement, (w, h), fit, cx);
-                })
-                .is_ok();
-            if done {
-                return;
-            }
-            crate::perf::log_app("long preview: reuse failed, opening a new window");
+    if active && let Some(handle) = last {
+        // 只克隆 Arc（廉价），即使 handle 刚好失效、替换没执行，下面的
+        // 新建窗口流程仍持有原始 pixels，不会把这次的截图弄丢。
+        let replacement = pixels.clone();
+        let done = handle
+            .update(cx, |view, window, cx| {
+                let fit = fit_zoom(window.viewport_size().width.into(), w as f32);
+                view.replace_result(replacement, (w, h), fit, cx);
+            })
+            .is_ok();
+        if done {
+            return;
         }
+        crate::perf::log_app("long preview: reuse failed, opening a new window");
     }
 
     let Some((image, permit)) = render_image(&pixels, w, h) else {

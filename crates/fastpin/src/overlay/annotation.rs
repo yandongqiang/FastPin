@@ -11,8 +11,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    div, px, Bounds, Context, CursorStyle, IntoElement, ParentElement, Pixels, Styled,
-    UTF16Selection, Window,
+    Bounds, Context, CursorStyle, IntoElement, ParentElement, Pixels, Styled, UTF16Selection,
+    Window, div, px,
 };
 
 use super::annotate::{
@@ -20,7 +20,7 @@ use super::annotate::{
     SpotlightDimCache, SwatchesModel, TextDraft, TextLayer, TextStyleModel, ToolbarModel,
 };
 use super::composite::{CoverageRun, ElementRuns};
-use super::editor::{text_placement, Element, Session, Shape, TextAlign, TextFrame, Tool};
+use super::editor::{Element, Session, Shape, TextAlign, TextFrame, Tool, text_placement};
 use super::{bubble, text_edit, toolbar};
 use crate::geom::{Point, Rect};
 

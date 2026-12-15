@@ -94,13 +94,14 @@ fn decode_qr(gray: &[u8], w: u32, h: u32) -> Vec<Barcode> {
     });
     let mut found = Vec::new();
     for grid in img.detect_grids() {
-        if let Ok((_, text)) = grid.decode() {
-            if !text.trim().is_empty() && !found.iter().any(|b: &Barcode| b.text == text) {
-                found.push(Barcode {
-                    text,
-                    kind: Kind::Qr,
-                });
-            }
+        if let Ok((_, text)) = grid.decode()
+            && !text.trim().is_empty()
+            && !found.iter().any(|b: &Barcode| b.text == text)
+        {
+            found.push(Barcode {
+                text,
+                kind: Kind::Qr,
+            });
         }
     }
     found

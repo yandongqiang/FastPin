@@ -316,13 +316,13 @@ pub fn elements_at_point_async(excluded: HWND, pt: POINT, epoch: u64, session: u
                 return UiaQuery {
                     rx: reply_rx,
                     failed_fast: false,
-                }
+                };
             }
             Err(TrySendError::Full(_)) => {
                 return UiaQuery {
                     rx: reply_rx,
                     failed_fast: true,
-                }
+                };
             }
             Err(TrySendError::Disconnected(_)) => {
                 if attempt >= 1 {

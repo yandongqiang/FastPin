@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::sidecar::zip::StreamTarget;
-use crate::sidecar::{fetch, zip, Hosts, RemoteFile};
+use crate::sidecar::{Hosts, RemoteFile, fetch, zip};
 
 use super::cmdline::{self, Encoder};
 
@@ -136,10 +136,10 @@ static INSTALLED_CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 
 fn installed_cached() -> bool {
     let mut g = INSTALLED_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((at, ok)) = *g {
-        if at.elapsed() < Duration::from_secs(2) {
-            return ok;
-        }
+    if let Some((at, ok)) = *g
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        return ok;
     }
     let ok = installed();
     *g = Some((Instant::now(), ok));
@@ -152,10 +152,10 @@ fn invalidate_installed_cache() {
 
 pub fn status() -> InstallState {
     let (running, state) = with_job(|j| (j.running, j.state.clone()));
-    if let Some(state) = state {
-        if running || matches!(state, InstallState::Error(_)) {
-            return state;
-        }
+    if let Some(state) = state
+        && (running || matches!(state, InstallState::Error(_)))
+    {
+        return state;
     }
     if installed_cached() {
         InstallState::Installed
@@ -437,18 +437,18 @@ fn probe_now() -> Result<Probe, String> {
 
 /// 按设置挑编码器：手动指定且可用就用它，否则按探测顺序第一个。
 pub fn choose(probe: &Probe, setting: &str) -> Option<Encoder> {
-    if let Some(e) = Encoder::from_key(setting) {
-        if probe.working.contains(&e) {
-            return Some(e);
-        }
+    if let Some(e) = Encoder::from_key(setting)
+        && probe.working.contains(&e)
+    {
+        return Some(e);
     }
     probe.best()
 }
 
 /// 缓存键：显卡（厂商 / 设备 / LUID / 驱动版本）+ FFmpeg 版本。换卡、换驱动就重测。
 fn gpu_key() -> String {
-    use windows::core::Interface;
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
+    use windows::core::Interface;
     let mut parts = vec![format!("ffmpeg-{VERSION}")];
     // SAFETY: plain DXGI enumeration on a factory this function owns; every returned
     // COM object is reference-counted by the windows crate and released on drop.

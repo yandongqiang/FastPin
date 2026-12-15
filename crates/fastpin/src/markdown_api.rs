@@ -5,8 +5,7 @@
 use crate::error::{Error, Result};
 use crate::translate::{endpoint, message_content, post_json_vision, recognition_api};
 
-pub const MARKDOWN_VISION_PROMPT: &str =
-    "Convert everything visible in this image into Markdown plain text. \
+pub const MARKDOWN_VISION_PROMPT: &str = "Convert everything visible in this image into Markdown plain text. \
 Preserve headings, lists, tables, code blocks and emphasis with standard Markdown syntax. \
 Render mathematical formulas as LaTeX math inside $...$ or $$...$$. \
 Output only the Markdown text, with no prose, explanation or code fence wrapping the whole answer. \

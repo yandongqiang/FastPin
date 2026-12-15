@@ -73,10 +73,11 @@ pub fn detect(text: &str) -> Script {
         (c.other_letters, "其他语言"),
     ];
     let main = c.han + c.latin;
-    if let Some((n, name)) = others.iter().copied().max_by_key(|(n, _)| *n) {
-        if n > 0 && n > main {
-            return Script::Other(name);
-        }
+    if let Some((n, name)) = others.iter().copied().max_by_key(|(n, _)| *n)
+        && n > 0
+        && n > main
+    {
+        return Script::Other(name);
     }
     if c.han == 0 && c.latin == 0 {
         return Script::None;
@@ -188,12 +189,16 @@ mod tests {
         assert_eq!(resolve("你好", Direction::Auto), Ok(Pair::ZhToEn));
         assert_eq!(resolve("Hello", Direction::ToZh), Ok(Pair::EnToZh));
         assert_eq!(resolve("你好", Direction::ToEn), Ok(Pair::ZhToEn));
-        assert!(resolve("你好", Direction::ToZh)
-            .unwrap_err()
-            .contains("已是中文"));
-        assert!(resolve("Hello", Direction::ToEn)
-            .unwrap_err()
-            .contains("已是英文"));
+        assert!(
+            resolve("你好", Direction::ToZh)
+                .unwrap_err()
+                .contains("已是中文")
+        );
+        assert!(
+            resolve("Hello", Direction::ToEn)
+                .unwrap_err()
+                .contains("已是英文")
+        );
         let ja = resolve("これは日本語です", Direction::Auto).unwrap_err();
         assert!(ja.contains("仅支持中英互译") && ja.contains("日文"), "{ja}");
         assert!(resolve("123 456", Direction::Auto).is_err());

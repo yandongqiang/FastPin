@@ -20,37 +20,37 @@ use std::cell::Cell;
 use std::mem::size_of;
 use std::sync::Once;
 
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
-    DrawTextW, Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, InvalidateRect,
-    LineTo, MonitorFromPoint, MoveToEx, Rectangle, RoundRect, SelectObject, SetBkMode,
-    SetTextColor, SetWindowRgn, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC,
-    HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_SOLID, TRANSPARENT,
+    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreatePen, CreateRoundRectRgn,
+    CreateSolidBrush, DEFAULT_CHARSET, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetMonitorInfoW,
+    GetStockObject, HDC, HFONT, InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, MoveToEx, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, Rectangle,
+    RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN,
+    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN,
     VK_ESCAPE, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, IsWindow, LoadCursorW, PostQuitMessage, RegisterClassExW,
-    SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_DROPSHADOW,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, MSG, SW_SHOW, WA_ACTIVE, WA_CLICKACTIVE,
-    WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW,
+    CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
+    IDC_ARROW, IsWindow, LoadCursorW, MSG, PostQuitMessage, RegisterClassExW, SW_SHOW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WA_ACTIVE,
+    WA_CLICKACTIVE, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+use windows::core::PCWSTR;
 
 // Command ids. The original numbers are kept so `tray.rs` / `app.rs` dispatch
 // is unchanged; ID_CLOSE_ALL wires the reference's 关闭所有贴图 row to the
@@ -353,11 +353,7 @@ fn dpi_scale(hwnd: HWND, pt: POINT) -> f32 {
             return dx as f32 / 96.0;
         }
         let dpi = GetDpiForWindow(hwnd);
-        if dpi == 0 {
-            1.0
-        } else {
-            dpi as f32 / 96.0
-        }
+        if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
     }
 }
 
@@ -398,40 +394,44 @@ fn place(pt: POINT, w: i32, h: i32) -> (i32, i32) {
 /// `hwnd` must be a live window owned by this thread (the popup just created in
 /// `track`). On success SetWindowRgn takes ownership of the region; on failure we delete it.
 unsafe fn apply_rounding(hwnd: HWND, w: i32, h: i32, scale: f32) {
-    let preference: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
-    let rounded = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_WINDOW_CORNER_PREFERENCE,
-        &preference as *const _ as _,
-        size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-    )
-    .is_ok();
-
-    if rounded {
-        // A one-pixel extended frame is what asks DWM for the system drop
-        // shadow (and lets it clip the card's rounded corners); the hairline
-        // visible in the reference is painted by us instead.
-        let margins = MARGINS {
-            cxLeftWidth: 1,
-            cxRightWidth: 1,
-            cyTopHeight: 1,
-            cyBottomHeight: 1,
-        };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        let none = DWMWA_COLOR_NONE;
-        let _ = DwmSetWindowAttribute(
+    // SAFETY: caller contract documented above; hwnd is the popup window on
+    // this thread, and the region ownership follows Dwm/SetWindowRgn success.
+    unsafe {
+        let preference: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+        let rounded = DwmSetWindowAttribute(
             hwnd,
-            DWMWA_BORDER_COLOR,
-            &none as *const _ as _,
-            size_of::<u32>() as u32,
-        );
-        return;
-    }
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &preference as *const _ as _,
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        )
+        .is_ok();
 
-    let radius = (10.0 * scale).round() as i32;
-    let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
-    if !region.is_invalid() && SetWindowRgn(hwnd, Some(region), true) == 0 {
-        let _ = DeleteObject(region.into());
+        if rounded {
+            // A one-pixel extended frame is what asks DWM for the system drop
+            // shadow (and lets it clip the card's rounded corners); the hairline
+            // visible in the reference is painted by us instead.
+            let margins = MARGINS {
+                cxLeftWidth: 1,
+                cxRightWidth: 1,
+                cyTopHeight: 1,
+                cyBottomHeight: 1,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            let none = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &none as *const _ as _,
+                size_of::<u32>() as u32,
+            );
+            return;
+        }
+
+        let radius = (10.0 * scale).round() as i32;
+        let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
+        if !region.is_invalid() && SetWindowRgn(hwnd, Some(region), true) == 0 {
+            let _ = DeleteObject(region.into());
+        }
     }
 }
 
@@ -586,107 +586,108 @@ unsafe extern "system" fn popup_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // Shared borrow only: this function re-enters itself (see PopupState).
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PopupState;
-    let Some(state) = ptr.as_ref() else {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    };
+    // SAFETY: caller contract documented above; hwnd is the popup we created
+    // and GWLP_USERDATA is either null or the PopupState box that outlives it.
+    unsafe {
+        // Shared borrow only: this function re-enters itself (see PopupState).
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PopupState;
+        let Some(state) = ptr.as_ref() else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
 
-    match msg {
-        WM_SETCURSOR => {
-            // 本窗口用 SetCapture 在托盘右键期间独占鼠标。捕获期间所有
-            // WM_SETCURSOR 都发给我们；若交给 DefWindowProc，Windows 会从
-            // 被抢占的前台窗口（explorer 的托盘）继承“忙”光标，看起来像
-            // 卡住。显式设为箭头并返回 TRUE，整段菜单期间都保持普通光标。
-            // SAFETY: FFI only; IDC_ARROW is a system cursor, so no module handle is needed.
-            unsafe {
+        match msg {
+            WM_SETCURSOR => {
+                // 本窗口用 SetCapture 在托盘右键期间独占鼠标。捕获期间所有
+                // WM_SETCURSOR 都发给我们；若交给 DefWindowProc，Windows 会从
+                // 被抢占的前台窗口（explorer 的托盘）继承“忙”光标，看起来像
+                // 卡住。显式设为箭头并返回 TRUE，整段菜单期间都保持普通光标。
                 SetCursor(LoadCursorW(None, IDC_ARROW).ok());
+                LRESULT(1)
             }
-            LRESULT(1)
-        }
-        WM_PAINT => {
-            paint(hwnd, state);
-            LRESULT(0)
-        }
-        WM_ERASEBKGND => LRESULT(1),
-        WM_MOUSEMOVE => {
-            track_leave(hwnd, state);
-            let (x, y) = mouse_xy(lparam);
-            let hit = state.hit_test(x, y);
-            if hit != state.hover.get() {
-                state.hover.set(hit);
-                let _ = InvalidateRect(Some(hwnd), None, false);
+            WM_PAINT => {
+                paint(hwnd, state);
+                LRESULT(0)
             }
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => {
-            state.leave_tracked.set(false);
-            if state.hover.take().is_some() {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            let (x, y) = mouse_xy(lparam);
-            if let Some(index) = state.hit_test(x, y) {
-                state.chosen.set(Some(state.items[index].id));
-            }
-            close(hwnd, state);
-            LRESULT(0)
-        }
-        WM_LBUTTONDOWN | WM_RBUTTONUP => {
-            // A click outside the card (capture still delivers it) dismisses;
-            // a press on a separator or the disabled version row does nothing.
-            let (_, y) = mouse_xy(lparam);
-            if msg == WM_RBUTTONUP || !state.inside(y) {
-                close(hwnd, state);
-            }
-            LRESULT(0)
-        }
-        WM_ACTIVATE => {
-            match wparam.0 as u32 & 0xFFFF {
-                // Ignore the initial inactive notification Windows sends while
-                // the window is being shown; only a real deactivation closes.
-                WA_INACTIVE => {
-                    if state.activated.get() {
-                        close(hwnd, state);
-                    }
-                }
-                WA_ACTIVE | WA_CLICKACTIVE => state.activated.set(true),
-                _ => {}
-            }
-            LRESULT(0)
-        }
-        WM_CAPTURECHANGED => {
-            // Another window took the mouse (clicked elsewhere): dismiss.
-            let gained = HWND(lparam.0 as *mut core::ffi::c_void);
-            if state.activated.get() && gained != hwnd {
-                close(hwnd, state);
-            }
-            LRESULT(0)
-        }
-        WM_KEYDOWN => {
-            match wparam.0 as u32 {
-                v if v == VK_ESCAPE.0 as u32 => close(hwnd, state),
-                v if v == VK_DOWN.0 as u32 => {
-                    state.hover.set(state.next_action(state.hover.get(), 1));
+            WM_ERASEBKGND => LRESULT(1),
+            WM_MOUSEMOVE => {
+                track_leave(hwnd, state);
+                let (x, y) = mouse_xy(lparam);
+                let hit = state.hit_test(x, y);
+                if hit != state.hover.get() {
+                    state.hover.set(hit);
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
-                v if v == VK_UP.0 as u32 => {
-                    state.hover.set(state.next_action(state.hover.get(), -1));
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                state.leave_tracked.set(false);
+                if state.hover.take().is_some() {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
-                v if v == VK_RETURN.0 as u32 => {
-                    if let Some(index) = state.hover.get() {
-                        state.chosen.set(Some(state.items[index].id));
-                        close(hwnd, state);
-                    }
-                }
-                _ => {}
+                LRESULT(0)
             }
-            LRESULT(0)
+            WM_LBUTTONUP => {
+                let (x, y) = mouse_xy(lparam);
+                if let Some(index) = state.hit_test(x, y) {
+                    state.chosen.set(Some(state.items[index].id));
+                }
+                close(hwnd, state);
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONUP => {
+                // A click outside the card (capture still delivers it) dismisses;
+                // a press on a separator or the disabled version row does nothing.
+                let (_, y) = mouse_xy(lparam);
+                if msg == WM_RBUTTONUP || !state.inside(y) {
+                    close(hwnd, state);
+                }
+                LRESULT(0)
+            }
+            WM_ACTIVATE => {
+                match wparam.0 as u32 & 0xFFFF {
+                    // Ignore the initial inactive notification Windows sends while
+                    // the window is being shown; only a real deactivation closes.
+                    WA_INACTIVE => {
+                        if state.activated.get() {
+                            close(hwnd, state);
+                        }
+                    }
+                    WA_ACTIVE | WA_CLICKACTIVE => state.activated.set(true),
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                // Another window took the mouse (clicked elsewhere): dismiss.
+                let gained = HWND(lparam.0 as *mut core::ffi::c_void);
+                if state.activated.get() && gained != hwnd {
+                    close(hwnd, state);
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                match wparam.0 as u32 {
+                    v if v == VK_ESCAPE.0 as u32 => close(hwnd, state),
+                    v if v == VK_DOWN.0 as u32 => {
+                        state.hover.set(state.next_action(state.hover.get(), 1));
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    v if v == VK_UP.0 as u32 => {
+                        state.hover.set(state.next_action(state.hover.get(), -1));
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    v if v == VK_RETURN.0 as u32 => {
+                        if let Some(index) = state.hover.get() {
+                            state.chosen.set(Some(state.items[index].id));
+                            close(hwnd, state);
+                        }
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
@@ -696,11 +697,15 @@ unsafe extern "system" fn popup_proc(
 /// Takes `&PopupState`: ReleaseCapture/DestroyWindow re-enter `popup_proc`
 /// (WM_CAPTURECHANGED, WM_ACTIVATE, ...), which borrows the same state again.
 unsafe fn close(hwnd: HWND, state: &PopupState) {
-    if state.closing.replace(true) {
-        return;
+    // SAFETY: caller contract documented above; the closing guard ensures
+    // DestroyWindow runs at most once while state is still alive.
+    unsafe {
+        if state.closing.replace(true) {
+            return;
+        }
+        let _ = ReleaseCapture();
+        let _ = DestroyWindow(hwnd);
     }
-    let _ = ReleaseCapture();
-    let _ = DestroyWindow(hwnd);
 }
 
 fn mouse_xy(lparam: LPARAM) -> (i32, i32) {
@@ -776,153 +781,158 @@ impl PopupState {
 /// Must be called only from `popup_proc` handling WM_PAINT for `hwnd`, so the
 /// BeginPaint/EndPaint pair is balanced and `state.font` is still alive.
 unsafe fn paint(hwnd: HWND, state: &PopupState) {
-    let mut ps = PAINTSTRUCT::default();
-    let hdc = BeginPaint(hwnd, &mut ps);
-    let mut rc = RECT::default();
-    let _ = GetClientRect(hwnd, &mut rc);
-    let s = state.scale;
-    let m = state.metrics;
-    let c = state.colors;
+    // SAFETY: caller contract documented above; only called from popup_proc's
+    // WM_PAINT, so BeginPaint/EndPaint balance and state.font is still alive.
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let s = state.scale;
+        let m = state.metrics;
+        let c = state.colors;
 
-    // Card fill. Corners are clipped by DWM or the window region, so a plain
-    // fill is enough; the hairline border is drawn on top.
-    let brush = CreateSolidBrush(COLORREF(c.bg));
-    let _ = FillRect(hdc, &rc, brush);
-    let _ = DeleteObject(brush.into());
+        // Card fill. Corners are clipped by DWM or the window region, so a plain
+        // fill is enough; the hairline border is drawn on top.
+        let brush = CreateSolidBrush(COLORREF(c.bg));
+        let _ = FillRect(hdc, &rc, brush);
+        let _ = DeleteObject(brush.into());
 
-    let radius = scaled(m.radius, s);
-    let border = CreatePen(PS_SOLID, 1, COLORREF(c.separator));
-    let old_pen = SelectObject(hdc, border.into());
-    let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    // RECT's right/bottom are exclusive, so stop one pixel short or the
-    // right/bottom hairline falls outside the client area.
-    let _ = RoundRect(
-        hdc,
-        0,
-        0,
-        rc.right - 1,
-        rc.bottom - 1,
-        radius * 2,
-        radius * 2,
-    );
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
-    let _ = DeleteObject(border.into());
+        let radius = scaled(m.radius, s);
+        let border = CreatePen(PS_SOLID, 1, COLORREF(c.separator));
+        let old_pen = SelectObject(hdc, border.into());
+        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        // RECT's right/bottom are exclusive, so stop one pixel short or the
+        // right/bottom hairline falls outside the client area.
+        let _ = RoundRect(
+            hdc,
+            0,
+            0,
+            rc.right - 1,
+            rc.bottom - 1,
+            radius * 2,
+            radius * 2,
+        );
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        let _ = DeleteObject(border.into());
 
-    let old_font = SelectObject(hdc, state.font.into());
-    let _ = SetBkMode(hdc, TRANSPARENT);
+        let old_font = SelectObject(hdc, state.font.into());
+        let _ = SetBkMode(hdc, TRANSPARENT);
 
-    let pad = scaled(m.pad, s);
-    let icon_box = scaled(m.icon_box, s);
-    let icon_gap = scaled(m.icon_gap, s);
-    let text_gap = scaled(m.text_gap, s);
+        let pad = scaled(m.pad, s);
+        let icon_box = scaled(m.icon_box, s);
+        let icon_gap = scaled(m.icon_gap, s);
+        let text_gap = scaled(m.text_gap, s);
 
-    let mut top = scaled(m.pad_y, s);
-    for (index, item) in state.items.iter().enumerate() {
-        let height = scaled(m.kind_height(item.kind), s);
-        let row = RECT {
-            left: 0,
-            top,
-            right: rc.right,
-            bottom: top + height,
-        };
-
-        if item.kind == MenuKind::Separator {
-            let inset = scaled(m.sep_inset, s);
-            let y = (row.top + row.bottom) / 2;
-            let pen = CreatePen(PS_SOLID, 1, COLORREF(c.separator));
-            let old_pen = SelectObject(hdc, pen.into());
-            let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            let _ = MoveToEx(hdc, inset, y, None);
-            let _ = LineTo(hdc, rc.right - inset, y);
-            SelectObject(hdc, old_brush);
-            SelectObject(hdc, old_pen);
-            let _ = DeleteObject(pen.into());
-            top += height;
-            continue;
-        }
-
-        let disabled = item.kind == MenuKind::Disabled;
-        if state.hover.get() == Some(index) && !disabled {
-            let hover = CreateSolidBrush(COLORREF(c.hover));
-            let inset = scaled(6.0, s);
-            let mut r = row;
-            r.left += inset;
-            r.right -= inset;
-            let _ = FillRect(hdc, &r, hover);
-            let _ = DeleteObject(hover.into());
-        }
-
-        let _ = SetTextColor(hdc, COLORREF(if disabled { c.disabled } else { c.text }));
-
-        let icon_left = pad;
-        if !disabled {
-            let iy = row.top + (height - icon_box) / 2;
-            let b = IconBox {
-                l: icon_left,
-                t: iy,
-                sz: icon_box,
+        let mut top = scaled(m.pad_y, s);
+        for (index, item) in state.items.iter().enumerate() {
+            let height = scaled(m.kind_height(item.kind), s);
+            let row = RECT {
+                left: 0,
+                top,
+                right: rc.right,
+                bottom: top + height,
             };
-            if item.icon != MenuIcon::None {
-                draw_icon(hdc, item.icon, &b, COLORREF(c.text));
+
+            if item.kind == MenuKind::Separator {
+                let inset = scaled(m.sep_inset, s);
+                let y = (row.top + row.bottom) / 2;
+                let pen = CreatePen(PS_SOLID, 1, COLORREF(c.separator));
+                let old_pen = SelectObject(hdc, pen.into());
+                let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                let _ = MoveToEx(hdc, inset, y, None);
+                let _ = LineTo(hdc, rc.right - inset, y);
+                SelectObject(hdc, old_brush);
+                SelectObject(hdc, old_pen);
+                let _ = DeleteObject(pen.into());
+                top += height;
+                continue;
             }
+
+            let disabled = item.kind == MenuKind::Disabled;
+            if state.hover.get() == Some(index) && !disabled {
+                let hover = CreateSolidBrush(COLORREF(c.hover));
+                let inset = scaled(6.0, s);
+                let mut r = row;
+                r.left += inset;
+                r.right -= inset;
+                let _ = FillRect(hdc, &r, hover);
+                let _ = DeleteObject(hover.into());
+            }
+
+            let _ = SetTextColor(hdc, COLORREF(if disabled { c.disabled } else { c.text }));
+
+            let icon_left = pad;
+            if !disabled {
+                let iy = row.top + (height - icon_box) / 2;
+                let b = IconBox {
+                    l: icon_left,
+                    t: iy,
+                    sz: icon_box,
+                };
+                if item.icon != MenuIcon::None {
+                    draw_icon(hdc, item.icon, &b, COLORREF(c.text));
+                }
+            }
+
+            let label_left = pad + icon_box + icon_gap;
+
+            // Measure the right-aligned column so a long label never overlaps it.
+            let mut shortcut_w = 0i32;
+            if !item.shortcut.is_empty() {
+                let mut probe: Vec<u16> = item.shortcut.encode_utf16().collect();
+                let mut calc = RECT::default();
+                let _ = DrawTextW(
+                    hdc,
+                    &mut probe,
+                    &mut calc,
+                    DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+                );
+                shortcut_w = calc.right - calc.left;
+            }
+            let label_right =
+                rc.right - pad - shortcut_w - if shortcut_w > 0 { text_gap } else { 0 };
+
+            if !item.label.is_empty() {
+                let mut text: Vec<u16> = item.label.encode_utf16().collect();
+                let mut r = RECT {
+                    left: label_left,
+                    top: row.top,
+                    right: label_right,
+                    bottom: row.bottom,
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut text,
+                    &mut r,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
+            if !item.shortcut.is_empty() {
+                let _ = SetTextColor(hdc, COLORREF(c.shortcut));
+                let mut text: Vec<u16> = item.shortcut.encode_utf16().collect();
+                let mut r = RECT {
+                    left: rc.right - pad - shortcut_w,
+                    top: row.top,
+                    right: rc.right - pad,
+                    bottom: row.bottom,
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut text,
+                    &mut r,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
+            top += height;
         }
 
-        let label_left = pad + icon_box + icon_gap;
-
-        // Measure the right-aligned column so a long label never overlaps it.
-        let mut shortcut_w = 0i32;
-        if !item.shortcut.is_empty() {
-            let mut probe: Vec<u16> = item.shortcut.encode_utf16().collect();
-            let mut calc = RECT::default();
-            let _ = DrawTextW(
-                hdc,
-                &mut probe,
-                &mut calc,
-                DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
-            );
-            shortcut_w = calc.right - calc.left;
-        }
-        let label_right = rc.right - pad - shortcut_w - if shortcut_w > 0 { text_gap } else { 0 };
-
-        if !item.label.is_empty() {
-            let mut text: Vec<u16> = item.label.encode_utf16().collect();
-            let mut r = RECT {
-                left: label_left,
-                top: row.top,
-                right: label_right,
-                bottom: row.bottom,
-            };
-            let _ = DrawTextW(
-                hdc,
-                &mut text,
-                &mut r,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-        }
-
-        if !item.shortcut.is_empty() {
-            let _ = SetTextColor(hdc, COLORREF(c.shortcut));
-            let mut text: Vec<u16> = item.shortcut.encode_utf16().collect();
-            let mut r = RECT {
-                left: rc.right - pad - shortcut_w,
-                top: row.top,
-                right: rc.right - pad,
-                bottom: row.bottom,
-            };
-            let _ = DrawTextW(
-                hdc,
-                &mut text,
-                &mut r,
-                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-        }
-
-        top += height;
+        SelectObject(hdc, old_font);
+        let _ = EndPaint(hwnd, &ps);
     }
-
-    SelectObject(hdc, old_font);
-    let _ = EndPaint(hwnd, &ps);
 }
 
 // ---- outline icons --------------------------------------------------------
@@ -943,24 +953,33 @@ impl IconBox {
     /// # Safety
     /// `hdc` must be a valid device context (the BeginPaint DC inside `paint`).
     unsafe fn line(&self, hdc: HDC, x1: f32, y1: f32, x2: f32, y2: f32) {
-        let _ = MoveToEx(hdc, self.x(x1), self.y(y1), None);
-        let _ = LineTo(hdc, self.x(x2), self.y(y2));
+        // SAFETY: hdc is the BeginPaint device context from paint, as documented above.
+        unsafe {
+            let _ = MoveToEx(hdc, self.x(x1), self.y(y1), None);
+            let _ = LineTo(hdc, self.x(x2), self.y(y2));
+        }
     }
     /// # Safety
     /// `hdc` must be a valid device context (the BeginPaint DC inside `paint`).
     unsafe fn circle(&self, hdc: HDC, cx: f32, cy: f32, r: f32) {
-        let _ = Ellipse(
-            hdc,
-            self.x(cx - r),
-            self.y(cy - r),
-            self.x(cx + r),
-            self.y(cy + r),
-        );
+        // SAFETY: hdc is the BeginPaint device context from paint, as documented above.
+        unsafe {
+            let _ = Ellipse(
+                hdc,
+                self.x(cx - r),
+                self.y(cy - r),
+                self.x(cx + r),
+                self.y(cy + r),
+            );
+        }
     }
     /// # Safety
     /// `hdc` must be a valid device context (the BeginPaint DC inside `paint`).
     unsafe fn rect(&self, hdc: HDC, x1: f32, y1: f32, x2: f32, y2: f32) {
-        let _ = Rectangle(hdc, self.x(x1), self.y(y1), self.x(x2), self.y(y2));
+        // SAFETY: hdc is the BeginPaint device context from paint, as documented above.
+        unsafe {
+            let _ = Rectangle(hdc, self.x(x1), self.y(y1), self.x(x2), self.y(y2));
+        }
     }
 }
 
@@ -968,57 +987,61 @@ impl IconBox {
 /// `hdc` must be a valid device context (the BeginPaint DC inside `paint`); the pen and
 /// brush selected here are restored before returning.
 unsafe fn draw_icon(hdc: HDC, icon: MenuIcon, b: &IconBox, ink: COLORREF) {
-    let pen = CreatePen(PS_SOLID, (b.sz / 12).max(1), ink);
-    let old_pen = SelectObject(hdc, pen.into());
-    let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    // SAFETY: caller contract documented above; the pen and brush selected
+    // into hdc are restored before returning.
+    unsafe {
+        let pen = CreatePen(PS_SOLID, (b.sz / 12).max(1), ink);
+        let old_pen = SelectObject(hdc, pen.into());
+        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
 
-    match icon {
-        MenuIcon::None => {}
-        MenuIcon::Scissors => {
-            b.line(hdc, 6.0, 17.0, 18.0, 4.0);
-            b.line(hdc, 18.0, 17.0, 6.0, 4.0);
-            b.circle(hdc, 6.0, 18.5, 2.6);
-            b.circle(hdc, 18.0, 18.5, 2.6);
-        }
-        MenuIcon::Monitor => {
-            b.rect(hdc, 3.0, 4.0, 21.0, 16.0);
-            b.line(hdc, 12.0, 16.0, 12.0, 20.0);
-            b.line(hdc, 8.0, 20.0, 16.0, 20.0);
-        }
-        MenuIcon::Copy => {
-            b.rect(hdc, 3.0, 7.0, 15.0, 21.0);
-            b.rect(hdc, 9.0, 3.0, 21.0, 17.0);
-        }
-        MenuIcon::Close => {
-            b.line(hdc, 5.0, 5.0, 19.0, 19.0);
-            b.line(hdc, 19.0, 5.0, 5.0, 19.0);
-        }
-        MenuIcon::Record => {
-            b.rect(hdc, 3.0, 6.0, 16.0, 18.0);
-            b.line(hdc, 16.0, 10.5, 21.0, 7.5);
-            b.line(hdc, 21.0, 7.5, 21.0, 16.5);
-            b.line(hdc, 21.0, 16.5, 16.0, 13.5);
-            b.circle(hdc, 9.5, 12.0, 2.0);
-        }
-        MenuIcon::Gear => {
-            b.circle(hdc, 12.0, 12.0, 3.0);
-            b.circle(hdc, 12.0, 12.0, 7.6);
-            for k in 0..8 {
-                let a = (k as f32) * std::f32::consts::FRAC_PI_4;
-                let (sin, cos) = a.sin_cos();
-                b.line(
-                    hdc,
-                    12.0 + 7.6 * cos,
-                    12.0 + 7.6 * sin,
-                    12.0 + 10.0 * cos,
-                    12.0 + 10.0 * sin,
-                );
+        match icon {
+            MenuIcon::None => {}
+            MenuIcon::Scissors => {
+                b.line(hdc, 6.0, 17.0, 18.0, 4.0);
+                b.line(hdc, 18.0, 17.0, 6.0, 4.0);
+                b.circle(hdc, 6.0, 18.5, 2.6);
+                b.circle(hdc, 18.0, 18.5, 2.6);
+            }
+            MenuIcon::Monitor => {
+                b.rect(hdc, 3.0, 4.0, 21.0, 16.0);
+                b.line(hdc, 12.0, 16.0, 12.0, 20.0);
+                b.line(hdc, 8.0, 20.0, 16.0, 20.0);
+            }
+            MenuIcon::Copy => {
+                b.rect(hdc, 3.0, 7.0, 15.0, 21.0);
+                b.rect(hdc, 9.0, 3.0, 21.0, 17.0);
+            }
+            MenuIcon::Close => {
+                b.line(hdc, 5.0, 5.0, 19.0, 19.0);
+                b.line(hdc, 19.0, 5.0, 5.0, 19.0);
+            }
+            MenuIcon::Record => {
+                b.rect(hdc, 3.0, 6.0, 16.0, 18.0);
+                b.line(hdc, 16.0, 10.5, 21.0, 7.5);
+                b.line(hdc, 21.0, 7.5, 21.0, 16.5);
+                b.line(hdc, 21.0, 16.5, 16.0, 13.5);
+                b.circle(hdc, 9.5, 12.0, 2.0);
+            }
+            MenuIcon::Gear => {
+                b.circle(hdc, 12.0, 12.0, 3.0);
+                b.circle(hdc, 12.0, 12.0, 7.6);
+                for k in 0..8 {
+                    let a = (k as f32) * std::f32::consts::FRAC_PI_4;
+                    let (sin, cos) = a.sin_cos();
+                    b.line(
+                        hdc,
+                        12.0 + 7.6 * cos,
+                        12.0 + 7.6 * sin,
+                        12.0 + 10.0 * cos,
+                        12.0 + 10.0 * sin,
+                    );
+                }
             }
         }
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        let _ = DeleteObject(pen.into());
     }
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
-    let _ = DeleteObject(pen.into());
 }
 
 #[cfg(test)]
@@ -1068,10 +1091,12 @@ mod tests {
         assert_eq!(items[10].kind, MenuKind::Separator);
 
         // Separators carry no label / shortcut / icon.
-        assert!(items
-            .iter()
-            .filter(|i| i.kind == MenuKind::Separator)
-            .all(|i| i.label.is_empty() && i.shortcut.is_empty() && i.icon == MenuIcon::None));
+        assert!(
+            items
+                .iter()
+                .filter(|i| i.kind == MenuKind::Separator)
+                .all(|i| i.label.is_empty() && i.shortcut.is_empty() && i.icon == MenuIcon::None)
+        );
 
         // Disabled version row: FastPin branding + crate version, not CitePix.
         let v = &items[11];

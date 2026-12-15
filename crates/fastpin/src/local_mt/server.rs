@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use super::client::{self, Completion};
@@ -190,10 +190,9 @@ fn wait_ready(r: &mut Running) -> Result<(), String> {
         // /health 不需要 key；加载中返回 503，就绪 200。
         if let Ok(resp) =
             client::request(r.port, "GET", "/health", "", None, Duration::from_secs(2))
+            && resp.status == 200
         {
-            if resp.status == 200 {
-                return Ok(());
-            }
+            return Ok(());
         }
         if start.elapsed() > READY_TIMEOUT {
             return Err("本地翻译引擎启动超时，详情见日志目录下的 llama-server.log。".into());

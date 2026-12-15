@@ -519,7 +519,9 @@ mod tests {
         let p = plain(src, 200);
         assert_eq!(
             texts(&p),
-            ["Open the settings window, then choose the Text Recognition page and select the local engine."]
+            [
+                "Open the settings window, then choose the Text Recognition page and select the local engine."
+            ]
         );
         let zh = "截图完成后可以直接在图片上添加箭头和文字\n标注，也可以把图片固定在屏幕上。";
         assert_eq!(
@@ -574,9 +576,10 @@ mod tests {
         assert!(t.contains(&"item one"));
         assert!(t.contains(&"step"));
         assert!(t.contains(&"done"));
-        assert!(!t
-            .iter()
-            .any(|s| s.contains("code here") || s.contains("cargo") || s.contains("https")));
+        assert!(
+            !t.iter()
+                .any(|s| s.contains("code here") || s.contains("cargo") || s.contains("https"))
+        );
         assert!(t.contains(&"cell"));
         let out = roundtrip(&p, false);
         assert_eq!(

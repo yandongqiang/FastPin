@@ -92,13 +92,13 @@ pub(crate) fn migrate_dir(old: &Path, new: &Path) -> Result<Vec<String>, String>
     // Windows 的 rename 即 MoveFileExW(REPLACE_EXISTING)：可以覆盖已存在的
     // 文件，但不能覆盖已存在的目录。安装器或上次崩溃留下的空目录必须先移除，
     // 否则 rename 与回退复制都会失败，旧配置/历史会被遗弃。
-    if new.is_dir() {
-        if let Err(e) = fs::remove_dir(new) {
-            return Err(format!(
-                "目标为空目录但无法移除 {}（{e}）；保留旧数据以避免覆盖",
-                new.display()
-            ));
-        }
+    if new.is_dir()
+        && let Err(e) = fs::remove_dir(new)
+    {
+        return Err(format!(
+            "目标为空目录但无法移除 {}（{e}）；保留旧数据以避免覆盖",
+            new.display()
+        ));
     }
     match fs::rename(old, new) {
         Ok(()) => {
@@ -304,9 +304,11 @@ mod tests {
     #[test]
     fn missing_legacy_folder_is_a_noop() {
         let root = scratch("missing");
-        assert!(migrate_dir(&root.join("Zshot"), &root.join("FastPin"))
-            .unwrap()
-            .is_empty());
+        assert!(
+            migrate_dir(&root.join("Zshot"), &root.join("FastPin"))
+                .unwrap()
+                .is_empty()
+        );
         assert!(!root.join("FastPin").exists());
         fs::remove_dir_all(&root).unwrap();
     }
@@ -358,17 +360,25 @@ mod tests {
 
     #[test]
     fn default_locations_end_with_the_new_name() {
-        assert!(crate::config::path()
-            .unwrap()
-            .ends_with(Path::new("FastPin").join("settings.json")));
-        assert!(crate::config::default_screenshot_dir()
-            .unwrap()
-            .ends_with(Path::new("FastPin")));
-        assert!(crate::settings::system::data_dir()
-            .unwrap()
-            .ends_with(Path::new("FastPin")));
-        assert!(crate::perf::log_dir()
-            .unwrap()
-            .ends_with(Path::new("FastPin").join("logs")));
+        assert!(
+            crate::config::path()
+                .unwrap()
+                .ends_with(Path::new("FastPin").join("settings.json"))
+        );
+        assert!(
+            crate::config::default_screenshot_dir()
+                .unwrap()
+                .ends_with(Path::new("FastPin"))
+        );
+        assert!(
+            crate::settings::system::data_dir()
+                .unwrap()
+                .ends_with(Path::new("FastPin"))
+        );
+        assert!(
+            crate::perf::log_dir()
+                .unwrap()
+                .ends_with(Path::new("FastPin").join("logs"))
+        );
     }
 }

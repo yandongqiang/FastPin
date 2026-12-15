@@ -7,8 +7,8 @@ use crate::geom::{Point, Rect};
 use crate::image_budget::BUDGET;
 use crate::overlay::bubble::TextAlign;
 use crate::overlay::editor::{
-    badge_font_size, cloud_polyline, dash_segments, ellipse_ring, spotlight_dim_argb, ArrowEnds,
-    ArrowHead, BadgeStyle, DashPattern, Element, LineStyle, Shape, SpotlightKind, TextFrame,
+    ArrowEnds, ArrowHead, BadgeStyle, DashPattern, Element, LineStyle, Shape, SpotlightKind,
+    TextFrame, badge_font_size, cloud_polyline, dash_segments, ellipse_ring, spotlight_dim_argb,
 };
 use crate::overlay::text_raster;
 
@@ -531,15 +531,13 @@ fn arrow_coverage(
         && el.stroke_enabled
         && el.arrow_head == ArrowHead::Filled
         && el.arrow_ends == ArrowEnds::End
+        && let (Some(start), Some(end)) = (points.first(), points.get(1))
+        && let Some(g) = crate::overlay::editor::filled_arrow(*start, *end, el.stroke_width)
     {
-        if let (Some(start), Some(end)) = (points.first(), points.get(1)) {
-            if let Some(g) = crate::overlay::editor::filled_arrow(*start, *end, el.stroke_width) {
-                return ElementCoverage {
-                    fill: None,
-                    stroke: triangles_mask(&g.triangles()),
-                };
-            }
-        }
+        return ElementCoverage {
+            fill: None,
+            stroke: triangles_mask(&g.triangles()),
+        };
     }
     let shaft = if curved {
         crate::overlay::editor::smooth_polyline(points)
@@ -904,7 +902,7 @@ fn merge_masks(a: &CoverageMask, b: &CoverageMask) -> CoverageMask {
                 width: 0,
                 height: 0,
                 data: Vec::new(),
-            }
+            };
         }
     };
     for m in [a, b] {
@@ -1653,9 +1651,9 @@ pub fn export_annotated_png(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::overlay::editor::{Element, Shape, DEFAULT_MOSAIC_BLOCK, DEFAULT_STROKE_WIDTH};
+    use crate::overlay::editor::{DEFAULT_MOSAIC_BLOCK, DEFAULT_STROKE_WIDTH, Element, Shape};
     use crate::overlay::theme::STROKE_ARGB;
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
     fn solid(w: u32, h: u32, c: [u8; 4]) -> (Vec<u8>, u32) {
         let stride = w * 4;
@@ -2879,7 +2877,7 @@ mod tests {
     /// geometry puts them on the contour for every body shape.
     #[test]
     fn default_tail_bases_sit_on_each_body_outline() {
-        use crate::overlay::bubble::{geometry, Body, BodyShape};
+        use crate::overlay::bubble::{Body, BodyShape, geometry};
         use crate::overlay::editor::BubbleTail;
         let bounds = Rect::new(10.0, 20.0, 60.0, 40.0);
         for shape in [BodyShape::Rect, BodyShape::Ellipse, BodyShape::Diamond] {
@@ -2909,7 +2907,7 @@ mod tests {
     #[test]
     fn number_tool_from_button_click_to_export_draws_a_badge() {
         use crate::overlay::annotate;
-        use crate::overlay::editor::{Session, Tool, BADGE_RADIUS};
+        use crate::overlay::editor::{BADGE_RADIUS, Session, Tool};
         use crate::overlay::toolbar;
 
         // 1. Clicking the 序号 button goes through the shared UI dispatcher.
@@ -3048,9 +3046,9 @@ mod tests {
     #[test]
     fn number_tool_via_button_hit_test_and_canvas_events_exports_a_badge() {
         use crate::overlay::annotate;
-        use crate::overlay::editor::{Session, Tool, BADGE_RADIUS};
+        use crate::overlay::editor::{BADGE_RADIUS, Session, Tool};
         use crate::overlay::toolbar;
-        use crate::overlay::{toolbar_items_for, ToolbarAssets};
+        use crate::overlay::{ToolbarAssets, toolbar_items_for};
         use gpui::AssetSource;
 
         // 1. 序号 is really on the bar for the default config: not filtered as
@@ -3183,8 +3181,10 @@ mod tests {
                 id,
             ));
             assert_eq!(s.tool, want);
-            assert!(annotate::prop_cells(s.tool, TextFrame::Rect)
-                .contains(&toolbar::PropCell::Btn(toolbar::ARROW)));
+            assert!(
+                annotate::prop_cells(s.tool, TextFrame::Rect)
+                    .contains(&toolbar::PropCell::Btn(toolbar::ARROW))
+            );
             s.pointer_pressed(Point { x: 5.0, y: 5.0 });
             s.pointer_moved(Point { x: 20.0, y: 20.0 });
             s.pointer_released();

@@ -828,10 +828,12 @@ mod tests {
         let (w, h, shift) = (320usize, 256usize, 40usize);
         let mut stitcher = OrbStitcher::new(Axis::Vertical, w, h, 16384).unwrap();
         // Start deeper in the page, then scroll up by `shift`.
-        assert!(stitcher
-            .push(&page_window(w, h, shift), w, h)
-            .unwrap()
-            .is_some());
+        assert!(
+            stitcher
+                .push(&page_window(w, h, shift), w, h)
+                .unwrap()
+                .is_some()
+        );
         let result = stitcher.push(&page_window(w, h, 0), w, h).unwrap().unwrap();
         assert!(
             result.accepted,

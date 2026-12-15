@@ -18,9 +18,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    actions, div, prelude::*, px, size, App, Bounds, Context, CursorStyle, Entity, FocusHandle,
-    FontWeight, KeyBinding, MouseButton, MouseDownEvent, Render, SharedString, Window,
-    WindowBounds, WindowHandle, WindowOptions,
+    App, Bounds, Context, CursorStyle, Entity, FocusHandle, FontWeight, KeyBinding, MouseButton,
+    MouseDownEvent, Render, SharedString, Window, WindowBounds, WindowHandle, WindowOptions,
+    actions, div, prelude::*, px, size,
 };
 use gpui_component::input::{InputState, Textarea, TextareaState};
 

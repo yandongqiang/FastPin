@@ -1,20 +1,19 @@
-use windows::core::{GUID, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+    NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
+    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChangeWindowMessageFilterEx, LoadIconW, LoadImageW, RegisterWindowMessageW, HICON,
-    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MSGFLT_ALLOW, WM_LBUTTONUP,
-    WM_RBUTTONUP,
+    ChangeWindowMessageFilterEx, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED,
+    LoadIconW, LoadImageW, MSGFLT_ALLOW, RegisterWindowMessageW, WM_LBUTTONUP, WM_RBUTTONUP,
 };
+use windows::core::{GUID, PCWSTR};
 
 use crate::error::Result;
 use crate::hotkey;
-use crate::platform::tray_menu::{ID_CLOSE_ALL, ID_COPY, ID_EXIT, ID_FULL, ID_REGION, ID_SETTINGS};
 use crate::platform::WM_TRAYICON;
+use crate::platform::tray_menu::{ID_CLOSE_ALL, ID_COPY, ID_EXIT, ID_FULL, ID_REGION, ID_SETTINGS};
 
 /// Stable identity for the notification icon. Windows keys the user's
 /// "always show" setting on a GUID, and a GUID (rather than the per-process

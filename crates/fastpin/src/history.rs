@@ -12,8 +12,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -55,10 +55,10 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
 /// which flushes the rename before the history index is considered committed.
 #[cfg(windows)]
 fn replace_file(from: &Path, to: &Path) -> Result<()> {
-    use windows::core::HSTRING;
     use windows::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
+    use windows::core::HSTRING;
 
     let from = HSTRING::from(from.as_os_str());
     let to = HSTRING::from(to.as_os_str());
@@ -786,10 +786,10 @@ pub fn startup_maintenance() {
         if let Err(e) = store.cleanup_pending() {
             crate::perf::log_app(&format!("history cleanup failed: {e}"));
         }
-        if settings.history.enabled {
-            if let Err(e) = store.prune(&settings.history.retention()) {
-                crate::perf::log_app(&format!("history prune failed: {e}"));
-            }
+        if settings.history.enabled
+            && let Err(e) = store.prune(&settings.history.retention())
+        {
+            crate::perf::log_app(&format!("history prune failed: {e}"));
         }
     }
 }

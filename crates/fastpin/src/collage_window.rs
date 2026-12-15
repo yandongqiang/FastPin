@@ -7,22 +7,22 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{Datelike, Local, Timelike};
 use gpui::{
-    actions, div, img, prelude::*, px, size, App, Bounds, Context, CursorStyle, FocusHandle,
-    Focusable, FontWeight, ImageSource, KeyBinding, MouseButton, Render, RenderImage, SharedString,
-    Window, WindowBounds, WindowHandle, WindowOptions,
+    App, Bounds, Context, CursorStyle, FocusHandle, Focusable, FontWeight, ImageSource, KeyBinding,
+    MouseButton, Render, RenderImage, SharedString, Window, WindowBounds, WindowHandle,
+    WindowOptions, actions, div, img, prelude::*, px, size,
 };
 use gpui_component::scroll::ScrollableElement;
 
 use crate::codec::write_png_file;
 use crate::collage::{
-    calculate_collage_layout, calculate_pdf_composed_page, pdf_page_count, CollageItem,
-    CollageLayout, CollageSettings, Direction, PdfComposedPage, PdfSettings, RectPx, Sizing,
-    StitchingMethod, TemplateType,
+    CollageItem, CollageLayout, CollageSettings, Direction, PdfComposedPage, PdfSettings, RectPx,
+    Sizing, StitchingMethod, TemplateType, calculate_collage_layout, calculate_pdf_composed_page,
+    pdf_page_count,
 };
 use crate::overlay::theme;
 use printpdf::{ColorBits, ColorSpace, Image, ImageFilter, ImageXObject, Mm, PdfDocument, Px};
@@ -940,17 +940,17 @@ impl CollageWindowView {
     }
 
     fn on_remove_selected(&mut self, _: &RemoveCollageImage, cx: &mut Context<Self>) {
-        if let Some(idx) = self.selected_index {
-            if idx < self.images.len() {
-                self.images.remove(idx);
-                if self.images.is_empty() {
-                    self.selected_index = None;
-                } else if idx >= self.images.len() {
-                    self.selected_index = Some(self.images.len() - 1);
-                }
-                self.status = SharedString::from("已移除选中图片");
-                self.recalc_all(cx);
+        if let Some(idx) = self.selected_index
+            && idx < self.images.len()
+        {
+            self.images.remove(idx);
+            if self.images.is_empty() {
+                self.selected_index = None;
+            } else if idx >= self.images.len() {
+                self.selected_index = Some(self.images.len() - 1);
             }
+            self.status = SharedString::from("已移除选中图片");
+            self.recalc_all(cx);
         }
     }
 

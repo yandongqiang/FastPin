@@ -25,8 +25,8 @@ pub mod segments;
 mod ui;
 
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use gpui::App;
@@ -218,8 +218,8 @@ pub fn shutdown_blocking(timeout: Duration) {
 
 /// Windows build 号（注册表 `CurrentBuildNumber`，不受兼容清单影响）。
 fn os_build() -> Option<u32> {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
     use windows::core::w;
-    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
     let mut buf = [0u16; 32];
     let mut len = (buf.len() * 2) as u32;
     // SAFETY: `buf` / `len` are locals describing a writable buffer of `len` bytes;
@@ -392,7 +392,7 @@ fn ensure_ffmpeg(rx: &Receiver<Cmd>) -> Result<(), Phase> {
                     set_phase(Phase::Downloading);
                 }
                 Ok(Cmd::Cancel | Cmd::Discard | Cmd::Stop) | Err(_) => {
-                    return Err(Phase::Cancelled)
+                    return Err(Phase::Cancelled);
                 }
                 Ok(_) => continue,
             }
@@ -430,8 +430,8 @@ fn now_stamp() -> (String, String) {
 }
 
 fn free_bytes(dir: &std::path::Path) -> Option<u64> {
-    use windows::core::HSTRING;
     use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::core::HSTRING;
     let mut free = 0u64;
     let p = HSTRING::from(dir.as_os_str());
     // SAFETY: `p` is a NUL-terminated wide string alive for the call; `free` is a local

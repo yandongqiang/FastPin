@@ -11,8 +11,7 @@ use crate::translate::{endpoint, message_content, post_json_vision, recognition_
 
 /// snow-shot `tableVisionPrompt()` —— 输出单个语义 HTML 表格片段，合并单元格
 /// 用 rowspan/colspan 且左上角只输出一次。移植时保持措辞一致以获得相同行为。
-pub const TABLE_VISION_PROMPT: &str =
-    "Convert the table in this image into a single semantic HTML table fragment. \
+pub const TABLE_VISION_PROMPT: &str = "Convert the table in this image into a single semantic HTML table fragment. \
 Output only the <table> element, with no prose or code fence. Use only <table>, <thead>, <tbody>, \
 <tfoot>, <tr>, <th>, <td> and <br>. Represent merged cells with rowspan and colspan attributes; \
 output the merged cell's content only once in its top-left cell. Preserve the exact text and \

@@ -744,27 +744,31 @@ mod tests {
         assert_eq!((a.area.w, a.area.h), (160, 140));
         assert_eq!((a.crop.right, a.crop.bottom), (0, 0));
         // 太小。
-        assert!(monitor_area(
-            mon(),
-            PxRect {
-                x: 0,
-                y: 0,
-                w: 63,
-                h: 500
-            }
-        )
-        .is_none());
+        assert!(
+            monitor_area(
+                mon(),
+                PxRect {
+                    x: 0,
+                    y: 0,
+                    w: 63,
+                    h: 500
+                }
+            )
+            .is_none()
+        );
         // 不相交。
-        assert!(monitor_area(
-            mon(),
-            PxRect {
-                x: 3000,
-                y: 0,
-                w: 100,
-                h: 100
-            }
-        )
-        .is_none());
+        assert!(
+            monitor_area(
+                mon(),
+                PxRect {
+                    x: 3000,
+                    y: 0,
+                    w: 100,
+                    h: 100
+                }
+            )
+            .is_none()
+        );
         // 整屏：crop 全 0。
         assert!(monitor_area(mon(), mon()).unwrap().crop.is_empty());
     }
@@ -844,18 +848,26 @@ mod tests {
              :width=-2:height=-2:max_framerate=30:capture_cursor=1:capture_border=0:display_border=0,\
              scale_d3d11=format=nv12[v]"
         );
-        assert!(video_filter(&region_plan(Encoder::Qsv))
-            .unwrap()
-            .ends_with(",scale_d3d11=format=nv12,hwmap=derive_device=qsv,format=qsv[v]"));
-        assert!(video_filter(&region_plan(Encoder::Amf))
-            .unwrap()
-            .ends_with(",scale_d3d11=format=nv12[v]"));
-        assert!(video_filter(&region_plan(Encoder::Mf))
-            .unwrap()
-            .ends_with(",hwdownload,format=bgra,format=nv12[v]"));
-        assert!(video_filter(&region_plan(Encoder::X264))
-            .unwrap()
-            .ends_with(",hwdownload,format=bgra,format=yuv420p[v]"));
+        assert!(
+            video_filter(&region_plan(Encoder::Qsv))
+                .unwrap()
+                .ends_with(",scale_d3d11=format=nv12,hwmap=derive_device=qsv,format=qsv[v]")
+        );
+        assert!(
+            video_filter(&region_plan(Encoder::Amf))
+                .unwrap()
+                .ends_with(",scale_d3d11=format=nv12[v]")
+        );
+        assert!(
+            video_filter(&region_plan(Encoder::Mf))
+                .unwrap()
+                .ends_with(",hwdownload,format=bgra,format=nv12[v]")
+        );
+        assert!(
+            video_filter(&region_plan(Encoder::X264))
+                .unwrap()
+                .ends_with(",hwdownload,format=bgra,format=yuv420p[v]")
+        );
     }
 
     #[test]
@@ -898,9 +910,11 @@ mod tests {
              scale_d3d11=width=3840:height=2160:format=nv12[v]"
         );
         p.encoder = Encoder::X264;
-        assert!(video_filter(&p)
-            .unwrap()
-            .ends_with("hwdownload,format=bgra,scale=3840:2160,format=yuv420p[v]"));
+        assert!(
+            video_filter(&p)
+                .unwrap()
+                .ends_with("hwdownload,format=bgra,scale=3840:2160,format=yuv420p[v]")
+        );
         // 找不到 DXGI 输出序号就不能用 ddagrab。
         p.source = Source::Monitor {
             hmonitor: 1,
@@ -925,9 +939,11 @@ mod tests {
         let a = get(Encoder::X264, Quality::Standard);
         assert!(a.contains("-g 60 -bf 0"), "{a}");
         assert!(get(Encoder::Nvenc, Quality::Standard).contains("-g 60"));
-        assert!(encoder_args(Encoder::Amf, Quality::Standard, 60)
-            .join(" ")
-            .contains("-g 120"));
+        assert!(
+            encoder_args(Encoder::Amf, Quality::Standard, 60)
+                .join(" ")
+                .contains("-g 120")
+        );
         assert_eq!(Quality::from_key("bogus"), Quality::Standard);
         assert_eq!(Quality::from_key("high"), Quality::High);
     }
@@ -943,7 +959,9 @@ mod tests {
         assert!(j.contains(
             "-f s16le -ar 48000 -ac 2 -thread_queue_size 1024 -handle 1234 -i handle: -filter_complex gfxcapture="
         ));
-        assert!(j.contains("-map [v] -map 0:a -af aresample=async=1:first_pts=0 -c:a aac -b:a 160k -c:v h264_nvenc"));
+        assert!(j.contains(
+            "-map [v] -map 0:a -af aresample=async=1:first_pts=0 -c:a aac -b:a 160k -c:v h264_nvenc"
+        ));
         assert!(j.ends_with("-fps_mode cfr -r 30 -f matroska -y C:\\t\\seg-0001.mkv"));
         let a = record_args(&p, None, "x.mkv").unwrap().join(" ");
         assert!(!a.contains("-map 0:a"));
@@ -976,9 +994,11 @@ mod tests {
             probe_args(Encoder::Nvenc).join(" "),
             "-hide_banner -nostats -loglevel error -f lavfi -i color=black:s=256x256:r=30 -frames:v 3 -pix_fmt nv12 -c:v h264_nvenc -f null -"
         );
-        assert!(probe_args(Encoder::X264)
-            .join(" ")
-            .contains("-pix_fmt yuv420p -c:v libx264"));
+        assert!(
+            probe_args(Encoder::X264)
+                .join(" ")
+                .contains("-pix_fmt yuv420p -c:v libx264")
+        );
     }
 
     #[test]
@@ -1042,8 +1062,10 @@ mod tests {
         assert!(concat_args("l.txt", "o.mp4.part").join(" ").contains(
             "-f concat -safe 0 -i l.txt -map 0 -c copy -movflags +faststart -f mp4 -y o.mp4.part"
         ));
-        assert!(remux_args("s.mkv", "o.mp4.part")
-            .join(" ")
-            .contains("-i s.mkv -map 0 -c copy -movflags +faststart -f mp4 -y o.mp4.part"));
+        assert!(
+            remux_args("s.mkv", "o.mp4.part")
+                .join(" ")
+                .contains("-i s.mkv -map 0 -c copy -movflags +faststart -f mp4 -y o.mp4.part")
+        );
     }
 }

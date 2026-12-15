@@ -11,25 +11,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::ERROR_CANCELLED;
 use windows::Win32::Networking::WinHttp::{
-    WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryHeaders, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-    WinHttpSetTimeouts, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
     WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_OPTION_REDIRECT_POLICY,
     WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::PCWSTR;
 
 use crate::error::{Error, Result};
 // 下载进度与流式写入由 `net` 统一实现，更新包下载复用这套上限与写入器。
 pub use crate::net::DownloadProgress;
 use crate::net::{
-    content_length_within_limit, is_redirect, resolve_redirect_with, stream_body_to_file,
-    strict_host, MAX_DOWNLOAD_BYTES,
+    MAX_DOWNLOAD_BYTES, content_length_within_limit, is_redirect, resolve_redirect_with,
+    stream_body_to_file, strict_host,
 };
 
 /// `owner/repo` of the GitHub project that publishes releases.
@@ -691,9 +691,9 @@ fn verify_authenticode(path: &Path) -> Result<()> {
 fn authenticode_status(path: &Path) -> SignatureCheck {
     use windows::Win32::Foundation::{HANDLE, HWND};
     use windows::Win32::Security::WinTrust::{
-        WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
-        WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
-        WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+        WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
+        WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY,
+        WTD_UI_NONE, WinVerifyTrust,
     };
     let wide = nul_terminated(&path.to_string_lossy());
     let mut file = WINTRUST_FILE_INFO {
@@ -1467,11 +1467,10 @@ mod tests {
         assert!(signature_allows_launch(&SignatureCheck::Unsigned, false).is_ok());
         assert!(signature_allows_launch(&SignatureCheck::Unsigned, true).is_err());
         for require in [false, true] {
-            assert!(signature_allows_launch(
-                &SignatureCheck::Invalid(TRUST_E_BAD_DIGEST.0),
-                require
-            )
-            .is_err());
+            assert!(
+                signature_allows_launch(&SignatureCheck::Invalid(TRUST_E_BAD_DIGEST.0), require)
+                    .is_err()
+            );
         }
     }
 

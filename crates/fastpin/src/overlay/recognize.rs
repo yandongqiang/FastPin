@@ -158,14 +158,14 @@ impl OverlayView {
         self.recog.recognition_in_flight = true;
         cx.notify();
         // 选区重画会推进 result_seq；回执序号不一致时直接丢弃。
-        let gen = self.recog.result_seq;
-        self.ocr_attempt(cx, gen, false);
+        let result_gen = self.recog.result_seq;
+        self.ocr_attempt(cx, result_gen, false);
     }
 
     /// 一次「截屏 + 识别」尝试。截屏失败重试一次；识别返回空（但没有报错）时
     /// 重新截屏 + 识别一次，避免「一次成功下一次不成功」。`retried` 防无限递归；
     /// `recognition_in_flight` 贯穿整轮尝试，结束时复位。
-    fn ocr_attempt(&mut self, cx: &mut Context<Self>, gen: u64, retried: bool) {
+    fn ocr_attempt(&mut self, cx: &mut Context<Self>, result_gen: u64, retried: bool) {
         let captured = match self.selection_pixels(cx) {
             Ok(pixels) => Ok(pixels),
             Err(first) => {
@@ -191,9 +191,9 @@ impl OverlayView {
             // 结果窗口要新建窗口，不能在实体自己的 update 里借用同一个窗口，
             // 否则 gpui 会 double-lease。先只在 update 里改面板，再回到 App 层。
             let update = this.update(cx, |this, cx| -> Option<String> {
-                let accept = should_accept_result(gen, this.recog.result_seq) && this.visible;
+                let accept = should_accept_result(result_gen, this.recog.result_seq) && this.visible;
                 crate::perf::log_diag(&format!(
-                    "ocr done len={recognized_len} accept={accept} gen={gen} seq={} retried={retried} err={}",
+                    "ocr done len={recognized_len} accept={accept} gen={result_gen} seq={} retried={retried} err={}",
                     this.recog.result_seq,
                     recognized
                         .as_ref()
@@ -217,7 +217,7 @@ impl OverlayView {
                     Ok(_) => {
                         // 没有报错但识别为空：重新截屏 + 识别一次（应对偶发空读回）。
                         if !retried {
-                            this.ocr_attempt(cx, gen, true);
+                            this.ocr_attempt(cx, result_gen, true);
                         } else {
                             this.recog.recognition_in_flight = false;
                             this.show_panel(OCR_TITLE, "未识别到文字".into(), false, cx);
@@ -269,7 +269,7 @@ impl OverlayView {
         };
         self.show_panel(TRANSLATE_TITLE, "翻译中…".into(), true, cx);
         // 同 OCR：先记下序号，回执过期就不写面板。
-        let gen = self.recog.result_seq;
+        let result_gen = self.recog.result_seq;
         let task = cx.background_spawn(async move {
             // 本地翻译只吃文字：先 OCR（本地模型，或用户自己选的云端 OCR），
             // 识别失败或没文字就直接报错，不把截图交给云端视觉翻译兜底。
@@ -287,19 +287,18 @@ impl OverlayView {
                 }
                 return crate::translate::translate(&source);
             }
-            if crate::ocr::models_available() {
-                if let Ok(source) = crate::ocr::recognize(&px, w, h, stride) {
-                    if !source.trim().is_empty() {
-                        return crate::translate::translate(&source);
-                    }
-                }
+            if crate::ocr::models_available()
+                && let Ok(source) = crate::ocr::recognize(&px, w, h, stride)
+                && !source.trim().is_empty()
+            {
+                return crate::translate::translate(&source);
             }
             crate::translate::translate_image(&px, w, h, stride)
         });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
-                if !should_accept_result(gen, this.recog.result_seq) || !this.visible {
+                if !should_accept_result(result_gen, this.recog.result_seq) || !this.visible {
                     return;
                 }
                 match outcome {
@@ -324,12 +323,12 @@ impl OverlayView {
             }
         };
         self.show_panel("条码识别", "识别中…".into(), true, cx);
-        let gen = self.recog.result_seq;
+        let result_gen = self.recog.result_seq;
         let task = cx.background_spawn(async move { crate::barcode::recognize(&px, w, h, stride) });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
-                if !should_accept_result(gen, this.recog.result_seq) || !this.visible {
+                if !should_accept_result(result_gen, this.recog.result_seq) || !this.visible {
                     return;
                 }
                 match outcome {

@@ -26,7 +26,7 @@ struct ComApartment {
 
 impl ComApartment {
     fn join() -> Self {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
         // S_OK / S_FALSE 都算成功，需要和一次 CoUninitialize 配对；
         // RPC_E_CHANGED_MODE（线程已经是 STA）则不配对。
         // SAFETY: FFI only; reserved pointer is None. The guard is a local in the

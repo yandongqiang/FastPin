@@ -147,10 +147,10 @@ impl SettingsView {
             // 不会变成无人认领的孤儿文件。
             let downloaded = outcome.as_ref().ok().map(|(path, _)| path.clone());
             let _ = tx.send(Msg::Done(outcome.map_err(|e| e.to_string())));
-            if worker_cancel.load(Ordering::Acquire) {
-                if let Some(path) = downloaded {
-                    let _ = std::fs::remove_file(path);
-                }
+            if worker_cancel.load(Ordering::Acquire)
+                && let Some(path) = downloaded
+            {
+                let _ = std::fs::remove_file(path);
             }
             flag.store(true, Ordering::Release);
         });
@@ -227,11 +227,11 @@ impl SettingsView {
         let Some(path) = self.updater.installer.clone() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            if let Err(e) = crate::settings::system::open_folder(parent) {
-                self.fail(format!("打开下载目录失败：{e}"));
-                cx.notify();
-            }
+        if let Some(parent) = path.parent()
+            && let Err(e) = crate::settings::system::open_folder(parent)
+        {
+            self.fail(format!("打开下载目录失败：{e}"));
+            cx.notify();
         }
     }
 

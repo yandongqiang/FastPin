@@ -359,15 +359,14 @@ pub fn strip_code_fence(source: &str) -> &str {
     };
     // 常规围栏：语言标识单独占一行。只有看起来确实是语言标识时才跳过，
     // 避免误吃以字母开头的内容。
-    if let Some((lang, body)) = rest.split_once('\n') {
-        if !lang.is_empty()
-            && lang.len() <= 16
-            && lang
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-')
-        {
-            rest = body;
-        }
+    if let Some((lang, body)) = rest.split_once('\n')
+        && !lang.is_empty()
+        && lang.len() <= 16
+        && lang
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-')
+    {
+        rest = body;
     }
     rest = rest.trim_start();
     // 单行围栏：```html<table>…</table>``` —— 以前要求语言标识后有换行，
@@ -504,10 +503,10 @@ impl<'a> HtmlTableScanner<'a> {
     }
     fn flush_row(&mut self) {
         self.flush_cell();
-        if let Some(row) = self.current_row.take() {
-            if !row.cells.is_empty() {
-                self.rows.push(row);
-            }
+        if let Some(row) = self.current_row.take()
+            && !row.cells.is_empty()
+        {
+            self.rows.push(row);
         }
     }
 

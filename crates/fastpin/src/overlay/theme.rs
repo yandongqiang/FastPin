@@ -17,7 +17,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-use gpui::{hsla, rgb, App, Hsla, Pixels, SharedString};
+use gpui::{App, Hsla, Pixels, SharedString, hsla, rgb};
 use gpui_kit::component::{Theme, ThemeColor, ThemeMode, ThemeRegistry};
 
 /// Colours the chrome needs, already resolved from the theme's colour tokens.
@@ -64,11 +64,7 @@ fn store() -> &'static RwLock<Option<Palette>> {
 }
 
 fn darker(a: Hsla, b: Hsla) -> Hsla {
-    if a.l <= b.l {
-        a
-    } else {
-        b
-    }
+    if a.l <= b.l { a } else { b }
 }
 
 /// Maps the gpui-component theme onto the chrome palette.

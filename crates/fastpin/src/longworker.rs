@@ -14,14 +14,14 @@
 //! buffer across ticks, and a session that ends drops its [`LongWorker`], which
 //! cancels and (when it can) joins the thread.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
-use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::longcapture::{
-    Axis, ScrollReport, StallPhase, StallTracker, StitchError, MOTION_CHANGED,
+    Axis, MOTION_CHANGED, ScrollReport, StallPhase, StallTracker, StitchError,
 };
 use crate::orb_stitcher::OrbStitcher;
 
@@ -282,10 +282,10 @@ impl ResultGate {
         if done.epoch != self.epoch {
             return false;
         }
-        if let Some(applied) = self.applied_seq {
-            if done.seq <= applied {
-                return false;
-            }
+        if let Some(applied) = self.applied_seq
+            && done.seq <= applied
+        {
+            return false;
         }
         self.applied_seq = Some(done.seq);
         true

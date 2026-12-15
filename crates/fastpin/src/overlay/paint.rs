@@ -237,10 +237,11 @@ pub(super) fn paint_overlay(window: &mut Window, bounds: Bounds<Pixels>, paint: 
         }
         None => annotation::paint_preview(window, &preview, origin, scale),
     }
-    if phase == Phase::Selecting && show_magnifier {
-        if let Some(pixels) = mag {
-            paint_magnifier(window, bounds, mouse, pixels, scale);
-        }
+    if phase == Phase::Selecting
+        && show_magnifier
+        && let Some(pixels) = mag
+    {
+        paint_magnifier(window, bounds, mouse, pixels, scale);
     }
 }
 

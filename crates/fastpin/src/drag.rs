@@ -12,15 +12,15 @@
 
 use std::path::Path;
 
-use windows::core::{implement, Result as WinResult, BOOL, PCWSTR};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CoTaskMemFree, IDataObject, IEnumFORMATETC, DATADIR_GET};
+use windows::Win32::System::Com::{CoTaskMemFree, DATADIR_GET, IDataObject, IEnumFORMATETC};
 use windows::Win32::System::Ole::{
-    DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize, OleUninitialize, DROPEFFECT,
-    DROPEFFECT_COPY, DROPEFFECT_NONE,
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, DoDragDrop, IDropSource, IDropSource_Impl,
+    OleInitialize, OleUninitialize,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::{Common::ITEMIDLIST, SHCreateDataObject, SHParseDisplayName};
+use windows::core::{BOOL, PCWSTR, Result as WinResult, implement};
 
 /// What the drag loop ended with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

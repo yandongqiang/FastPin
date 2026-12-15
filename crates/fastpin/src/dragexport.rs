@@ -574,9 +574,11 @@ mod tests {
     fn the_file_budget_refuses_an_oversized_drag() {
         let mut retention = Retention::new();
         let path = std::env::temp_dir().join("fastpin-oversized.png");
-        assert!(retention
-            .reserve(path.clone(), MAX_RETAINED_BYTES)
-            .is_some());
+        assert!(
+            retention
+                .reserve(path.clone(), MAX_RETAINED_BYTES)
+                .is_some()
+        );
         // The budget is now fully committed.
         assert!(retention.reserve(path, 1).is_none());
     }

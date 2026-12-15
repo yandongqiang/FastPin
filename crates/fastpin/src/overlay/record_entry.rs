@@ -9,8 +9,8 @@
 //! 隐藏之后，遮罩本身也设了 `WDA_EXCLUDEFROMCAPTURE`。
 
 use super::*;
-use crate::record::cmdline::PxRect;
 use crate::record::Target;
+use crate::record::cmdline::PxRect;
 
 thread_local! {
     /// 下一次打开的遮罩是否为录屏模式；`CaptureOptions::from_config` 取走。
@@ -54,15 +54,14 @@ impl OverlayView {
             x: sel.x + sel.w / 2,
             y: sel.y + sel.h / 2,
         };
-        if let Some(hwnd) = picker::window_under_point(me, center) {
-            if let Some(r) = picker::real_window_rect(hwnd) {
-                if same_rect(sel, r) {
-                    return Target::Window {
-                        hwnd: hwnd.0 as isize,
-                        rect: sel,
-                    };
-                }
-            }
+        if let Some(hwnd) = picker::window_under_point(me, center)
+            && let Some(r) = picker::real_window_rect(hwnd)
+            && same_rect(sel, r)
+        {
+            return Target::Window {
+                hwnd: hwnd.0 as isize,
+                rect: sel,
+            };
         }
         Target::Region(sel)
     }

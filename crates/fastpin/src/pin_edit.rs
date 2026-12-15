@@ -12,14 +12,14 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{
-    div, prelude::*, px, size, App, AsyncApp, Bounds, Context, FocusHandle, Focusable,
-    Point as GpuiPoint, Render, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions,
+    App, AsyncApp, Bounds, Context, FocusHandle, Focusable, Point as GpuiPoint, Render, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div,
+    prelude::*, px, size,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, WS_EX_NOACTIVATE,
+    GWL_EXSTYLE, GetWindowLongPtrW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW,
+    SetWindowPos, WS_EX_NOACTIVATE,
 };
 
 use crate::geom::Rect;
@@ -29,7 +29,7 @@ use crate::overlay::composite::apply_annotations;
 use crate::overlay::editor::{Element, TextFrame, Tool};
 use crate::overlay::{theme, toolbar};
 use crate::pin::{self, TileSnapshot};
-use crate::pin_snap::{compose, crop, layout, tile_dest, IRect, TileImage};
+use crate::pin_snap::{IRect, TileImage, compose, crop, layout, tile_dest};
 
 /// The pin toolbar: every annotation tool of the capture overlay
 /// (`toolbar::PHASE1_ITEMS`, same order), without the capture-only actions
@@ -985,12 +985,13 @@ mod tests {
         edit.commit_drafts();
         assert!(edit.ann.text.is_none());
         assert_eq!(edit.ann.session.elements.len(), 2);
-        assert!(edit
-            .ann
-            .session
-            .elements
-            .iter()
-            .any(|el| matches!(&el.shape, Shape::Text { text, .. } if text == "export")));
+        assert!(
+            edit.ann
+                .session
+                .elements
+                .iter()
+                .any(|el| matches!(&el.shape, Shape::Text { text, .. } if text == "export"))
+        );
         let out = flatten(&edit.ann.session.elements, &[tile(1, 0, 100, 100, 1.0)]);
         assert_eq!(out.len(), 1);
         assert!(marked(&out[0].1) > 0);

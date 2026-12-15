@@ -178,8 +178,10 @@ mod tests {
         .unwrap();
         assert_eq!(out, "[File]\n文件\n[Edit]");
         assert_eq!(f.0.len(), 2, "中文行已是目标语言，不送模型");
-        assert!(f.0[0]
-            .contains("Translate the following text from English to Simplified Chinese.\nFile"));
+        assert!(
+            f.0[0]
+                .contains("Translate the following text from English to Simplified Chinese.\nFile")
+        );
     }
 
     #[test]

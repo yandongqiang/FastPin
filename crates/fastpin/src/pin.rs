@@ -19,31 +19,31 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    actions, canvas, div, img, prelude::*, px, size, App, AsyncApp, Bounds, ClipboardItem, Context,
-    CursorStyle, DispatchPhase, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable,
-    ImageSource, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point as GpuiPoint, Render, RenderImage, ScrollDelta, ScrollEvent,
-    UTF16Selection, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
+    App, AsyncApp, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementInputHandler,
+    EntityInputHandler, FocusHandle, Focusable, ImageSource, KeyBinding, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point as GpuiPoint, Render, RenderImage,
+    ScrollDelta, ScrollEvent, UTF16Selection, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowHandle, WindowOptions, actions, canvas, div, img, prelude::*, px, size,
 };
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CallWindowProcW, CreatePopupMenu, DefWindowProcW, DeferWindowPos,
-    DestroyMenu, EndDeferWindowPos, GetClientRect, GetCursorPos, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, InsertMenuW, MessageBoxW, PostMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, GWL_EXSTYLE, GWL_STYLE,
-    GWL_WNDPROC, HWND_NOTOPMOST, HWND_TOPMOST, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK,
-    MB_OKCANCEL, MB_SETFOREGROUND, MF_BYPOSITION, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, SM_CXDRAG, SM_CYDRAG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SYSTEM_METRICS_INDEX, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NCHITTEST, WNDPROC, WS_EX_TRANSPARENT, WS_THICKFRAME,
+    DestroyMenu, EndDeferWindowPos, GWL_EXSTYLE, GWL_STYLE, GWL_WNDPROC, GetClientRect,
+    GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST,
+    InsertMenuW, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_OKCANCEL, MB_SETFOREGROUND,
+    MF_BYPOSITION, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MessageBoxW, PostMessageW,
+    SM_CXDRAG, SM_CYDRAG, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_METRICS_INDEX, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, WM_NCHITTEST, WNDPROC, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
+use windows::core::PCWSTR;
 
 use crate::geom::{Point, Rect};
 use crate::overlay::annotate;
@@ -51,10 +51,10 @@ use crate::overlay::annotation::{self, TextKey, TextKeyMods};
 use crate::overlay::theme;
 use crate::pin_edit;
 use crate::pin_snap::{
-    are_adjacent, compose, find_snap, flatten_gaps, rounded_rect, zoom_rect, IRect, Side,
-    SnapRules, Tile, TileImage,
+    IRect, Side, SnapRules, Tile, TileImage, are_adjacent, compose, find_snap, flatten_gaps,
+    rounded_rect, zoom_rect,
 };
-use crate::platform::{hook_target, WM_FASTPIN_PIN_MENU};
+use crate::platform::{WM_FASTPIN_PIN_MENU, hook_target};
 
 actions!(
     pin,
@@ -1652,34 +1652,34 @@ impl PinView {
             })
             .is_some_and(|(a, b)| are_adjacent(a, b, MIN_SHARED_EDGE));
         if flush && !target_editing {
-            if let Some(target) = entry(p.target) {
-                if let (Ok(view), Some(other), Some(me)) = (
+            if let Some(target) = entry(p.target)
+                && let (Ok(view), Some(other), Some(me)) = (
                     target.handle.read(cx),
                     client_rect(target.hwnd),
                     client_rect(crate::platform::hwnd_of(window)),
-                ) {
-                    let target = view.precise_rect(other);
-                    let mut rect = self.precise_rect(me);
-                    match p.side {
-                        Side::Right => rect.x = target.right(),
-                        Side::Left => rect.x = target.x - rect.width,
-                        Side::Bottom => rect.y = target.bottom(),
-                        Side::Top => rect.y = target.y - rect.height,
-                    }
-                    if matches!(p.side, Side::Right | Side::Left) {
-                        if me.top == other.top {
-                            rect.y = target.y;
-                        } else if me.bottom == other.bottom {
-                            rect.y = target.bottom() - rect.height;
-                        }
-                    } else if me.left == other.left {
-                        rect.x = target.x;
-                    } else if me.right == other.right {
-                        rect.x = target.right() - rect.width;
-                    }
-                    self.layout_rect = Some(rect);
-                    set_client_rect(crate::platform::hwnd_of(window), rounded_rect(rect));
+                )
+            {
+                let target = view.precise_rect(other);
+                let mut rect = self.precise_rect(me);
+                match p.side {
+                    Side::Right => rect.x = target.right(),
+                    Side::Left => rect.x = target.x - rect.width,
+                    Side::Bottom => rect.y = target.bottom(),
+                    Side::Top => rect.y = target.y - rect.height,
                 }
+                if matches!(p.side, Side::Right | Side::Left) {
+                    if me.top == other.top {
+                        rect.y = target.y;
+                    } else if me.bottom == other.bottom {
+                        rect.y = target.bottom() - rect.height;
+                    }
+                } else if me.left == other.left {
+                    rect.x = target.x;
+                } else if me.right == other.right {
+                    rect.x = target.right() - rect.width;
+                }
+                self.layout_rect = Some(rect);
+                set_client_rect(crate::platform::hwnd_of(window), rounded_rect(rect));
             }
             link(self.id, p.target);
             // Membership decides which tile carries the ✕.
@@ -1900,11 +1900,11 @@ impl PinView {
         // Edge hot zones beat the move drag: pressing the border resizes,
         // pressing inside moves. `lock` gates both gestures independently.
         let lock = pin_lock();
-        if lock != crate::config::PinLock::Size {
-            if let Some(edge) = self.resize_edge_under(window, event.position) {
-                self.begin_resize(edge, event.position, window, cx);
-                return;
-            }
+        if lock != crate::config::PinLock::Size
+            && let Some(edge) = self.resize_edge_under(window, event.position)
+        {
+            self.begin_resize(edge, event.position, window, cx);
+            return;
         }
         if lock != crate::config::PinLock::Position {
             let hwnd = crate::platform::hwnd_of(window);
@@ -2725,16 +2725,15 @@ impl Render for PinView {
             edit_paint = Some((preview, offset, input));
         }
         // Border hot zones show the resize cursor; a drag in progress keeps it.
-        if editing.is_none() {
-            if let Some(c) = self
+        if editing.is_none()
+            && let Some(c) = self
                 .resize
                 .as_ref()
                 .map(|r| r.edge)
                 .or(self.hover_edge)
                 .and_then(ResizeEdge::cursor)
-            {
-                cursor = c;
-            }
+        {
+            cursor = c;
         }
         // Drags and strokes must keep flowing once the cursor leaves this
         // window (mouse capture delivers them), but element listeners are

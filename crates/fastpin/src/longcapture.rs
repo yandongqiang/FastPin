@@ -8,7 +8,7 @@
 //! ported from the C# `FastPin.Core.LongCapture` used to live here; they had
 //! no callers left and were removed.
 
-use crate::image_budget::{BudgetError, BUDGET};
+use crate::image_budget::{BUDGET, BudgetError};
 
 /// A frame that changed at least this fraction of its sampled pixels is
 /// *moving*. Only a frame below this may count towards a pause: a slow scroll,

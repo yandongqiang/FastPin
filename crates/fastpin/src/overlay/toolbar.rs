@@ -771,16 +771,16 @@ pub fn place_panel_with_policy(
 
     // Remember: the stored corner wins. Keep at least the minimum body on screen
     // by clamping y before deriving the body height from the remaining room.
-    if policy == PanelPosition::Remember {
-        if let Some((x, y)) = remembered {
-            let min_room = chrome + body_min;
-            let y = y.clamp(mon_t, (mon_b - min_room).max(mon_t));
-            return PanelPlacement {
-                x: clamp_x(x),
-                y: PanelY::Top(y),
-                body_max_h: fit(mon_b - y),
-            };
-        }
+    if policy == PanelPosition::Remember
+        && let Some((x, y)) = remembered
+    {
+        let min_room = chrome + body_min;
+        let y = y.clamp(mon_t, (mon_b - min_room).max(mon_t));
+        return PanelPlacement {
+            x: clamp_x(x),
+            y: PanelY::Top(y),
+            body_max_h: fit(mon_b - y),
+        };
     }
 
     // Left / Right: fixed horizontal edge. y hugs the toolbar when it sits

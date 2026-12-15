@@ -5,16 +5,16 @@
 
 use std::ffi::c_void;
 
-use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Security::Credentials::{PasswordCredential, PasswordVault};
 #[cfg(test)]
 use windows::Win32::Networking::WinHttp::WINHTTP_INTERNET_SCHEME_HTTP;
 use windows::Win32::Networking::WinHttp::{
-    WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryHeaders, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
     URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
     WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryHeaders, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
 };
+use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 use crate::config;
 use crate::error::{Error, Result};
@@ -121,8 +121,7 @@ pub fn translation_api() -> Result<CloudApiConfig> {
 }
 
 /// 本地翻译模式下遇到只有云端能做的事（整图视觉翻译）时的提示。
-pub const LOCAL_NEEDS_CLOUD: &str =
-    "当前使用本地翻译：本地模型只能翻译文字，需要先安装本地 OCR 模型（设置 → 文本识别），或在 设置 → 云服务 中改用云端 API。";
+pub const LOCAL_NEEDS_CLOUD: &str = "当前使用本地翻译：本地模型只能翻译文字，需要先安装本地 OCR 模型（设置 → 文本识别），或在 设置 → 云服务 中改用云端 API。";
 
 /// Whether translation runs on the local model (设置 → 云服务 → 翻译引擎).
 pub fn uses_local_translation() -> bool {
@@ -297,10 +296,10 @@ fn set_api_key_in(resource: &str, key: &str) -> Result<()> {
         vault.Add(&cred)?;
         Ok(())
     })();
-    if result.is_err() {
-        if let Some(cred) = old.as_ref() {
-            let _ = vault.Add(cred);
-        }
+    if result.is_err()
+        && let Some(cred) = old.as_ref()
+    {
+        let _ = vault.Add(cred);
     }
     result
 }
@@ -426,10 +425,10 @@ pub(crate) fn migrate_legacy_vault() -> Vec<String> {
         }
         MigrationDecision::ReplaceEmptyCurrent(key) => {
             // current 已确认为空，Add 不接受同名条目：先删坏条目再补写。
-            if let Some(cred) = existing {
-                if let Err(e) = vault.Remove(&cred) {
-                    return vec![format!("vault: could not remove empty FastPin entry ({e})")];
-                }
+            if let Some(cred) = existing
+                && let Err(e) = vault.Remove(&cred)
+            {
+                return vec![format!("vault: could not remove empty FastPin entry ({e})")];
             }
             let cred = match PasswordCredential::CreatePasswordCredential(
                 &current,

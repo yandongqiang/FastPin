@@ -489,15 +489,17 @@ impl SettingsView {
     pub(super) fn page_translate(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // 已保存的 API 列表：点击一条把它的配置载入子选项表单；「新增 API」
         // 清空表单，填好后点「保存设置」生成一条新记录。
-        let mut api_options: Vec<gpui::Stateful<gpui::Div>> = vec![widgets::select_option(
-            SharedString::from("api-new"),
-            "＋ 新增 API…",
-            self.translate.editing_api_id.is_empty() && !self.translate.api_editor_open,
-        )
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| this.new_api(cx)),
-        )];
+        let mut api_options: Vec<gpui::Stateful<gpui::Div>> = vec![
+            widgets::select_option(
+                SharedString::from("api-new"),
+                "＋ 新增 API…",
+                self.translate.editing_api_id.is_empty() && !self.translate.api_editor_open,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.new_api(cx)),
+            ),
+        ];
         for api in &self.settings.translation.apis {
             let id = api.id.clone();
             api_options.push(

@@ -18,7 +18,7 @@ pub mod profile;
 pub mod prompt;
 mod server;
 
-use crate::sidecar::{download, fetch, zip, Hosts, RemoteFile};
+use crate::sidecar::{Hosts, RemoteFile, download, fetch, zip};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -102,11 +102,7 @@ fn model_installed(profile: &ModelProfile) -> bool {
 pub fn current_profile() -> &'static ModelProfile {
     let tier = crate::config::get().translation.local.tier;
     let p = profile::profile_for(&tier);
-    if p.available {
-        p
-    } else {
-        &profile::HAIDASS
-    }
+    if p.available { p } else { &profile::HAIDASS }
 }
 
 /// 设置页显示的安装状态。
@@ -168,10 +164,11 @@ static INSTALLED_CACHE: Mutex<Option<InstalledCache>> = Mutex::new(None);
 /// （是否已安装，缺的 CRT DLL）
 fn installed_cached(profile: &'static ModelProfile) -> (bool, Vec<&'static str>) {
     let mut g = INSTALLED_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((at, tier, ok, missing)) = g.as_ref() {
-        if *tier == profile.tier && at.elapsed() < Duration::from_secs(2) {
-            return (*ok, missing.clone());
-        }
+    if let Some((at, tier, ok, missing)) = g.as_ref()
+        && *tier == profile.tier
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        return (*ok, missing.clone());
     }
     let ok = runtime_installed() && model_installed(profile);
     let missing = if ok { crt_missing() } else { Vec::new() };
@@ -186,10 +183,10 @@ fn invalidate_installed_cache() {
 /// 便宜的状态查询，设置页可以频繁调用。
 pub fn status(profile: &'static ModelProfile) -> InstallState {
     let (running, state) = with_job(|j| (j.running, j.state.clone()));
-    if let Some(state) = state {
-        if running || matches!(state, InstallState::Error(_)) {
-            return state;
-        }
+    if let Some(state) = state
+        && (running || matches!(state, InstallState::Error(_)))
+    {
+        return state;
     }
     let (installed, missing) = installed_cached(profile);
     if installed && !missing.is_empty() {

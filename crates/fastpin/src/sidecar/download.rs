@@ -198,9 +198,11 @@ mod tests {
         assert!(installed(&dest, 3) && !part.exists());
 
         fs::write(&part, b"abd").unwrap();
-        assert!(finish(&part, &dest, 3, sha)
-            .unwrap_err()
-            .contains("SHA-256"));
+        assert!(
+            finish(&part, &dest, 3, sha)
+                .unwrap_err()
+                .contains("SHA-256")
+        );
         assert!(!part.exists(), "校验失败删除 .part");
         let _ = fs::remove_dir_all(&dir);
     }

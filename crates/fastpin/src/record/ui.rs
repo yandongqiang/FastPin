@@ -8,21 +8,21 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, size, App, AsyncApp, Bounds, Context, FocusHandle, Focusable,
-    KeyDownEvent, MouseButton, Point as GpuiPoint, Render, SharedString, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    App, AsyncApp, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    Point as GpuiPoint, Render, SharedString, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowHandle, WindowKind, WindowOptions, div, prelude::*, px, size,
 };
-use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::CreateSolidBrush;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, RegisterClassW,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    WDA_EXCLUDEFROMCAPTURE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST,
+    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
+use windows::core::w;
 
 use super::clock::{format_duration, format_size};
 use super::cmdline::PxRect;
@@ -332,17 +332,19 @@ fn close_frame() {
 
 impl ControlBar {
     fn start_poll(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx: &mut AsyncApp| loop {
-            cx.background_executor().timer(TICK).await;
-            let close_now = this
-                .update(cx, |view, cx| {
-                    cx.notify();
-                    view.tick()
-                })
-                .unwrap_or(true);
-            if close_now {
-                cx.update(close);
-                break;
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let close_now = this
+                    .update(cx, |view, cx| {
+                        cx.notify();
+                        view.tick()
+                    })
+                    .unwrap_or(true);
+                if close_now {
+                    cx.update(close);
+                    break;
+                }
             }
         })
         .detach();
@@ -432,11 +434,7 @@ fn toggle(
             format!("{text} 关")
         },
     );
-    if enabled {
-        b
-    } else {
-        b.opacity(0.45)
-    }
+    if enabled { b } else { b.opacity(0.45) }
 }
 
 impl Render for ControlBar {

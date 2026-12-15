@@ -13,11 +13,11 @@
 use std::ops::Range;
 
 use gpui::{
-    actions, div, fill, point, prelude::*, px, relative, size, App, Bounds, ClipboardItem, Context,
-    CursorStyle, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
-    Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun,
-    TextStyle, UTF16Selection, Window,
+    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    ShapedLine, SharedString, Style, TextAlign, TextRun, TextStyle, UTF16Selection, Window,
+    actions, div, fill, point, prelude::*, px, relative, size,
 };
 
 use super::widgets;
@@ -595,13 +595,12 @@ impl Element for TextElement {
         // reuse the cached line, so an unchanged frame neither re-shapes nor
         // rebuilds the masked field's bullet string.
         let line = self.input.update(cx, |input, _| {
-            if let Some(cache) = &input.shape_cache {
-                if cache.content == input.content
-                    && cache.masked == input.masked
-                    && cache.style == style
-                {
-                    return cache.line.clone();
-                }
+            if let Some(cache) = &input.shape_cache
+                && cache.content == input.content
+                && cache.masked == input.masked
+                && cache.style == style
+            {
+                return cache.line.clone();
             }
             let text = display_text(&input.content, &input.placeholder, input.masked);
             let text_color = if input.content.is_empty() {
@@ -704,10 +703,10 @@ impl Element for TextElement {
             window,
             cx,
         );
-        if focus_handle.is_focused(window) {
-            if let Some(cursor) = prepaint.cursor.take() {
-                window.paint_quad(cursor);
-            }
+        if focus_handle.is_focused(window)
+            && let Some(cursor) = prepaint.cursor.take()
+        {
+            window.paint_quad(cursor);
         }
         self.input.update(cx, |input, _| {
             input.last_layout = Some(line);

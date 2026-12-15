@@ -331,7 +331,7 @@ pub(super) fn detect_candidates(
     capture_h: u32,
     uia_rects: &[RECT],
 ) -> Vec<crate::smart_selection::Candidate> {
-    use crate::smart_selection::{candidates_for, Candidate};
+    use crate::smart_selection::{Candidate, candidates_for};
     if !mode.enabled() {
         return Vec::new();
     }

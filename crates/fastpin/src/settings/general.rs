@@ -504,24 +504,22 @@ impl SettingsView {
             return;
         }
         self.local_mt_poll = true;
-        cx.spawn(async move |this, cx: &mut AsyncApp| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(300))
-                    .await;
-                let keep = this
-                    .update(cx, |this, cx| {
-                        cx.notify();
-                        let keep = this.page == Page::Translation && crate::local_mt::installing();
-                        if !keep {
-                            this.local_mt_poll = false;
-                        }
-                        keep
-                    })
-                    .unwrap_or(false);
-                if !keep {
-                    break;
-                }
+        cx.spawn(async move |this, cx: &mut AsyncApp| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let keep = this
+                .update(cx, |this, cx| {
+                    cx.notify();
+                    let keep = this.page == Page::Translation && crate::local_mt::installing();
+                    if !keep {
+                        this.local_mt_poll = false;
+                    }
+                    keep
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
             }
         })
         .detach();

@@ -1,5 +1,8 @@
-//! 原文语言判定（只为轻量档的中英方向服务）：按字符所属文字统计，
-//! 不做分词、不查词典。纯函数。
+//! 原文语言判定：按字符所属文字统计，不做分词、不查词典。纯函数。
+//! 轻量档只判中英并拒绝其他文字；标准档（Hy-MT3）允许任意语言，按方向设置
+//! 决定译成中文还是英文。
+
+use super::profile::LangSupport;
 
 /// 判定结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,18 +128,24 @@ impl Pair {
     }
 }
 
-/// 由整段原文和设置决定方向；不支持的情况给出能直接显示的中文错误。
-pub fn resolve(text: &str, direction: Direction) -> Result<Pair, String> {
+/// 由整段原文、方向和档位决定方向；不支持的情况给出能直接显示的中文错误。
+///
+/// 轻量档（`ZhHansEn`）只做中英互译，遇到其他文字直接报错。标准档（`Multi`）
+/// 是多语言模型：其他文字按方向设置译成中文或英文，`auto` 默认译成中文。
+pub fn resolve(text: &str, direction: Direction, langs: LangSupport) -> Result<Pair, String> {
     let script = detect(text);
-    match (script, direction) {
-        (Script::Other(name), _) => Err(format!(
-            "轻量模型仅支持中英互译，原文看起来是{name}。标准・多语言模型将在后续版本提供，或在 设置 → 云服务 中改用云端 API。"
+    match (script, direction, langs) {
+        (Script::None, _, _) => Err("原文没有可翻译的文字。".into()),
+        (Script::Other(name), _, LangSupport::ZhHansEn) => Err(format!(
+            "轻量模型仅支持中英互译，原文看起来是{name}。可在 设置 → 翻译 → 本地翻译模型 换成标准・多语言模型，或改用云端 API。"
         )),
-        (Script::None, _) => Err("原文没有可翻译的文字。".into()),
-        (Script::Han, Direction::Auto | Direction::ToEn) => Ok(Pair::ZhToEn),
-        (Script::Latin, Direction::Auto | Direction::ToZh) => Ok(Pair::EnToZh),
-        (Script::Han, Direction::ToZh) => Err("原文已是中文，无需翻译成中文。".into()),
-        (Script::Latin, Direction::ToEn) => Err("原文已是英文，无需翻译成英文。".into()),
+        // 标准档：日文 / 韩文 / 俄文等多语言原文，按方向译到中文或英文。
+        (Script::Other(_), Direction::ToEn, LangSupport::Multi) => Ok(Pair::ZhToEn),
+        (Script::Other(_), _, LangSupport::Multi) => Ok(Pair::EnToZh),
+        (Script::Han, Direction::Auto | Direction::ToEn, _) => Ok(Pair::ZhToEn),
+        (Script::Latin, Direction::Auto | Direction::ToZh, _) => Ok(Pair::EnToZh),
+        (Script::Han, Direction::ToZh, _) => Err("原文已是中文，无需翻译成中文。".into()),
+        (Script::Latin, Direction::ToEn, _) => Err("原文已是英文，无需翻译成英文。".into()),
     }
 }
 
@@ -185,23 +194,59 @@ mod tests {
 
     #[test]
     fn resolves_direction() {
-        assert_eq!(resolve("Hello", Direction::Auto), Ok(Pair::EnToZh));
-        assert_eq!(resolve("你好", Direction::Auto), Ok(Pair::ZhToEn));
-        assert_eq!(resolve("Hello", Direction::ToZh), Ok(Pair::EnToZh));
-        assert_eq!(resolve("你好", Direction::ToEn), Ok(Pair::ZhToEn));
+        use super::LangSupport;
+        assert_eq!(
+            resolve("Hello", Direction::Auto, LangSupport::ZhHansEn),
+            Ok(Pair::EnToZh)
+        );
+        assert_eq!(
+            resolve("你好", Direction::Auto, LangSupport::ZhHansEn),
+            Ok(Pair::ZhToEn)
+        );
+        assert_eq!(
+            resolve("Hello", Direction::ToZh, LangSupport::ZhHansEn),
+            Ok(Pair::EnToZh)
+        );
+        assert_eq!(
+            resolve("你好", Direction::ToEn, LangSupport::ZhHansEn),
+            Ok(Pair::ZhToEn)
+        );
         assert!(
-            resolve("你好", Direction::ToZh)
+            resolve("你好", Direction::ToZh, LangSupport::ZhHansEn)
                 .unwrap_err()
                 .contains("已是中文")
         );
         assert!(
-            resolve("Hello", Direction::ToEn)
+            resolve("Hello", Direction::ToEn, LangSupport::ZhHansEn)
                 .unwrap_err()
                 .contains("已是英文")
         );
-        let ja = resolve("これは日本語です", Direction::Auto).unwrap_err();
+        let ja = resolve("これは日本語です", Direction::Auto, LangSupport::ZhHansEn).unwrap_err();
         assert!(ja.contains("仅支持中英互译") && ja.contains("日文"), "{ja}");
-        assert!(resolve("123 456", Direction::Auto).is_err());
+        assert!(resolve("123 456", Direction::Auto, LangSupport::ZhHansEn).is_err());
+    }
+
+    #[test]
+    fn standard_tier_resolves_other_scripts() {
+        use super::LangSupport;
+        let multi = LangSupport::Multi;
+        // 标准档接受多语言原文，按方向译到中文（默认）或英文。
+        assert_eq!(
+            resolve("これは日本語です", Direction::Auto, multi),
+            Ok(Pair::EnToZh)
+        );
+        assert_eq!(
+            resolve("Привет мир", Direction::ToZh, multi),
+            Ok(Pair::EnToZh)
+        );
+        assert_eq!(
+            resolve("안녕하세요", Direction::ToEn, multi),
+            Ok(Pair::ZhToEn)
+        );
+        // 中英在标准档下方向不变。
+        assert_eq!(resolve("Hello", Direction::Auto, multi), Ok(Pair::EnToZh));
+        assert_eq!(resolve("你好", Direction::Auto, multi), Ok(Pair::ZhToEn));
+        assert!(resolve("123", Direction::Auto, multi).is_err());
     }
 
     #[test]

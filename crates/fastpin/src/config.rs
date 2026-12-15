@@ -314,7 +314,7 @@ pub struct Translation {
 #[serde(default, rename_all = "camelCase")]
 pub struct LocalTranslation {
     /// 模型档位：`lite`（轻量・仅中英，Haidass）或 `standard`（标准・多语言，
-    /// Hy-MT3，后续版本）。未知值按 `lite` 处理。
+    /// Hy-MT3）。未知值按 `lite` 处理。
     pub tier: String,
     /// `auto`（中→英、英→中）/ `zh-CN`（总是译成简体中文）/ `en`（总是译成英文）。
     pub direction: String,

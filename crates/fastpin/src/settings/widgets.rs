@@ -162,6 +162,9 @@ pub fn page_heading(title: impl Into<SharedString>, desc: impl Into<SharedString
         )
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.))
+                .whitespace_normal()
                 .text_size(px(12.))
                 .text_color(crate::overlay::theme::secondary_fg())
                 .child(desc.into()),
@@ -217,7 +220,7 @@ pub fn row(title: impl Into<SharedString>, desc: impl Into<SharedString>) -> Div
         .items_center()
         .justify_between()
         .gap(px(24.))
-        .child(label(title, Some(desc.into())))
+        .child(label(title, Some(desc.into())).flex_1())
 }
 
 /// Label on top, content stretched below — for inputs, paths and grids.
@@ -229,7 +232,7 @@ pub fn stack(title: impl Into<SharedString>, desc: impl Into<SharedString>) -> D
         .flex()
         .flex_col()
         .gap(px(8.))
-        .child(label(title, Some(desc.into())))
+        .child(label(title, Some(desc.into())).w_full())
 }
 
 /// Keeps a control at its natural width inside a row.
@@ -251,6 +254,8 @@ fn label(header: impl Into<SharedString>, desc: Option<SharedString>) -> Div {
         .min_w(px(0.))
         .child(
             div()
+                .min_w(px(0.))
+                .whitespace_normal()
                 .text_size(px(13.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(crate::overlay::theme::primary_fg())
@@ -258,6 +263,8 @@ fn label(header: impl Into<SharedString>, desc: Option<SharedString>) -> Div {
         )
         .children(desc.map(|d| {
             div()
+                .min_w(px(0.))
+                .whitespace_normal()
                 .text_size(px(11.))
                 .text_color(crate::overlay::theme::secondary_fg())
                 .child(d)
@@ -277,7 +284,7 @@ pub fn unsupported_row(title: impl Into<SharedString>, desc: impl Into<SharedStr
         .justify_between()
         .gap(px(24.))
         .bg(muted_bg())
-        .child(label(title, Some(desc.into())))
+        .child(label(title, Some(desc.into())).flex_1())
         .child(
             div()
                 .flex_none()
@@ -358,6 +365,9 @@ pub fn hint(text: impl Into<SharedString>) -> Div {
         )
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.))
+                .whitespace_normal()
                 .text_size(px(11.))
                 .text_color(crate::overlay::theme::secondary_fg())
                 .child(text.into()),

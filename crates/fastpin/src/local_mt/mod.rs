@@ -1,4 +1,4 @@
-//! 本地翻译（P1a：轻量・仅中英 = Haidass-Translate-143M）。
+//! 本地翻译（轻量・仅中英 = Haidass-Translate-143M；标准・多语言 = Hy-MT3-1.8B）。
 //!
 //! - 模型与 llama.cpp 运行时都按需下载到 `%LOCALAPPDATA%\FastPin\`：
 //!   `models\<档案目录>\<gguf>` 与 `runtime\llama-<版本>\`。续传、SHA-256、
@@ -98,7 +98,7 @@ fn model_installed(profile: &ModelProfile) -> bool {
     model_path(profile).is_ok_and(|p| download::installed(&p, profile.model.size))
 }
 
-/// 当前配置选中的档案。P1a 只有轻量档可用，标准档按轻量处理。
+/// 当前配置选中的档案。未知 / 未开放的档位回落到轻量档。
 pub fn current_profile() -> &'static ModelProfile {
     let tier = crate::config::get().translation.local.tier;
     let p = profile::profile_for(&tier);

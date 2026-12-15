@@ -201,10 +201,10 @@ enum SelectId {
     PinPanelPosition,
     PinZoomMode,
     // 云服务多 API：识别引擎选择（本地 / 某条已保存 API，合并成一个下拉）。
-    ApiList,
     OcrProvider,
     TranslationProvider,
-    // 文本识别页：本地翻译方向、本地模型空闲卸载。
+    // 文本识别页：本地翻译模型档位、本地翻译方向、本地模型空闲卸载。
+    LocalMtTier,
     LocalMtDirection,
     LocalModelIdle,
     // 录屏页。

@@ -201,19 +201,19 @@ fn wait_ready(r: &mut Running) -> Result<(), String> {
     }
 }
 
-/// 拿着锁的 Backend：每块一次 `/completion`。
+/// 拿着锁的 Backend：轻量档每块一次 `/completion`，标准档一次
+/// `/v1/chat/completions`（GGUF 内置模板）。
 struct Live<'a>(&'a mut Running, &'static ModelProfile);
 
-impl Backend for Live<'_> {
-    fn complete(&mut self, prompt: &str, n_predict: u32) -> Result<Completion, String> {
-        let body =
-            client::completion_body(prompt, n_predict, &self.1.sampling, super::prompt::IM_END);
+impl Live<'_> {
+    /// 发一次 POST，非 2xx 给出可读错误。
+    fn post(&mut self, path: &str, body: &str) -> Result<client::Response, String> {
         let resp = client::request(
             self.0.port,
             "POST",
-            "/completion",
+            path,
             &self.0.key,
-            Some(&body),
+            Some(body),
             CHUNK_TIMEOUT,
         )?;
         self.0.last_used = Instant::now();
@@ -221,7 +221,27 @@ impl Backend for Live<'_> {
             let why = client::error_message(&resp.body).unwrap_or_default();
             return Err(format!("本地翻译服务返回错误（HTTP {}）{why}", resp.status));
         }
+        Ok(resp)
+    }
+}
+
+impl Backend for Live<'_> {
+    fn complete(&mut self, prompt: &str, n_predict: u32) -> Result<Completion, String> {
+        let body =
+            client::completion_body(prompt, n_predict, &self.1.sampling, super::prompt::IM_END);
+        let resp = self.post("/completion", &body)?;
         client::parse_completion(&resp.body)
+    }
+
+    fn complete_chat(
+        &mut self,
+        instruction: &str,
+        user: &str,
+        n_predict: u32,
+    ) -> Result<Completion, String> {
+        let body = client::chat_body(Some(instruction), user, n_predict, &self.1.sampling);
+        let resp = self.post("/v1/chat/completions", &body)?;
+        client::parse_chat_completion(&resp.body)
     }
 }
 

@@ -55,6 +55,20 @@ pub fn haidass_prompt_with(source: &str, pair: Pair, variant: PromptVariant) -> 
     )
 }
 
+/// Hy-MT3 标准档的翻译指令（放进 system，原文作为唯一 user 消息）。
+///
+/// 按官方 1.8B 模型卡：目标是语言全称，并明确要求「只输出译文、不要额外解释」，
+/// 否则模型会附带说明文字。标准档只提供译成中文 / 译成英文两个方向（设置里的
+/// 「本地翻译方向」），多语言原文由模型自行识别。
+pub fn hy_mt3_instruction(pair: Pair) -> &'static str {
+    match pair {
+        Pair::EnToZh => "将以下文本翻译为简体中文，注意只需要输出翻译后的结果，不要额外解释：",
+        Pair::ZhToEn => {
+            "Translate the following text into English. Note that you should only output the translated result without any additional explanation:"
+        }
+    }
+}
+
 /// 把 `<|xxx|>` 形式的串拆成 `<| xxx|>`，让分词器把它当普通文字。
 pub fn defuse_special_tokens(text: &str) -> String {
     if !text.contains("<|") {
@@ -169,6 +183,17 @@ mod tests {
             haidass_prompt_with("你好。", Pair::ZhToEn, PromptVariant::MainCard),
             "<|im_start|>user\n将以下文本翻译为英文：你好。<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         );
+    }
+
+    #[test]
+    fn hy_mt3_instruction_uses_full_language_name_and_no_extra_output() {
+        let to_zh = hy_mt3_instruction(Pair::EnToZh);
+        assert!(to_zh.contains("简体中文"));
+        assert!(to_zh.contains("不要额外解释"));
+
+        let to_en = hy_mt3_instruction(Pair::ZhToEn);
+        assert!(to_en.contains("English"));
+        assert!(to_en.contains("only output the translated result"));
     }
 
     #[test]

@@ -330,6 +330,46 @@ impl SettingsView {
             )))
     }
 
+    /// 「本地翻译模型档位」下拉：轻量・仅中英（Haidass 143M）/ 标准・多语言
+    /// （Hy-MT3 1.8B）。切换后停掉旧档的服务，页面按新档重新显示下载状态。
+    pub(super) fn local_mt_tier_row(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let profiles = crate::local_mt::profile::PROFILES;
+        let current = crate::local_mt::current_profile().tier;
+        let rows = profiles
+            .iter()
+            .filter(|p| p.available)
+            .map(|p| {
+                let tier = p.tier;
+                widgets::select_option(
+                    SharedString::from(format!("local-mt-tier-{tier}")),
+                    p.label,
+                    current == tier,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_select = None;
+                        if this.settings.translation.local.tier != tier {
+                            this.settings.translation.local.tier = tier.to_string();
+                            // 换档后旧服务不能再复用：停掉它，下次翻译按新档拉起。
+                            crate::local_mt::shutdown();
+                            this.persist(cx);
+                        }
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect();
+        self.select_row(
+            cx,
+            SelectId::LocalMtTier,
+            "本地翻译模型",
+            "轻量・仅中英（Haidass 143M，约 188 MB）或标准・多语言（Hy-MT3 1.8B，约 1.9 GB）。切换后需下载所选模型；译文在本机生成，原文不联网。",
+            crate::local_mt::current_profile().label.into(),
+            rows,
+        )
+    }
+
     /// 「本地翻译模型」行：状态点 + 文字 + 下载 / 取消 / 刷新。
     pub(super) fn local_mt_row(&self, cx: &mut Context<Self>) -> gpui::Div {
         let profile = crate::local_mt::current_profile();
@@ -393,7 +433,7 @@ impl SettingsView {
             )
         };
         let label: SharedString = state.label().into();
-        widgets::row("本地翻译模型", profile.label).child(widgets::control(
+        widgets::row("模型安装状态", profile.label).child(widgets::control(
             div()
                 .flex()
                 .flex_row()
@@ -456,7 +496,7 @@ impl SettingsView {
             cx,
             SelectId::LocalMtDirection,
             "本地翻译方向",
-            "自动：中文译成英文、英文译成简体中文。日文、韩文等会提示不支持，不会改用云端。",
+            "自动：中文译成英文，其他语言译成简体中文。轻量档只支持中英，其他语言会提示不支持；标准档支持多语言。不会改用云端。",
             current_label.into(),
             rows,
         )

@@ -23,7 +23,19 @@ pub const MAX_PIECES: usize = 400;
 pub const INCOMPLETE_NOTE: &str = "（部分译文可能不完整）";
 
 pub trait Backend {
+    /// 轻量档：把拼好的完整 prompt 送到 `/completion`。
     fn complete(&mut self, prompt: &str, n_predict: u32) -> Result<Completion, String>;
+
+    /// 标准档（Jinja）：翻译指令进 system、原文作为唯一 user 消息，走
+    /// `/v1/chat/completions`，由 GGUF 内置模板渲染。默认实现表示后端未接入。
+    fn complete_chat(
+        &mut self,
+        _instruction: &str,
+        _user: &str,
+        _n_predict: u32,
+    ) -> Result<Completion, String> {
+        Err("该本地模型尚未接入。".into())
+    }
 }
 
 /// 切块并判方向。方向只按要翻的文字判（HTML 标签、代码块里的英文不算），
@@ -44,7 +56,7 @@ pub fn plan(
             "文本过长：轻量模型一次最多翻译 {MAX_PIECES} 段，请缩小选区或改用云端 API。"
         ));
     }
-    let pair = detect::resolve(&chunk::prose(&pieces).join("\n"), direction)?;
+    let pair = detect::resolve(&chunk::prose(&pieces).join("\n"), direction, profile.langs)?;
     Ok((pieces, pair))
 }
 
@@ -55,9 +67,6 @@ pub fn translate(
     kind: Kind,
     direction: Direction,
 ) -> Result<String, String> {
-    if profile.template != TemplateMode::RawQwen3 {
-        return Err("该本地模型尚未接入。".into());
-    }
     if text.trim().is_empty() {
         return Err("原文为空。".into());
     }
@@ -121,9 +130,17 @@ fn translate_one(
     src: &str,
     pair: Pair,
 ) -> Result<(String, bool), String> {
-    let p = prompt::haidass_prompt(src, pair);
     let n = prompt::n_predict(src, profile.max_output_tokens);
-    let c = backend.complete(&p, n)?;
+    let c = match profile.template {
+        TemplateMode::RawQwen3 => {
+            let p = prompt::haidass_prompt(src, pair);
+            backend.complete(&p, n)?
+        }
+        TemplateMode::Jinja => {
+            let instruction = prompt::hy_mt3_instruction(pair);
+            backend.complete_chat(instruction, src, n)?
+        }
+    };
     let text = prompt::strip_think(&c.content);
     let (text, looped) = prompt::trim_repetition(&text);
     // 达到 n_predict 上限且不是循环：可能是真的没写完。
@@ -266,10 +283,63 @@ mod tests {
         assert!(f.0[0].contains("请将以下简体中文翻译成英文。"));
     }
 
+    /// 标准档后端：记录 (instruction, user)，回一个带 <think> 的译文，验证
+    /// pipeline 走的是 chat 路径而非 /completion。
+    struct ChatFake(Vec<(String, String)>);
+    impl Backend for ChatFake {
+        fn complete(&mut self, _prompt: &str, _n: u32) -> Result<Completion, String> {
+            Err("标准档不应调用 /completion".into())
+        }
+        fn complete_chat(
+            &mut self,
+            instruction: &str,
+            user: &str,
+            _n: u32,
+        ) -> Result<Completion, String> {
+            self.0.push((instruction.to_string(), user.to_string()));
+            Ok(Completion {
+                content: format!("<think>\n\n</think>\n\n[{user}]"),
+                stop_type: "eos".into(),
+            })
+        }
+    }
+
     #[test]
-    fn standard_tier_is_not_wired_in_p1a() {
-        let mut f = Fake(Vec::new());
+    fn standard_tier_uses_chat_template() {
+        let mut f = ChatFake(Vec::new());
         let p = crate::local_mt::profile::HY_MT3;
-        assert!(translate(&mut f, &p, "Hello", Kind::Plain, Direction::Auto).is_err());
+        let out = translate(&mut f, &p, "Hello", Kind::Plain, Direction::Auto).unwrap();
+        assert_eq!(out, "[Hello]");
+        assert_eq!(f.0.len(), 1);
+        assert!(
+            f.0[0].0.contains("简体中文"),
+            "auto 下英文译成简体中文：{}",
+            f.0[0].0
+        );
+        assert_eq!(f.0[0].1, "Hello");
+
+        // 显式译成英文：中文原文走英文指令。
+        let mut f = ChatFake(Vec::new());
+        translate(&mut f, &p, "你好", Kind::Plain, Direction::ToEn).unwrap();
+        assert_eq!(f.0.len(), 1);
+        assert!(
+            f.0[0]
+                .0
+                .contains("Translate the following text into English"),
+            "译成英文用英文指令：{}",
+            f.0[0].0
+        );
+        assert_eq!(f.0[0].1, "你好");
+    }
+
+    #[test]
+    fn standard_tier_resolves_multilingual_source() {
+        let mut f = ChatFake(Vec::new());
+        let p = crate::local_mt::profile::HY_MT3;
+        // 日文原文在标准档下不再被拒绝，按 auto 译成中文。
+        translate(&mut f, &p, "これはテストです", Kind::Plain, Direction::Auto).unwrap();
+        assert_eq!(f.0.len(), 1);
+        assert!(f.0[0].0.contains("简体中文"));
+        assert_eq!(f.0[0].1, "これはテストです");
     }
 }

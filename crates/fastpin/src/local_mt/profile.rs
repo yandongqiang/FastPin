@@ -61,7 +61,7 @@ pub struct ModelProfile {
     pub max_chunk_tokens: u32,
     /// 能否放到 GPU 上（Haidass fp16 会溢出成 NaN，只能 CPU）。
     pub gpu_ok: bool,
-    /// P1a 只开放轻量档；标准档只有数据，设置页不可选。
+    /// 是否开放给设置页选择。两档均已开放（Haidass 轻量 / Hy-MT3 标准）。
     pub available: bool,
 }
 
@@ -95,8 +95,8 @@ pub const HAIDASS: ModelProfile = ModelProfile {
     available: true,
 };
 
-/// 标准・多语言：Hy-MT3-1.8B Q8_0。P1b 才开放；数据先放这里，让档案结构
-/// 在 P1a 就按两档设计。
+/// 标准・多语言：Hy-MT3-1.8B Q8_0。走 GGUF 内置 chat template
+/// （`/v1/chat/completions`），采样参数按官方 1.8B 推荐值。
 pub const HY_MT3: ModelProfile = ModelProfile {
     tier: "standard",
     model_dir: "hy-mt3-1.8b",
@@ -118,11 +118,12 @@ pub const HY_MT3: ModelProfile = ModelProfile {
         repeat_penalty: 1.05,
     },
     max_output_tokens: 4096,
-    context: 4096,
+    // 官方 max_context 8192：一块最多 1500 输入 + 4096 输出 token 要放得下。
+    context: 8192,
     langs: LangSupport::Multi,
     max_chunk_tokens: 1500,
     gpu_ok: true,
-    available: false,
+    available: true,
 };
 
 pub const PROFILES: [ModelProfile; 2] = [HAIDASS, HY_MT3];
@@ -214,7 +215,20 @@ mod tests {
         assert_eq!(HAIDASS.max_output_tokens, 256);
         assert_eq!(HAIDASS.langs, LangSupport::ZhHansEn);
         const { assert!(HAIDASS.available) };
-        const { assert!(!HY_MT3.available, "P1a 只开放轻量档") };
+    }
+
+    #[test]
+    fn both_tiers_are_available_and_well_sized() {
+        const { assert!(HAIDASS.available) };
+        const { assert!(HY_MT3.available) };
+        assert_eq!(HY_MT3.template, TemplateMode::Jinja);
+        assert_eq!(HY_MT3.langs, LangSupport::Multi);
+        assert_eq!(HY_MT3.context, 8192);
+        // 官方 1.8B 推荐采样值。
+        assert_eq!(HY_MT3.sampling.temperature, 0.7);
+        assert_eq!(HY_MT3.sampling.top_p, 0.6);
+        assert_eq!(HY_MT3.sampling.top_k, 20);
+        assert_eq!(HY_MT3.sampling.repeat_penalty, 1.05);
     }
 
     #[test]

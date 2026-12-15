@@ -616,7 +616,7 @@ pub const ROWS: &[RowMeta] = &[
     RowMeta {
         page: Page::Translate,
         title: "API 列表",
-        desc: "已保存的云端 API；选择一条载入子选项，或新增一条。",
+        desc: "已保存的云端 API；点击一条载入下面的子选项编辑，或点新增 API 新建一条。",
     },
     RowMeta {
         page: Page::Translate,
@@ -657,7 +657,7 @@ pub const ROWS: &[RowMeta] = &[
     RowMeta {
         page: Page::Translation,
         title: "翻译识别引擎",
-        desc: "本地轻量模型（仅中英互译），或选择某条在「云服务」页保存的云端 API 翻译。",
+        desc: "本地翻译模型（档位可在下方选择），或选择某条在「云服务」页保存的云端 API 翻译。",
     },
     RowMeta {
         page: Page::Translation,
@@ -672,12 +672,17 @@ pub const ROWS: &[RowMeta] = &[
     RowMeta {
         page: Page::Translation,
         title: "本地翻译模型",
-        desc: "轻量・仅中英（Haidass 143M）：下载、取消与安装状态，翻译在本机完成。",
+        desc: "选择档位：轻量・仅中英（Haidass 143M）或标准・多语言（Hy-MT3 1.8B）。",
+    },
+    RowMeta {
+        page: Page::Translation,
+        title: "模型安装状态",
+        desc: "所选本地翻译模型的下载、取消与安装状态，翻译在本机完成。",
     },
     RowMeta {
         page: Page::Translation,
         title: "本地翻译方向",
-        desc: "自动（中⇄英）、总是译成简体中文或总是译成英文。",
+        desc: "自动（中文译成英文、其他译成中文）、总是译成简体中文或总是译成英文。轻量档只支持中英；标准档支持多语言。",
     },
     RowMeta {
         page: Page::Translation,

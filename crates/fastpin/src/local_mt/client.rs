@@ -189,6 +189,64 @@ pub fn parse_completion(body: &[u8]) -> Result<Completion, String> {
     Ok(Completion { content, stop_type })
 }
 
+/// `/v1/chat/completions` 的请求体（Hy-MT3 标准档走 GGUF 内置模板）。
+///
+/// Hy-MT3 没有默认 system prompt：把翻译指令放进 system（server 模式、每块
+/// 单轮的推荐用法），原文作为唯一的 user 消息。`max_tokens` 对应 OpenAI 兼容
+/// 端点；采样参数与官方 1.8B 推荐值一致（见 `profile::HY_MT3`）。
+pub fn chat_body(
+    system: Option<&str>,
+    user: &str,
+    max_tokens: u32,
+    s: &super::profile::Sampling,
+) -> String {
+    let mut messages = Vec::new();
+    if let Some(system) = system {
+        messages.push(serde_json::json!({"role": "system", "content": system}));
+    }
+    messages.push(serde_json::json!({"role": "user", "content": user}));
+    serde_json::json!({
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": s.temperature,
+        "top_k": s.top_k,
+        "top_p": s.top_p,
+        "repetition_penalty": s.repeat_penalty,
+        "stream": false,
+        "cache_prompt": false,
+    })
+    .to_string()
+}
+
+/// 解析 `/v1/chat/completions` 的响应：取 `choices[0].message.content`，
+/// 并把 `finish_reason` 归一到 `Completion::stop_type`（`length` → `limit`）。
+pub fn parse_chat_completion(body: &[u8]) -> Result<Completion, String> {
+    let v: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| "本地翻译服务返回的不是 JSON".to_string())?;
+    let choice = v
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .ok_or("本地翻译服务返回缺少 choices")?;
+    let content = choice
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .to_string();
+    let finish = choice
+        .get("finish_reason")
+        .and_then(|f| f.as_str())
+        .unwrap_or("");
+    let stop_type = if finish == "length" {
+        "limit"
+    } else {
+        // stop / eos / tool_calls 等一律按正常结束处理。
+        "eos"
+    }
+    .to_string();
+    Ok(Completion { content, stop_type })
+}
+
 /// 非 2xx 时从 `{"error":{"message":…}}` 取一句可读的原因。
 pub fn error_message(body: &[u8]) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
@@ -236,5 +294,63 @@ mod tests {
             Some("Invalid API Key")
         );
         assert!(parse_completion(b"{}").is_err());
+    }
+
+    #[test]
+    fn chat_body_uses_official_sampling_and_single_turn_messages() {
+        let body = chat_body(
+            Some("Translate into Chinese."),
+            "Hello",
+            64,
+            &super::super::profile::HY_MT3.sampling,
+        );
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(v["messages"][0]["role"], "system");
+        assert_eq!(v["messages"][0]["content"], "Translate into Chinese.");
+        assert_eq!(v["messages"][1]["role"], "user");
+        assert_eq!(v["messages"][1]["content"], "Hello");
+        assert_eq!(v["max_tokens"], 64);
+        let close = |key: &str, want: f64| {
+            let got = v[key].as_f64().unwrap();
+            assert!((got - want).abs() < 1e-5, "{key}: got {got}, want {want}");
+        };
+        close("temperature", 0.7);
+        close("top_p", 0.6);
+        assert_eq!(v["top_k"], 20);
+        close("repetition_penalty", 1.05);
+        assert_eq!(v["stream"], false);
+        // 无 system 时只有一条 user 消息。
+        let v2: serde_json::Value =
+            serde_json::from_str(&chat_body(None, "Hi", 8, &super::super::profile::GREEDY))
+                .unwrap();
+        assert_eq!(v2["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(v2["messages"][0]["role"], "user");
+    }
+
+    #[test]
+    fn parses_chat_completion_content_and_finish_reason() {
+        // 用 JSON \u 转义写中文，避免 raw byte string 里的非 ASCII。
+        let c = parse_chat_completion(
+            br#"{"choices":[{"message":{"role":"assistant","content":"\u4f60\u597d"},"finish_reason":"stop"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            c,
+            Completion {
+                content: "你好".into(),
+                stop_type: "eos".into()
+            }
+        );
+
+        let c = parse_chat_completion(
+            br#"{"choices":[{"message":{"content":"\u534a\u53e5"},"finish_reason":"length"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(c.content, "半句");
+        assert_eq!(c.stop_type, "limit");
+
+        assert!(parse_chat_completion(b"{}").is_err());
+        assert!(parse_chat_completion(br#"{"choices":[]}"#).is_err());
     }
 }

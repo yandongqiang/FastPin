@@ -422,7 +422,9 @@ mod tests {
         assert_eq!(px.len(), (w * h * 4) as usize);
         // 白底卡片上应当真有深色文字像素，而不是一张空白图。
         assert!(
-            px.chunks_exact(4)
+            px.as_chunks::<4>()
+                .0
+                .iter()
                 .any(|p| p[0] < 120 && p[1] < 120 && p[2] < 120),
             "card should contain dark text"
         );

@@ -1151,8 +1151,16 @@ unsafe extern "system" fn hidden_proc(
                     TrayCommand::CopyOnly => post_action(hwnd, HotkeyAction::CopyOnly),
                     TrayCommand::Record => post_action(hwnd, HotkeyAction::Record),
                     TrayCommand::UniversalPin => {
-                        if let Some(Err(e)) = with_gpui_app(crate::pin::create_universal_pin) {
-                            crate::perf::log_app(&format!("universal pin failed: {e}"));
+                        match with_gpui_app(crate::pin::create_universal_pin) {
+                            Some(Ok(())) => {}
+                            Some(Err(e)) => {
+                                crate::perf::log_app(&format!("universal pin failed: {e}"));
+                                report_error(&format!("万能贴图失败：{e}"));
+                            }
+                            None => {
+                                crate::perf::log_app("universal pin skipped: GPUI App busy");
+                                report_error("万能贴图失败：程序正忙，请稍后再试。");
+                            }
                         }
                     }
                     TrayCommand::CloseAllPins => {

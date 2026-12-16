@@ -1,6 +1,7 @@
 //! WIC image encoding (PNG / JPG / WebP) + CF_DIB clipboard. Used by overlay
 //! confirm, the long-capture preview and --once-capture.
 
+use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -9,7 +10,10 @@ use std::ptr;
 use std::slice;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
-use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    GetDIBits, GetObjectW, HBITMAP, HGDIOBJ,
+};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
     GUID_ContainerFormatWebp, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA,
@@ -28,7 +32,9 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT, PROPBAG2_TYPE_DATA};
+use windows::Win32::System::Ole::{
+    CF_BITMAP, CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, PROPBAG2_TYPE_DATA,
+};
 use windows::Win32::System::Variant::{VARIANT, VT_R4};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::core::PCWSTR;
@@ -152,8 +158,15 @@ pub fn decode_image_budgeted(path: &Path) -> Option<image::RgbaImage> {
 /// the channel order stays identical everywhere.
 pub fn decode_bgra(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
     // 三重检查在 `decode_image_budgeted` 里统一做；这里只负责 RGBA → BGRA。
-    let decoded = decode_image_budgeted(path)?;
+    rgba_image_to_bgra(decode_image_budgeted(path)?)
+}
+
+/// Converts a decoded RGBA image into tight BGRA using the shared budget.
+fn rgba_image_to_bgra(decoded: image::RgbaImage) -> Option<(Vec<u8>, u32, u32)> {
     let (w, h) = decoded.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
     let src = decoded.into_raw();
     // 第二次拷贝（RGBA → BGRA）同样走预算，不能用 infallible `vec!`。
     let mut bgra = BUDGET.alloc_rgba(w as u64, h as u64).ok()?;
@@ -171,6 +184,33 @@ pub fn decode_bgra(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
         d[3] = s[3];
     }
     Some((bgra, w, h))
+}
+
+const PNG_SIGNATURE: &[u8] = &[137, 80, 78, 71, 13, 10, 26, 10];
+
+/// Decodes a registered `PNG` clipboard block (already sized by the caller).
+/// Dimensions from the IHDR are checked against the shared budget before the
+/// image crate allocates, then the decoded dimensions are checked again.
+fn decode_png_bytes_bgra(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    if bytes.len() < 24 || bytes.get(..8)? != PNG_SIGNATURE {
+        return None;
+    }
+    BUDGET.checked_len(bytes.len() as u64).ok()?;
+    if bytes.get(12..16)? != b"IHDR" {
+        return None;
+    }
+    let header_w = u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?);
+    let header_h = u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
+    if header_w == 0 || header_h == 0 {
+        return None;
+    }
+    BUDGET.checked_dims(header_w as u64, header_h as u64).ok()?;
+    let decoded = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let (w, h) = decoded.dimensions();
+    BUDGET.checked_dims(w as u64, h as u64).ok()?;
+    rgba_image_to_bgra(decoded)
 }
 
 /// `GlobalLock` / `GlobalUnlock` 的 RAII 配对。HGLOBAL 最终交给
@@ -812,82 +852,335 @@ pub fn clipboard_files() -> Option<Vec<PathBuf>> {
     }
 }
 
-/// 从剪贴板读取 32bpp/24bpp CF_DIB，返回紧致 BGRA 与尺寸。
+/// 从剪贴板读取图片，返回紧致 BGRA、尺寸与 stride。
+///
+/// 常见复制来源并不只提供 `CF_DIB + BI_RGB`：浏览器和截图工具常写注册格式
+/// `PNG` / `image/png`，部分软件只给 `CF_DIBV5`，也有 32bpp `BI_BITFIELDS`
+/// 或只给 `CF_BITMAP` 的程序。逐个尝试并按统一预算校验，任一格式成功即可。
 pub fn clipboard_bgra() -> Option<(Vec<u8>, u32, u32, u32)> {
-    // SAFETY: the clipboard is open; the header is read unaligned after checking the
-    // block holds one, and the pixel slice is only taken once offset+stride*h <= size.
-    // The lock is released by a LockedGlobal guard on every exit (incl. the `?`s), and
-    // the pixel slice is only used while that guard is alive.
+    let png_formats = clipboard_png_formats();
+    // SAFETY: the clipboard is opened once and closed on every return path below;
+    // each clipboard handle is only used while open, and GlobalLock pairs with
+    // LockedGlobal's unlock on every exit (including `?`).
     unsafe {
         if OpenClipboard(None).is_err() {
             return None;
         }
-        let handle = GetClipboardData(CF_DIB.0 as u32).ok();
-        let result = handle.and_then(|h| {
-            let hg = HGLOBAL(h.0);
-            let base = GlobalLock(hg);
-            if base.is_null() {
-                return None;
-            }
-            // Every `return None` / `?` below unlocks through this guard.
-            let _unlock = LockedGlobal(hg);
-            let total = GlobalSize(hg) as u64;
-            if total < size_of::<BITMAPINFOHEADER>() as u64 {
-                return None;
-            }
-            let header = ptr::read_unaligned(base as *const BITMAPINFOHEADER);
-            let header_size = header.biSize as u64;
-            // 只接受标准 40 字节头与常见 V4/V5 扩展头；未知布局不能猜像素偏移。
-            if !matches!(header_size, 40 | 108 | 124) {
-                return None;
-            }
-            let w = header.biWidth.unsigned_abs() as u64;
-            let h = header.biHeight.unsigned_abs() as u64;
-            let bpp = (header.biPlanes as u64).checked_mul(header.biBitCount as u64)?;
-            if w == 0 || h == 0 || header.biCompression != BI_RGB.0 || !(bpp == 24 || bpp == 32) {
-                return None;
-            }
-            // 所有尺寸先过统一预算：越界乘法与超大分配在这里一并拒绝。
-            BUDGET.checked_dims(w, h).ok()?;
-            let out_len = BUDGET.checked_bytes(w, h, 4).ok()?;
-            let palette = (header.biClrUsed as u64).checked_mul(4)?;
-            let offset = header_size.checked_add(palette)?;
-            let stride = w.checked_mul(bpp)?.div_ceil(32).checked_mul(4)?;
-            let data_len = stride.checked_mul(h)?;
-            let needed = offset.checked_add(data_len)?;
-            if needed > total
-                || usize::try_from(offset).is_err()
-                || usize::try_from(data_len).is_err()
-            {
-                return None;
-            }
-            let offset = offset as usize;
-            let stride = stride as usize;
-            let src = slice::from_raw_parts((base as *const u8).add(offset), data_len as usize);
-            let top_down = header.biHeight < 0;
-            let mut out = vec![0u8; out_len];
-            let (w_usize, h_usize) = (w as usize, h as usize);
-            for y in 0..h_usize {
-                let row = if top_down { y } else { (h_usize - 1) - y };
-                let line = &src[row * stride..(row + 1) * stride];
-                for x in 0..w_usize {
-                    let s = x * (bpp as usize / 8);
-                    let d = (y * w_usize + x) * 4;
-                    // 用 get_mut 保证任何算术意外都不会写成越界索引。
-                    let pixel = out.get_mut(d..d + 4)?;
-                    pixel.copy_from_slice(&[
-                        line[s],
-                        line[s + 1],
-                        line[s + 2],
-                        if bpp == 32 { line[s + 3] } else { 255 },
-                    ]);
-                }
-            }
-            Some((out, w as u32, h as u32, (w as u32).saturating_mul(4)))
-        });
+        let result = read_clipboard_image_bgra(png_formats);
         let _ = CloseClipboard();
         result
     }
+}
+
+/// Registers the image format names browsers / screenshot tools commonly use.
+/// Zero means the name could not be registered and is skipped.
+fn clipboard_png_formats() -> [u32; 2] {
+    let mut formats = [0u32; 2];
+    for (slot, name) in formats.iter_mut().zip(["PNG", "image/png"]) {
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: `wide` is NUL-terminated and alive for the call.
+        *slot = unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) };
+    }
+    formats
+}
+
+/// # Safety
+/// The clipboard must be open, and the process must not close it before this
+/// returns. `format` is a clipboard format id.
+unsafe fn read_clipboard_image_bgra(png_formats: [u32; 2]) -> Option<(Vec<u8>, u32, u32, u32)> {
+    // SAFETY: the caller guarantees the clipboard is open and each helper only
+    // touches clipboard handles / GDI objects while that contract holds.
+    unsafe {
+        for format in png_formats {
+            if format != 0
+                && let Some(image) = clipboard_png_bgra(format)
+            {
+                return Some(image);
+            }
+        }
+        for format in [CF_DIBV5.0 as u32, CF_DIB.0 as u32] {
+            if let Some(image) = clipboard_dib_bgra(format) {
+                return Some(image);
+            }
+        }
+        let handle = GetClipboardData(CF_BITMAP.0 as u32).ok()?;
+        clipboard_bitmap_bgra(handle)
+    }
+}
+
+/// # Safety
+/// The clipboard must be open for the duration of the call (see
+/// [`read_clipboard_image_bgra`]).
+unsafe fn clipboard_png_bgra(format: u32) -> Option<(Vec<u8>, u32, u32, u32)> {
+    // SAFETY: clipboard is open per the caller's contract.
+    unsafe {
+        let handle = GetClipboardData(format).ok()?;
+        with_clipboard_block(handle, |bytes| {
+            let (px, w, h) = decode_png_bytes_bgra(bytes)?;
+            Some((px, w, h, w.checked_mul(4)?))
+        })
+    }
+}
+
+/// # Safety
+/// The clipboard must be open for the duration of the call (see
+/// [`read_clipboard_image_bgra`]).
+unsafe fn clipboard_dib_bgra(format: u32) -> Option<(Vec<u8>, u32, u32, u32)> {
+    // SAFETY: clipboard is open per the caller's contract.
+    unsafe {
+        let handle = GetClipboardData(format).ok()?;
+        with_clipboard_block(handle, decode_dib_bgra)
+    }
+}
+
+/// # Safety
+/// `handle` must be a live HGLOBAL returned by `GetClipboardData` while the
+/// clipboard is open, and the closure must not retain the slice.
+unsafe fn with_clipboard_block<R>(handle: HANDLE, f: impl FnOnce(&[u8]) -> Option<R>) -> Option<R> {
+    // SAFETY: handle is a live clipboard HGLOBAL per contract; GlobalLock is
+    // paired with LockedGlobal's unlock on every exit, and the slice covers the
+    // GlobalSize reported by Windows.
+    unsafe {
+        let hg = HGLOBAL(handle.0);
+        let base = GlobalLock(hg);
+        if base.is_null() {
+            return None;
+        }
+        // 任何提前返回 / panic 前的路径都会解锁。
+        let _unlock = LockedGlobal(hg);
+        let size = GlobalSize(hg);
+        if size == 0 {
+            return None;
+        }
+        let bytes = slice::from_raw_parts(base as *const u8, size);
+        f(bytes)
+    }
+}
+
+/// # Safety
+/// `handle` must be a live HBITMAP returned by `GetClipboardData(CF_BITMAP)`
+/// while the clipboard is open.
+unsafe fn clipboard_bitmap_bgra(handle: HANDLE) -> Option<(Vec<u8>, u32, u32, u32)> {
+    // SAFETY: handle is a live clipboard HBITMAP per contract; every GDI object
+    // created here is released before returning.
+    unsafe {
+        let hbm = HBITMAP(handle.0);
+        if hbm.is_invalid() {
+            return None;
+        }
+        let mut bm = BITMAP::default();
+        let copied = GetObjectW(
+            HGDIOBJ(handle.0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bm as *mut BITMAP as *mut c_void),
+        );
+        if copied == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 || bm.bmPlanes != 1 {
+            return None;
+        }
+        let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
+        let image_size = BUDGET
+            .checked_bytes(bm.bmWidth as u64, bm.bmHeight as u64, 4)
+            .ok()?;
+        let total = BUDGET
+            .checked_len((image_size as u64).checked_add(header_size as u64)?)
+            .ok()?;
+        let mut buf = BUDGET.alloc_zeroed(total).ok()?;
+
+        let hdc = CreateCompatibleDC(None);
+        if hdc.is_invalid() {
+            return None;
+        }
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = header_size as u32;
+        bmi.bmiHeader.biWidth = bm.bmWidth;
+        bmi.bmiHeader.biHeight = bm.bmHeight;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB.0;
+        bmi.bmiHeader.biSizeImage = image_size as u32;
+        // 把同一份 header 写进缓冲区，复用 decode_dib_bgra 的行翻转与解码。
+        std::ptr::copy_nonoverlapping(
+            std::ptr::addr_of!(bmi.bmiHeader) as *const u8,
+            buf.as_mut_ptr(),
+            header_size,
+        );
+        let lines = GetDIBits(
+            hdc,
+            hbm,
+            0,
+            bm.bmHeight as u32,
+            Some(buf.as_mut_ptr().add(header_size) as *mut c_void),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteDC(hdc);
+        if lines == 0 {
+            return None;
+        }
+        decode_dib_bgra(&buf)
+    }
+}
+
+fn le_u16(data: &[u8], at: usize) -> Option<u16> {
+    let end = at.checked_add(2)?;
+    Some(u16::from_le_bytes(data.get(at..end)?.try_into().ok()?))
+}
+
+fn le_u32(data: &[u8], at: usize) -> Option<u32> {
+    let end = at.checked_add(4)?;
+    Some(u32::from_le_bytes(data.get(at..end)?.try_into().ok()?))
+}
+
+fn le_i32(data: &[u8], at: usize) -> Option<i32> {
+    let end = at.checked_add(4)?;
+    Some(i32::from_le_bytes(data.get(at..end)?.try_into().ok()?))
+}
+
+/// Scales one masked channel to 0..=255 (rounding), handling arbitrary masks.
+fn scale_mask_channel(value: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max = (mask >> shift) as u64;
+    if max == 0 {
+        return 0;
+    }
+    let raw = ((value & mask) >> shift) as u64;
+    ((raw * 255 + max / 2) / max) as u8
+}
+
+/// Decodes a CF_DIB / CF_DIBV5 memory block into tight BGRA. Pure so the
+/// layout variants can be unit-tested without touching the global clipboard.
+///
+/// Supports 16/24/32bpp `BI_RGB`, `BI_BITFIELDS` and `BI_ALPHABITFIELDS`,
+/// bottom-up and top-down rows, masks embedded in V4/V5 headers or following a
+/// 40-byte BITMAPINFOHEADER. Anything outside the shared budget is rejected.
+fn decode_dib_bgra(data: &[u8]) -> Option<(Vec<u8>, u32, u32, u32)> {
+    const MIN_HEADER: usize = std::mem::size_of::<BITMAPINFOHEADER>();
+    const BI_BITFIELDS_VALUE: u32 = 3;
+    const BI_ALPHABITFIELDS_VALUE: u32 = 6;
+
+    if data.len() < MIN_HEADER {
+        return None;
+    }
+    let header_size = usize::try_from(le_u32(data, 0)?).ok()?;
+    // 只接受标准 40 字节头与常见 V2/V3/V4/V5 扩展头；未知布局不能猜像素偏移。
+    if !matches!(header_size, 40 | 52 | 56 | 108 | 124) || data.len() < header_size {
+        return None;
+    }
+    let raw_height = le_i32(data, 8)?;
+    let width = le_i32(data, 4)?.unsigned_abs() as u64;
+    let height = raw_height.unsigned_abs() as u64;
+    let planes = le_u16(data, 12)?;
+    let bpp = le_u16(data, 14)? as u32;
+    let compression = le_u32(data, 16)?;
+    let clr_used = le_u32(data, 32)? as u64;
+    if width == 0 || height == 0 || planes != 1 || !matches!(bpp, 16 | 24 | 32) {
+        return None;
+    }
+    let top_down = raw_height < 0;
+
+    let bitfields = match compression {
+        0 => false,
+        BI_BITFIELDS_VALUE | BI_ALPHABITFIELDS_VALUE => true,
+        _ => return None,
+    };
+    let extra_mask_bytes: u64 = if bitfields && header_size == 40 {
+        if compression == BI_ALPHABITFIELDS_VALUE {
+            16
+        } else {
+            12
+        }
+    } else {
+        0
+    };
+    let (r_mask, g_mask, b_mask, a_mask) = if bitfields {
+        let r = le_u32(data, 40)?;
+        let g = le_u32(data, 44)?;
+        let b = le_u32(data, 48)?;
+        let a =
+            if header_size >= 56 || (header_size == 40 && compression == BI_ALPHABITFIELDS_VALUE) {
+                le_u32(data, 52)?
+            } else {
+                0
+            };
+        if r == 0 || g == 0 || b == 0 {
+            return None;
+        }
+        if bpp < 32 && [r, g, b, a].iter().any(|&mask| (mask >> bpp) != 0) {
+            return None;
+        }
+        (r, g, b, a)
+    } else if bpp == 16 {
+        (0x7C00, 0x03E0, 0x001F, 0)
+    } else {
+        (0, 0, 0, 0)
+    };
+
+    BUDGET.checked_dims(width, height).ok()?;
+    let palette_bytes = clr_used.checked_mul(4)?;
+    let offset = (header_size as u64)
+        .checked_add(extra_mask_bytes)?
+        .checked_add(palette_bytes)?;
+    let stride = width.checked_mul(bpp as u64)?.div_ceil(32).checked_mul(4)?;
+    let data_len = stride.checked_mul(height)?;
+    let needed = offset.checked_add(data_len)?;
+    if needed > data.len() as u64 {
+        return None;
+    }
+    let offset = usize::try_from(offset).ok()?;
+    let stride = usize::try_from(stride).ok()?;
+    let data_len = usize::try_from(data_len).ok()?;
+    let src = data.get(offset..offset.checked_add(data_len)?)?;
+
+    let w_usize = usize::try_from(width).ok()?;
+    let h_usize = usize::try_from(height).ok()?;
+    let bytes_per_pixel = (bpp / 8) as usize;
+    let mut out = BUDGET.alloc_rgba(width, height).ok()?;
+    for y in 0..h_usize {
+        let row = if top_down { y } else { (h_usize - 1) - y };
+        let line_start = row.checked_mul(stride)?;
+        let line = src.get(line_start..line_start.checked_add(stride)?)?;
+        let row_base = y.checked_mul(w_usize)?.checked_mul(4)?;
+        for x in 0..w_usize {
+            let s = x.checked_mul(bytes_per_pixel)?;
+            let px = line.get(s..s.checked_add(bytes_per_pixel)?)?;
+            let (b, g, r, a) = if bitfields {
+                let value = match bpp {
+                    16 => u32::from(le_u16(px, 0)?),
+                    24 => (px[0] as u32) | ((px[1] as u32) << 8) | ((px[2] as u32) << 16),
+                    _ => u32::from_le_bytes(px.try_into().ok()?),
+                };
+                (
+                    scale_mask_channel(value, b_mask),
+                    scale_mask_channel(value, g_mask),
+                    scale_mask_channel(value, r_mask),
+                    if a_mask != 0 {
+                        scale_mask_channel(value, a_mask)
+                    } else {
+                        255
+                    },
+                )
+            } else if bpp == 16 {
+                let value = u32::from(le_u16(px, 0)?);
+                (
+                    scale_mask_channel(value, 0x001F),
+                    scale_mask_channel(value, 0x03E0),
+                    scale_mask_channel(value, 0x7C00),
+                    255,
+                )
+            } else if bpp == 24 {
+                (px[0], px[1], px[2], 255)
+            } else {
+                (px[0], px[1], px[2], px[3])
+            };
+            let d = row_base.checked_add(x.checked_mul(4)?)?;
+            let dst = out.get_mut(d..d.checked_add(4)?)?;
+            dst.copy_from_slice(&[b, g, r, a]);
+        }
+    }
+    Some((out, width as u32, height as u32, width as u32 * 4))
 }
 
 #[cfg(test)]
@@ -1115,5 +1408,140 @@ mod tests {
             .collect();
         assert_eq!(units, expected, "paths must be NUL separated + list NUL");
         assert_eq!(units.iter().rev().take(2).filter(|&&u| u == 0).count(), 2);
+    }
+
+    fn dib_header(w: i32, h: i32, bpp: u16, compression: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&40u32.to_le_bytes()); // biSize
+        bytes.extend_from_slice(&w.to_le_bytes());
+        bytes.extend_from_slice(&h.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+        bytes.extend_from_slice(&bpp.to_le_bytes());
+        bytes.extend_from_slice(&compression.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // biSizeImage
+        bytes.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+        bytes.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+        assert_eq!(bytes.len(), 40);
+        bytes
+    }
+
+    #[test]
+    fn decode_dib_bi_rgb_24_bottom_up_and_32_top_down() {
+        // 2x2 24bpp bottom-up: stored rows are bottom (blue, green) then top
+        // (red, white); each row is padded to 4 bytes.
+        let mut data = dib_header(2, 2, 24, 0);
+        data.extend_from_slice(&[
+            255, 0, 0, 0, 255, 0, 0, 0, // bottom row: blue, green, pad
+            0, 0, 255, 255, 255, 255, 0, 0, // top row: red, white, pad
+        ]);
+        let (px, w, h, stride) = decode_dib_bgra(&data).expect("24bpp BI_RGB");
+        assert_eq!((w, h, stride), (2, 2, 8));
+        assert_eq!(
+            px,
+            vec![
+                0, 0, 255, 255, 255, 255, 255, 255, // top: red, white
+                255, 0, 0, 255, 0, 255, 0, 255, // bottom: blue, green
+            ]
+        );
+
+        // Negative height is top-down; 32bpp BI_RGB keeps the fourth byte.
+        let mut top = dib_header(2, -1, 32, 0);
+        top.extend_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80]);
+        let (px, w, h, stride) = decode_dib_bgra(&top).expect("32bpp top-down");
+        assert_eq!((w, h, stride), (2, 1, 8));
+        assert_eq!(px, vec![10, 20, 30, 40, 50, 60, 70, 80]);
+    }
+
+    #[test]
+    fn decode_dib_bi_bitfields_with_40_byte_header_uses_following_masks() {
+        let mut data = dib_header(1, 1, 32, 3); // BI_BITFIELDS
+        data.extend_from_slice(&0x00FF_0000u32.to_le_bytes()); // R
+        data.extend_from_slice(&0x0000_FF00u32.to_le_bytes()); // G
+        data.extend_from_slice(&0x0000_00FFu32.to_le_bytes()); // B
+        data.extend_from_slice(&[0x33, 0x22, 0x11, 0x00]); // BGRX pixel
+        let (px, w, h, _) = decode_dib_bgra(&data).expect("BI_BITFIELDS 40");
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(px, vec![0x33, 0x22, 0x11, 255]);
+    }
+
+    #[test]
+    fn decode_dib_v4_bitfields_uses_header_masks_and_alpha() {
+        let mut data = dib_header(1, 1, 32, 3);
+        data.resize(108, 0); // BITMAPV4HEADER
+        data[0..4].copy_from_slice(&108u32.to_le_bytes());
+        data[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        data[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        data[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+        data[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+        data.extend_from_slice(&[0x33, 0x22, 0x11, 0x80]);
+        let (px, w, h, _) = decode_dib_bgra(&data).expect("V4 BI_BITFIELDS");
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(px, vec![0x33, 0x22, 0x11, 0x80]);
+    }
+
+    #[test]
+    fn decode_dib_bi_alphabitfields_reads_four_masks() {
+        let mut data = dib_header(1, 1, 32, 6); // BI_ALPHABITFIELDS
+        data.extend_from_slice(&0x00FF_0000u32.to_le_bytes());
+        data.extend_from_slice(&0x0000_FF00u32.to_le_bytes());
+        data.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+        data.extend_from_slice(&0xFF00_0000u32.to_le_bytes());
+        data.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0x80]);
+        let (px, w, h, _) = decode_dib_bgra(&data).expect("BI_ALPHABITFIELDS");
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(px, vec![0xAA, 0xBB, 0xCC, 0x80]);
+    }
+
+    #[test]
+    fn decode_dib_rejects_unsupported_or_truncated_blocks() {
+        assert!(decode_dib_bgra(&[]).is_none());
+        assert!(decode_dib_bgra(&dib_header(1, 1, 32, 0)[..20]).is_none());
+
+        let mut unknown_header = dib_header(1, 1, 32, 0);
+        unknown_header[0..4].copy_from_slice(&64u32.to_le_bytes());
+        assert!(decode_dib_bgra(&unknown_header).is_none());
+
+        assert!(decode_dib_bgra(&dib_header(1, 1, 8, 0)).is_none());
+        assert!(decode_dib_bgra(&dib_header(1, 1, 32, 4)).is_none());
+        assert!(decode_dib_bgra(&dib_header(1, 1, 32, 3)).is_none());
+        assert!(decode_dib_bgra(&dib_header(16_385, 1, 32, 0)).is_none());
+
+        let mut short = dib_header(1, 1, 32, 0);
+        short.extend_from_slice(&[0u8; 3]);
+        assert!(decode_dib_bgra(&short).is_none());
+    }
+
+    #[test]
+    fn decode_png_bytes_checks_signature_and_ihdr_budget() {
+        assert!(decode_png_bytes_bgra(&[]).is_none());
+        assert!(decode_png_bytes_bgra(b"not a png at all, still too short").is_none());
+
+        let mut header = Vec::new();
+        header.extend_from_slice(SIG);
+        header.extend_from_slice(&13u32.to_be_bytes());
+        header.extend_from_slice(b"IHDR");
+        header.extend_from_slice(&16_385u32.to_be_bytes());
+        header.extend_from_slice(&1u32.to_be_bytes());
+        assert!(
+            decode_png_bytes_bgra(&header).is_none(),
+            "oversized IHDR must be rejected before decoding"
+        );
+    }
+
+    #[test]
+    fn decode_png_bytes_round_trips_bgra_through_png_encoder() {
+        // SAFETY: COM init on the test thread; no pointer arguments.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let pixels: Vec<u8> = vec![
+            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+        ];
+        let png = encode_png_bgra(&pixels, 2, 2, 8).expect("png");
+        let (decoded, w, h) = decode_png_bytes_bgra(&png).expect("clipboard PNG decode");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(decoded, pixels);
     }
 }

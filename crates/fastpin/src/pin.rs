@@ -362,8 +362,12 @@ fn flatten_premultiplied_on_white(px: &mut [u8]) {
     }
 }
 
+/// 文本贴图所用墨色：白底深色字。之前误用了 `0xFFFFFFFF`，与白底合成后
+/// 整张图都是纯白（文本/文件贴图看起来像空贴图）。
+const TEXT_PIN_COLOR: u32 = 0xFF1F1F1F;
+
 fn create_text_pin(cx: &mut App, text: &str) -> crate::error::Result<()> {
-    let (mut px, w, h) = crate::overlay::text_raster::rasterize(text, 18.0, 0xFFFFFFFF)
+    let (mut px, w, h) = crate::overlay::text_raster::rasterize(text, 18.0, TEXT_PIN_COLOR)
         .map_err(|e| crate::error::Error::new(format!("文本贴图生成失败：{e}")))?;
     flatten_premultiplied_on_white(&mut px);
     let (x, y) = cursor_pos();
@@ -3363,6 +3367,30 @@ mod tests {
         let mut px = [0u8, 0, 0, 0, 255, 255, 255, 255];
         flatten_premultiplied_on_white(&mut px);
         assert_eq!(px, [255, 255, 255, 255, 255, 255, 255, 255]);
+    }
+
+    /// 文本贴图必须是白底深色字；墨色若为白色，与白底合成后整张图都是 255。
+    #[test]
+    fn text_pin_color_is_dark_on_its_white_flattened_background() {
+        assert_eq!(TEXT_PIN_COLOR >> 24, 0xFF, "text colour must be opaque");
+        let r = (TEXT_PIN_COLOR >> 16) & 0xFF;
+        let g = (TEXT_PIN_COLOR >> 8) & 0xFF;
+        let b = TEXT_PIN_COLOR & 0xFF;
+        assert!(
+            r < 128 && g < 128 && b < 128,
+            "text ink must contrast with white: {TEXT_PIN_COLOR:#010x}"
+        );
+        // Premultiplied half-alpha ink over transparent background: the
+        // background becomes white and the stroke remains visibly dark.
+        let mut px = [0u8, 0, 0, 0, 15, 15, 15, 127];
+        flatten_premultiplied_on_white(&mut px);
+        assert_eq!(&px[..4], &[255, 255, 255, 255]);
+        assert_eq!(px[7], 255);
+        assert!(
+            px[4] < 200 && px[5] < 200 && px[6] < 200,
+            "stroke should stay dark after flattening: {:?}",
+            &px[4..7]
+        );
     }
 
     #[test]

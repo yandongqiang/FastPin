@@ -92,7 +92,7 @@ impl Page {
         match self {
             Page::General => "启动与语言等基础行为。",
             Page::Screenshot => "调整截屏功能的相关设置。",
-            Page::Annotation => "标注工具的默认颜色、线条粗细与文字样式。",
+            Page::Annotation => "标注工具的默认颜色、线条粗细、序号大小与文字样式。",
             Page::Record => "录屏方式、编码与输出。",
             Page::History => "查看、复制或删除已保存的截图历史。",
             Page::Output => "保存位置与导出的水印。",
@@ -288,6 +288,11 @@ pub const ROWS: &[RowMeta] = &[
         page: Page::Annotation,
         title: "马赛克大小",
         desc: "马赛克涂抹的格子边长，单位是图像像素。",
+    },
+    RowMeta {
+        page: Page::Annotation,
+        title: "序号大小",
+        desc: "序号气泡的半径，单位是图像像素；编辑器里的滑块可临时调整。",
     },
     // 标注页「文字样式」分组。
     RowMeta {
@@ -1257,6 +1262,7 @@ mod tests {
             "默认颜色",
             "线条粗细",
             "马赛克大小",
+            "序号大小",
             "文字字号",
             "文字粗体",
             "文字对齐",

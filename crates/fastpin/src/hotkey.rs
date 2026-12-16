@@ -8,6 +8,7 @@ pub const VK_SNAPSHOT: u16 = 0x2C;
 pub const VK_A: u16 = 0x41;
 pub const VK_W: u16 = 0x57;
 pub const VK_R: u16 = 0x52;
+pub const VK_T: u16 = 0x54;
 
 /// fallback 模式下 RegisterHotKey 被其它程序占用而失败的记录。hook 在每次
 /// （重）注册前清零、失败时填入；设置页录制完成后取走并显示明确错误。
@@ -85,6 +86,8 @@ pub enum HotkeyAction {
     Fullscreen,
     /// 开始录屏；录制中再按一次就是停止。
     Record,
+    /// 划词翻译：复制当前选中文字并翻译。
+    TranslateSelection,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,17 +135,19 @@ pub struct HotkeyBindings {
     pub copy_only: Hotkey,
     pub fullscreen: Hotkey,
     pub record: Hotkey,
+    pub translate_selection: Hotkey,
 }
 
 impl HotkeyBindings {
     /// Defaults: Ctrl+Alt+A (region), Ctrl+Alt+W (copy only), PrtSc (fullscreen),
-    /// Ctrl+Alt+R (record).
+    /// Ctrl+Alt+R (record), Ctrl+Alt+T (selection translate).
     pub fn poc_defaults() -> Self {
         Self {
             region: Hotkey::new(true, true, false, false, VK_A),
             copy_only: Hotkey::new(true, true, false, false, VK_W),
             fullscreen: Hotkey::new(false, false, false, false, VK_SNAPSHOT),
             record: Hotkey::new(true, true, false, false, VK_R),
+            translate_selection: Hotkey::new(true, true, false, false, VK_T),
         }
     }
 
@@ -161,6 +166,8 @@ impl HotkeyBindings {
             copy_only: parse(&stored.copy_only).unwrap_or(d.copy_only),
             fullscreen: parse(&stored.fullscreen).unwrap_or(d.fullscreen),
             record: parse(&stored.record).unwrap_or(d.record),
+            translate_selection: parse(&stored.translate_selection)
+                .unwrap_or(d.translate_selection),
         };
         let mut used: Vec<Hotkey> = Vec::new();
         for (action, default) in [
@@ -168,6 +175,7 @@ impl HotkeyBindings {
             (HotkeyAction::CopyOnly, d.copy_only),
             (HotkeyAction::Fullscreen, d.fullscreen),
             (HotkeyAction::Record, d.record),
+            (HotkeyAction::TranslateSelection, d.translate_selection),
         ] {
             let current = bindings.binding_for(action);
             if used.contains(&current) {
@@ -193,6 +201,7 @@ impl HotkeyBindings {
             HotkeyAction::CopyOnly => self.copy_only = hotkey,
             HotkeyAction::Fullscreen => self.fullscreen = hotkey,
             HotkeyAction::Record => self.record = hotkey,
+            HotkeyAction::TranslateSelection => self.translate_selection = hotkey,
         }
     }
 
@@ -202,6 +211,7 @@ impl HotkeyBindings {
             HotkeyAction::CopyOnly => self.copy_only,
             HotkeyAction::Fullscreen => self.fullscreen,
             HotkeyAction::Record => self.record,
+            HotkeyAction::TranslateSelection => self.translate_selection,
         }
     }
 
@@ -217,6 +227,9 @@ impl HotkeyBindings {
         }
         if self.record.matches(ev) {
             return Some(HotkeyAction::Record);
+        }
+        if self.translate_selection.matches(ev) {
+            return Some(HotkeyAction::TranslateSelection);
         }
         None
     }
@@ -630,6 +643,7 @@ mod tests {
             copy_only: HotkeyBindings::poc_defaults().copy_only,
             fullscreen: HotkeyBindings::poc_defaults().fullscreen,
             record: HotkeyBindings::poc_defaults().record,
+            translate_selection: HotkeyBindings::poc_defaults().translate_selection,
         };
         for key_up in [false, true] {
             let d = decide(&b, ev(VK_A, false, false, false, false, key_up));
@@ -664,6 +678,7 @@ mod tests {
             copy_only: HotkeyBindings::poc_defaults().copy_only,
             fullscreen: Hotkey::new(true, false, false, false, VK_SNAPSHOT),
             record: HotkeyBindings::poc_defaults().record,
+            translate_selection: HotkeyBindings::poc_defaults().translate_selection,
         };
         // 用户先松 Ctrl 再松 PrtSc：现场读到 0，但 keydown 锁存了 Ctrl。
         let latched = modifier_mask(true, false, false, false);
@@ -675,6 +690,36 @@ mod tests {
         let d_live = decide(&b, key_event_from_mask(VK_SNAPSHOT, live, true));
         assert_eq!(d_live.action, None);
         assert!(!d_live.swallow);
+    }
+
+    #[test]
+    fn selection_translate_binding_is_loaded_and_matched() {
+        let defaults = HotkeyBindings::poc_defaults();
+        assert_eq!(
+            defaults.translate_selection,
+            Hotkey::new(true, true, false, false, VK_T)
+        );
+
+        // 旧配置没有这个字段时走默认值，且能与其他四个动作共存。
+        let stored = crate::config::Hotkeys {
+            region: "Ctrl+Alt+A".into(),
+            ..Default::default()
+        };
+        let b = HotkeyBindings::from_settings(&stored);
+        assert_eq!(b.translate_selection, defaults.translate_selection);
+        let d = decide(&b, ev(VK_T, true, true, false, false, false));
+        assert_eq!(d.action, Some(HotkeyAction::TranslateSelection));
+        assert!(d.swallow);
+
+        // 与「区域截图」冲突时后者保留先出现的组合，划词翻译回退默认。
+        let stored = crate::config::Hotkeys {
+            region: "Ctrl+Alt+T".into(),
+            ..Default::default()
+        };
+        let b = HotkeyBindings::from_settings(&stored);
+        assert_eq!(b.region, defaults.translate_selection);
+        assert_ne!(b.translate_selection, b.region);
+        assert!(b.translate_selection.is_bindable());
     }
 
     #[test]

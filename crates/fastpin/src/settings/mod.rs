@@ -156,6 +156,7 @@ enum SelectId {
     Language,
     StrokeWidth,
     MosaicBlock,
+    BadgeSize,
     WaterPosition,
     WaterOpacity,
     WaterScale,

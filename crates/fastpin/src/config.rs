@@ -115,6 +115,8 @@ pub struct Hotkeys {
     pub fullscreen: String,
     /// 开始录屏（打开选区进入录屏模式）；录制中再按一次就是停止。
     pub record: String,
+    /// 划词翻译：把当前选中的文字翻译后在浮窗中显示。
+    pub translate_selection: String,
 }
 
 impl Default for Hotkeys {
@@ -124,6 +126,7 @@ impl Default for Hotkeys {
             copy_only: "Ctrl+Alt+W".into(),
             fullscreen: "PrtSc".into(),
             record: "Ctrl+Alt+R".into(),
+            translate_selection: "Ctrl+Alt+T".into(),
         }
     }
 }
@@ -1656,6 +1659,8 @@ pub struct Annotation {
     pub stroke_color: String,
     /// Mosaic cell size in image px; clamped to 4..=64 when applied.
     pub mosaic_block: i32,
+    /// Radius of new number bubbles in image px; clamped to the toolbar's 8..=40.
+    pub badge_size: f64,
 }
 
 /// 文字的多行对齐（与编辑器的 `TextAlign` 一一对应）。默认左对齐，同 Snow Shot。
@@ -1985,6 +1990,7 @@ impl Default for Annotation {
             stroke_width: crate::overlay::editor::DEFAULT_STROKE_WIDTH,
             stroke_color: format!("#{:06X}", crate::overlay::theme::STROKE_ARGB & 0xFF_FFFF),
             mosaic_block: crate::overlay::editor::DEFAULT_MOSAIC_BLOCK,
+            badge_size: crate::overlay::editor::BADGE_RADIUS,
         }
     }
 }
@@ -2002,6 +2008,13 @@ impl Annotation {
 
     pub fn clamped_mosaic_block(&self) -> i32 {
         self.mosaic_block.clamp(4, 64)
+    }
+
+    pub fn clamped_badge_size(&self) -> f64 {
+        self.badge_size.clamp(
+            crate::overlay::toolbar::BADGE_MIN_RADIUS,
+            crate::overlay::toolbar::BADGE_MAX_RADIUS,
+        )
     }
 }
 
@@ -2576,6 +2589,7 @@ fn recover_hotkeys(input: Option<&serde_json::Value>) -> Hotkeys {
         "copyOnly" => copy_only,
         "fullscreen" => fullscreen,
         "record" => record,
+        "translateSelection" => translate_selection,
     );
     out
 }
@@ -2669,6 +2683,7 @@ fn recover_annotation(input: Option<&serde_json::Value>) -> Annotation {
         "strokeWidth" => stroke_width,
         "strokeColor" => stroke_color,
         "mosaicBlock" => mosaic_block,
+        "badgeSize" => badge_size,
     );
     out
 }
@@ -3374,6 +3389,7 @@ mod tests {
             a.clamped_mosaic_block(),
             crate::overlay::editor::DEFAULT_MOSAIC_BLOCK
         );
+        assert_eq!(a.clamped_badge_size(), crate::overlay::editor::BADGE_RADIUS);
     }
 
     #[test]
@@ -3392,10 +3408,23 @@ mod tests {
             stroke_width: 999.0,
             stroke_color: String::new(),
             mosaic_block: 0,
+            badge_size: 999.0,
         };
         assert_eq!(a.clamped_stroke_width(), 20.0);
         assert_eq!(a.clamped_mosaic_block(), 4);
+        assert_eq!(a.clamped_badge_size(), 40.0);
         assert_eq!(a.stroke_argb(), crate::overlay::theme::STROKE_ARGB);
+    }
+
+    #[test]
+    fn annotation_badge_size_round_trips_and_clamps_when_applied() {
+        let s = parse(r##"{ "screenshot": { "annotation": { "badgeSize": 28 } } }"##);
+        assert_eq!(s.screenshot.annotation.badge_size, 28.0);
+        assert_eq!(s.screenshot.annotation.clamped_badge_size(), 28.0);
+        let s = parse(r##"{ "screenshot": { "annotation": { "badgeSize": 999 } } }"##);
+        assert_eq!(s.screenshot.annotation.clamped_badge_size(), 40.0);
+        let json = serde_json::to_string(&s).expect("serializes");
+        assert!(json.contains("\"badgeSize\""), "{json}");
     }
 
     #[test]

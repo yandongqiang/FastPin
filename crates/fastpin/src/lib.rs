@@ -53,6 +53,7 @@ pub(crate) mod platform;
 pub(crate) mod recognition_window;
 pub(crate) mod record;
 pub(crate) mod scroll_step;
+pub(crate) mod selection_translate;
 pub(crate) mod settings;
 pub(crate) mod sidecar;
 pub(crate) mod smart_selection;

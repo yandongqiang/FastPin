@@ -8,8 +8,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, PostMessageW, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::hotkey::{
@@ -270,6 +270,11 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     unsafe {
         if code >= 0 && lparam.0 != 0 {
             let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            // 划词翻译会合成 Ctrl+C 取词。合成键必须原样放行给目标程序，
+            // 否则热键被设成 Ctrl+C 时会自触发，且选中的文字根本复制不到。
+            if info.flags.contains(LLKHF_INJECTED) {
+                return CallNextHookEx(None, code, wparam, lparam);
+            }
             let msg = wparam.0 as u32;
             let key_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
             let key_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
@@ -330,6 +335,7 @@ pub fn action_wparam(action: HotkeyAction) -> usize {
         HotkeyAction::CopyOnly => 2,
         HotkeyAction::Fullscreen => 3,
         HotkeyAction::Record => 4,
+        HotkeyAction::TranslateSelection => 5,
     }
 }
 
@@ -339,6 +345,7 @@ pub fn action_from_wparam(wp: usize) -> Option<HotkeyAction> {
         2 => Some(HotkeyAction::CopyOnly),
         3 => Some(HotkeyAction::Fullscreen),
         4 => Some(HotkeyAction::Record),
+        5 => Some(HotkeyAction::TranslateSelection),
         _ => None,
     }
 }
@@ -365,11 +372,16 @@ pub fn register_fallback_hotkeys(hwnd: HWND, bindings: &HotkeyBindings) {
         let _ = UnregisterHotKey(Some(hwnd), 2);
         let _ = UnregisterHotKey(Some(hwnd), 3);
         let _ = UnregisterHotKey(Some(hwnd), 4);
+        let _ = UnregisterHotKey(Some(hwnd), 5);
     }
     record_register_result("区域截图", register_one(hwnd, 1, bindings.region));
     record_register_result("仅复制", register_one(hwnd, 2, bindings.copy_only));
     record_register_result("全屏截图", register_one(hwnd, 3, bindings.fullscreen));
     record_register_result("录屏", register_one(hwnd, 4, bindings.record));
+    record_register_result(
+        "划词翻译",
+        register_one(hwnd, 5, bindings.translate_selection),
+    );
 }
 
 fn register_one(hwnd: HWND, id: i32, hotkey: Hotkey) -> windows::core::Result<()> {
@@ -425,6 +437,7 @@ fn unregister_fallback_bindings(hwnd: HWND) {
         let _ = UnregisterHotKey(Some(hwnd), 2);
         let _ = UnregisterHotKey(Some(hwnd), 3);
         let _ = UnregisterHotKey(Some(hwnd), 4);
+        let _ = UnregisterHotKey(Some(hwnd), 5);
     }
 }
 

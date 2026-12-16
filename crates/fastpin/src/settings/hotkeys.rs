@@ -39,7 +39,7 @@ impl HotkeyState {
     }
 }
 
-const HOTKEY_ROWS: [(HotkeyAction, &str, &str, &str); 4] = [
+const HOTKEY_ROWS: [(HotkeyAction, &str, &str, &str); 5] = [
     (
         HotkeyAction::Region,
         "hk-region",
@@ -63,6 +63,12 @@ const HOTKEY_ROWS: [(HotkeyAction, &str, &str, &str); 4] = [
         "hk-record",
         "录屏",
         "框选区域、点选窗口或按 F 录整屏；录制中再按一次停止。",
+    ),
+    (
+        HotkeyAction::TranslateSelection,
+        "hk-translate-selection",
+        "划词翻译",
+        "复制选中的文字并翻译，结果显示在浮窗里；原文会留在剪贴板。",
     ),
 ];
 
@@ -98,6 +104,7 @@ impl SettingsView {
             HotkeyAction::CopyOnly => &self.settings.hotkeys.copy_only,
             HotkeyAction::Fullscreen => &self.settings.hotkeys.fullscreen,
             HotkeyAction::Record => &self.settings.hotkeys.record,
+            HotkeyAction::TranslateSelection => &self.settings.hotkeys.translate_selection,
         };
         match hotkey::parse(stored) {
             Some(h) => hotkey::format(h).into(),
@@ -181,6 +188,7 @@ impl SettingsView {
             HotkeyAction::CopyOnly,
             HotkeyAction::Fullscreen,
             HotkeyAction::Record,
+            HotkeyAction::TranslateSelection,
         ]
         .into_iter()
         .find(|other| *other != action && bindings.binding_for(*other) == pressed);
@@ -201,6 +209,9 @@ impl SettingsView {
             HotkeyAction::CopyOnly => self.settings.hotkeys.copy_only = text.clone(),
             HotkeyAction::Fullscreen => self.settings.hotkeys.fullscreen = text.clone(),
             HotkeyAction::Record => self.settings.hotkeys.record = text.clone(),
+            HotkeyAction::TranslateSelection => {
+                self.settings.hotkeys.translate_selection = text.clone()
+            }
         }
         let saved = self.persist(cx);
         // 保存失败时 persist 已写入「设置保存失败」，磁盘上仍是旧绑定；此时若

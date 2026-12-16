@@ -1181,6 +1181,19 @@ unsafe extern "system" fn hidden_proc(
 }
 
 fn dispatch_action(action: HotkeyAction) -> Result<()> {
+    // 划词翻译不冻结屏幕、不进标注覆盖层，单独走取词 + 译文浮窗。
+    if action == HotkeyAction::TranslateSelection {
+        match crate::selection_translate::copy_selection() {
+            Ok(Some(text)) if !text.trim().is_empty() => {
+                if with_gpui_app(|cx| crate::selection_translate::open(cx, text)).is_none() {
+                    report_error("译文窗口打开失败：程序正忙，请稍后再试。");
+                }
+            }
+            Ok(_) => report_error("没有读到选中的文字。请先选中文字，或复制后再按热键。"),
+            Err(e) => report_error(&format!("取词失败：{e}")),
+        }
+        return Ok(());
+    }
     if action == HotkeyAction::Record {
         // 录制中再按一次就是停止（准备 / 倒计时中是取消）。
         if crate::record::active() {
@@ -1269,6 +1282,8 @@ fn take_shot(action: HotkeyAction) -> Result<ShotFlow> {
             let _ = perf.write_log();
             Ok(ShotFlow::Finished)
         }
+        // dispatch_action 已提前拦下并直接返回，不会走到截图流程。
+        HotkeyAction::TranslateSelection => unreachable!("selection translate is not a capture"),
     }
 }
 

@@ -39,6 +39,14 @@ const MOSAIC_BLOCKS: [(&str, i32); 4] = [
     ("特大 32 px", 32),
 ];
 
+/// Number-bubble radius presets, in image px. The default is the middle one.
+const BADGE_SIZES: [(&str, f64); 4] = [
+    ("小 12 px", 12.0),
+    ("中 20 px", 20.0),
+    ("大 28 px", 28.0),
+    ("特大 40 px", 40.0),
+];
+
 impl SettingsView {
     pub(super) fn page_annotation(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ann = &self.settings.screenshot.annotation;
@@ -136,6 +144,39 @@ impl SettingsView {
             mosaic_rows,
         );
 
+        let stored_badge = ann.badge_size;
+        let badge_label: SharedString = BADGE_SIZES
+            .into_iter()
+            .find(|(_, v)| (*v - stored_badge).abs() < f64::EPSILON)
+            .map(|(label, _)| label.to_string().into())
+            .unwrap_or_else(|| format!("{stored_badge:.0} px").into());
+        let badge_rows = BADGE_SIZES
+            .into_iter()
+            .map(|(label, v)| {
+                widgets::select_option(
+                    SharedString::from(format!("badge-{v}")),
+                    label,
+                    (v - stored_badge).abs() < f64::EPSILON,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.settings.screenshot.annotation.badge_size = v;
+                        this.open_select = None;
+                        this.persist(cx);
+                    }),
+                )
+            })
+            .collect();
+        let badge = self.select_row(
+            cx,
+            SelectId::BadgeSize,
+            "序号大小",
+            "序号气泡的半径，单位是图像像素；编辑器里的滑块可临时调整。",
+            badge_label,
+            badge_rows,
+        );
+
         div()
             .flex()
             .flex_col()
@@ -145,6 +186,7 @@ impl SettingsView {
                 )),
                 width,
                 mosaic,
+                badge,
             ]))
             .child(widgets::group_header("文字样式"))
             .child(widgets::rows(self.text_style_rows(cx)))

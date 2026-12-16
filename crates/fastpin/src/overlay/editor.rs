@@ -7,16 +7,19 @@ pub const DEFAULT_STROKE_WIDTH: f64 = 4.0;
 pub const DEFAULT_MOSAIC_BLOCK: i32 = 16;
 /// Physical px; the overlay draft and the export raster both use it.
 pub const TEXT_FONT_SIZE: f64 = 20.0;
-/// Radius of a badge (number bubble) in image px; mirrors FastPin's 11 px disc.
-pub const BADGE_RADIUS: f64 = 12.0;
-/// Font size of the badge numeral in image px.
+/// Default radius of a badge (number bubble) in image px.
+pub const BADGE_RADIUS: f64 = 20.0;
+/// Numeral size at `BADGE_FONT_REF_RADIUS`, in image px.
 pub const BADGE_FONT_SIZE: f64 = 14.0;
+/// Kept at the old 12 px badge radius so enlarging the default bubble also
+/// enlarges its numeral instead of leaving a small digit in a big disc.
+const BADGE_FONT_REF_RADIUS: f64 = 12.0;
 /// Default corner radius of framed text / rectangular bubble bodies, in image px.
 pub const DEFAULT_CORNER_RADIUS: f64 = 8.0;
 
 /// Numeral size for a bubble of `radius`, so the digit grows with the disc.
 pub fn badge_font_size(radius: f64) -> f64 {
-    BADGE_FONT_SIZE * (radius.max(1.0) / BADGE_RADIUS)
+    BADGE_FONT_SIZE * (radius.max(1.0) / BADGE_FONT_REF_RADIUS)
 }
 const MIN_KEEP: f64 = 2.0;
 
@@ -1631,7 +1634,7 @@ impl Session {
             arrow_head: ArrowHead::Filled,
             stroke_width: ann.clamped_stroke_width(),
             badge_style: BadgeStyle::Filled,
-            badge_size: BADGE_RADIUS,
+            badge_size: ann.clamped_badge_size(),
             corner_radius: DEFAULT_CORNER_RADIUS,
             text_outline_width: 0.0,
             text_outline_color: 0xFF00_0000,

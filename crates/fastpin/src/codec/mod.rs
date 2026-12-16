@@ -22,8 +22,8 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, IStream, STATFLAG_NONAME, STATSTG,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -616,6 +616,44 @@ pub fn set_clipboard_text(text: &str) -> Result<()> {
                 Err(e.into())
             }
         }
+    }
+}
+
+/// Reads plain text (CF_UNICODETEXT) from the clipboard. Selection translation
+/// uses it after synthesising Ctrl+C; a non-text clipboard is simply "no text".
+pub fn get_clipboard_text() -> Result<Option<String>> {
+    // SAFETY: FFI only. `IsClipboardFormatAvailable` takes a plain format id;
+    // the clipboard handle is only dereferenced between Open/CloseClipboard.
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_err() {
+            return Ok(None);
+        }
+        open_clipboard_with_retry()?;
+        let result = match GetClipboardData(CF_UNICODETEXT.0 as u32) {
+            Ok(handle) if !handle.0.is_null() => {
+                let global = HGLOBAL(handle.0);
+                let ptr = GlobalLock(global) as *const u16;
+                if ptr.is_null() {
+                    Err(Error::new("GlobalLock failed for clipboard text"))
+                } else {
+                    let units = GlobalSize(global) / 2;
+                    let mut text = Vec::with_capacity(units);
+                    for i in 0..units {
+                        let unit = *ptr.add(i);
+                        if unit == 0 {
+                            break;
+                        }
+                        text.push(unit);
+                    }
+                    let _ = GlobalUnlock(global);
+                    Ok(Some(String::from_utf16_lossy(&text)))
+                }
+            }
+            Ok(_) => Ok(None),
+            Err(e) => Err(e.into()),
+        };
+        let _ = CloseClipboard();
+        result
     }
 }
 

@@ -11,10 +11,11 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Context, FocusHandle, KeyBinding, MouseButton, Render, SharedString, Window,
+    App, Context, Entity, FocusHandle, KeyBinding, MouseButton, Render, SharedString, Window,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions, actions, div,
     prelude::*, px, size,
 };
+use gpui_component::input::{Textarea, TextareaState};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
@@ -108,7 +109,10 @@ pub fn open(cx: &mut App, source: String) {
             window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         },
-        |_, cx| cx.new(|cx| SelectionTranslateView::new(cx, source)),
+        |window, cx| {
+            let text = cx.new(|cx| TextareaState::new(window, cx));
+            cx.new(|cx| SelectionTranslateView::new(cx, source, text))
+        },
     );
     match opened {
         Ok(handle) => {
@@ -189,10 +193,13 @@ pub struct SelectionTranslateView {
     busy: bool,
     failed: bool,
     focus_handle: FocusHandle,
+    /// 只读 Textarea 承载译文，用户可拖动选中其中文字，Ctrl+C 走 Input
+    /// context 的 Copy，只复制选中的部分。
+    text: Entity<TextareaState>,
 }
 
 impl SelectionTranslateView {
-    fn new(cx: &mut Context<Self>, source: String) -> Self {
+    fn new(cx: &mut Context<Self>, source: String, text: Entity<TextareaState>) -> Self {
         let mut this = Self {
             source: source.clone().into(),
             result: "翻译中…".into(),
@@ -200,6 +207,7 @@ impl SelectionTranslateView {
             busy: false,
             failed: false,
             focus_handle: cx.focus_handle(),
+            text,
         };
         this.start(source, cx);
         this
@@ -225,7 +233,7 @@ impl SelectionTranslateView {
                     }
                     Ok(text) => {
                         this.result = text.trim().to_string().into();
-                        this.status = "翻译完成 · Ctrl+C 复制，Esc 关闭".into();
+                        this.status = "翻译完成 · 可选中文字复制，Esc 关闭".into();
                     }
                     Err(e) => {
                         this.failed = true;
@@ -263,7 +271,16 @@ impl SelectionTranslateView {
 }
 
 impl Render for SelectionTranslateView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 与识别窗口一致：在 render 期间同步只读 Textarea，避免异步回调里
+        // 借用同一个窗口造成 double-lease。只在内容变化时 set_value，以保留
+        // 用户正在进行的部分选中。
+        if self.text.read(cx).value() != *self.result {
+            let result = self.result.clone();
+            self.text
+                .update(cx, |state, cx| state.set_value(result, window, cx));
+        }
+
         let status_color = if self.failed {
             theme::danger()
         } else {
@@ -329,13 +346,18 @@ impl Render for SelectionTranslateView {
                     .flex_1()
                     .min_h(px(90.))
                     .w_full()
-                    .p(px(10.))
+                    .p(px(4.))
                     .rounded(theme::radius())
                     .bg(theme::surface())
-                    .whitespace_normal()
-                    .text_size(px(13.))
-                    .line_height(px(20.))
-                    .child(self.result.clone()),
+                    .child(
+                        Textarea::new(&self.text)
+                            .readonly(true)
+                            .appearance(false)
+                            .bordered(false)
+                            .h_full()
+                            .text_size(px(13.))
+                            .text_color(theme::primary_fg()),
+                    ),
             )
             .child(
                 div()

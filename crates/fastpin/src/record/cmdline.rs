@@ -437,12 +437,12 @@ pub fn common_head() -> Vec<String> {
     .to_vec()
 }
 
-/// 音频输入：FastPin 写的 48k/2ch s16le，从继承来的管道句柄读。
+/// 音频输入：FastPin 写的 48k/2ch s16le，从命名管道读。
 ///
-/// FFmpeg 9.x 不再允许把 `-thread_queue_size` 用在输入前：它会以
-/// `Option thread_queue_size ... cannot be applied to input url handle:`
-/// 拒绝整条命令并退出（`handle:` 的队列由管道与写入节奏负责）。
-pub fn audio_input_args(handle: u64) -> Vec<String> {
+/// 用命名管道而不是 `-handle <N> -i handle:`：FFmpeg 9.1 见到 `handle:` 输入会禁用
+/// stdin 交互，停止时写入的 `q` 不再生效；命名管道走普通文件协议，`q` 照常收尾。
+/// 另外 FFmpeg 9.x 不允许把 `-thread_queue_size` 用在输入前，这里也不传。
+pub fn audio_input_args(pipe_name: &str) -> Vec<String> {
     vec![
         "-f".into(),
         "s16le".into(),
@@ -450,14 +450,12 @@ pub fn audio_input_args(handle: u64) -> Vec<String> {
         AUDIO_RATE.to_string(),
         "-ac".into(),
         AUDIO_CHANNELS.to_string(),
-        "-handle".into(),
-        handle.to_string(),
         "-i".into(),
-        "handle:".into(),
+        pipe_name.to_string(),
     ]
 }
 
-/// 一段录制的完整参数（不含程序名）。`audio_handle` 为 `None` 时不录音轨。
+/// 一段录制的完整参数（不含程序名）。`audio_input` 为 `None` 时不录音轨。
 /// `audio_input` 默认用 [`audio_input_args`]；测试里可以换成文件输入。
 pub fn record_args(
     plan: &VideoPlan,
@@ -953,13 +951,14 @@ mod tests {
     #[test]
     fn record_args_with_and_without_audio() {
         let p = region_plan(Encoder::Nvenc);
-        let a = record_args(&p, Some(audio_input_args(1234)), "C:\\t\\seg-0001.mkv").unwrap();
+        let pipe = "\\\\.\\pipe\\FastPinAudio-1-0";
+        let a = record_args(&p, Some(audio_input_args(pipe)), "C:\\t\\seg-0001.mkv").unwrap();
         let j = a.join(" ");
         assert!(j.starts_with(
             "-hide_banner -nostats -loglevel warning -progress pipe:1 -stats_period 0.5 "
         ));
         assert!(j.contains(
-            "-f s16le -ar 48000 -ac 2 -handle 1234 -i handle: -filter_complex gfxcapture="
+            "-f s16le -ar 48000 -ac 2 -i \\\\.\\pipe\\FastPinAudio-1-0 -filter_complex gfxcapture="
         ));
         assert!(j.contains(
             "-map [v] -map 0:a -af aresample=async=1:first_pts=0 -c:a aac -b:a 160k -c:v h264_nvenc"
@@ -967,7 +966,7 @@ mod tests {
         assert!(j.ends_with("-fps_mode cfr -r 30 -f matroska -y C:\\t\\seg-0001.mkv"));
         let a = record_args(&p, None, "x.mkv").unwrap().join(" ");
         assert!(!a.contains("-map 0:a"));
-        assert!(!a.contains("handle"));
+        assert!(!a.contains("FastPinAudio"));
         assert!(!a.contains("aac"));
     }
 

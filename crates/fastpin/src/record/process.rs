@@ -3,24 +3,31 @@
 //! - stdin：控制通道，发 `q` 让 FFmpeg 正常收尾。
 //! - stdout：`-progress pipe:1`，后台线程逐行解析成 [`Progress`]。
 //! - stderr：直接写进日志目录的 `ffmpeg-rec.log`（追加）。
-//! - 音频：匿名管道（非 overlapped）的读端，经 `-handle <N> -i handle:` 交给 FFmpeg。
+//! - 音频：命名管道 `\\.\pipe\FastPinAudio-<pid>-<seq>`，FFmpeg 用普通文件协议打开。
+//!   不用 `handle:` 协议是因为 FFmpeg 9.1 见到它就会关掉 stdin 交互，停止时 `q` 失效。
 //!
 //! Rust 的 `Command` 不能限定继承哪些句柄，所以这里直接调 `CreateProcessW`，用
-//! `STARTUPINFOEX` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 只放这四个句柄过去。
+//! `STARTUPINFOEX` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 只放这三个句柄过去。
 //! 进程放进 `KILL_ON_JOB_CLOSE` 的 Job，FastPin 怎么退出都会带走它。
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation, WAIT_OBJECT_0,
+    CloseHandle, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, GetLastError, HANDLE,
+    HANDLE_FLAG_INHERIT, HANDLE_FLAGS, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
-use windows::Win32::System::Pipes::CreatePipe;
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_OUTBOUND};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, CreatePipe, PIPE_NOWAIT, PIPE_READMODE_BYTE,
+    PIPE_TYPE_BYTE, PIPE_WAIT, SetNamedPipeHandleState,
+};
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
@@ -36,6 +43,104 @@ use super::cmdline::{self, Progress, ProgressParser};
 /// 音频时间线从第一次写成功算起（见 `audio.rs`），缓冲越小起点越准。
 pub const AUDIO_PIPE_BYTES: u32 = 64 * 1024;
 
+/// 音频命名管道的服务端写端。FFmpeg 作为客户端按名字打开它（`-i \\.\pipe\...`）。
+///
+/// 之前用匿名管道 + `-handle <N> -i handle:`，但 FFmpeg 9.1 对 `handle:` 输入会禁用
+/// stdin 交互，停止时写 `q` 不再生效，只能等超时强杀。命名管道走常规文件协议，
+/// `q` 正常有效，停止后 FFmpeg 能立即刷新并退出。
+pub struct AudioPipe {
+    name: String,
+    handle: HANDLE,
+}
+
+// SAFETY: `handle` is a named-pipe server handle owned exclusively by this struct,
+// a plain kernel object usable from any thread; it is only touched by the writer
+// thread after being moved there.
+unsafe impl Send for AudioPipe {}
+
+impl Drop for AudioPipe {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() && !self.handle.0.is_null() {
+            // SAFETY: `handle` is a handle this struct owns and has not closed yet.
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+impl AudioPipe {
+    /// 等 FFmpeg 连上管道后返回阻塞写的 [`File`]。`cancel` 置位时放弃等待。
+    pub fn connect(mut self, cancel: &AtomicBool) -> Option<File> {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            // SAFETY: `self.handle` is our named-pipe server handle; no overlapped I/O.
+            let connected = unsafe { ConnectNamedPipe(self.handle, None) };
+            if connected.is_ok() {
+                break;
+            }
+            // SAFETY: plain thread-local last-error read.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_PIPE_CONNECTED {
+                break;
+            }
+            if err == ERROR_PIPE_LISTENING || err == ERROR_NO_DATA {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            crate::perf::log_app(&format!(
+                "record: audio pipe connect failed: {}",
+                std::io::Error::from_raw_os_error(err.0 as i32)
+            ));
+            return None;
+        }
+        // 连接阶段用非阻塞模式轮询；写音频前切回阻塞，避免缓冲满时短写忙等。
+        let mode = PIPE_READMODE_BYTE | PIPE_WAIT;
+        // SAFETY: `self.handle` is our connected pipe handle; `mode` is a valid local
+        // out-parameter for the call.
+        if let Err(e) = unsafe { SetNamedPipeHandleState(self.handle, Some(&mode), None, None) } {
+            crate::perf::log_app(&format!("record: audio pipe set blocking failed: {e}"));
+            return None;
+        }
+        let handle = self.handle;
+        self.handle = INVALID_HANDLE_VALUE;
+        // SAFETY: the server handle is ours and not closed elsewhere; File owns it now.
+        Some(unsafe { File::from_raw_handle(handle.0 as _) })
+    }
+}
+
+static AUDIO_PIPE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 创建一次录制用的音频命名管道实例（唯一名字，服务端写端）。
+fn create_audio_pipe() -> Result<AudioPipe, String> {
+    let seq = AUDIO_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!(r"\\.\pipe\FastPinAudio-{}-{seq}", std::process::id());
+    let wide_name = wide(&name);
+    // SAFETY: `wide_name` is a NUL-terminated UTF-16 local alive for the call; the
+    // returned handle is owned by `AudioPipe` and closed on drop.
+    let handle = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(wide_name.as_ptr()),
+            PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT,
+            1,
+            AUDIO_PIPE_BYTES,
+            AUDIO_PIPE_BYTES,
+            0,
+            None,
+        )
+    };
+    if handle.is_invalid() {
+        return Err(format!(
+            "创建音频管道失败：{}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(AudioPipe { name, handle })
+}
+
 /// 最近一次进度。`updated` 用来判断 FFmpeg 是否卡住。
 #[derive(Debug, Clone, Copy)]
 pub struct LastProgress {
@@ -47,7 +152,7 @@ pub struct LastProgress {
 pub struct Recorder {
     process: HANDLE,
     stdin: Option<File>,
-    audio: Option<File>,
+    audio: Option<AudioPipe>,
     progress: Arc<Mutex<LastProgress>>,
 }
 
@@ -95,12 +200,12 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 启动一段录制。`build_args` 拿到音频句柄（不录音时为 `None`）返回参数表。
+/// 启动一段录制。`build_args` 拿到音频管道名（不录音时为 `None`）返回参数表。
 pub fn spawn(
     exe: &Path,
     with_audio: bool,
     log: &Path,
-    build_args: impl FnOnce(Option<u64>) -> Option<Vec<String>>,
+    build_args: impl FnOnce(Option<&str>) -> Option<Vec<String>>,
 ) -> Result<Recorder, String> {
     let stdin = pipe(0, true)?;
     let stdout = match pipe(0, false) {
@@ -112,7 +217,7 @@ pub fn spawn(
         }
     };
     let audio = if with_audio {
-        match pipe(AUDIO_PIPE_BYTES, true) {
+        match create_audio_pipe() {
             Ok(p) => Some(p),
             Err(e) => {
                 for h in [stdin.read, stdin.write, stdout.read, stdout.write] {
@@ -124,13 +229,9 @@ pub fn spawn(
     } else {
         None
     };
-    let cleanup_all = |audio: &Option<Pipe>| {
+    let cleanup_all = || {
         for h in [stdin.read, stdin.write, stdout.read, stdout.write] {
             close(h);
-        }
-        if let Some(a) = audio {
-            close(a.read);
-            close(a.write);
         }
     };
     if let Some(dir) = log.parent() {
@@ -143,7 +244,7 @@ pub fn spawn(
     {
         Ok(f) => f,
         Err(e) => {
-            cleanup_all(&audio);
+            cleanup_all();
             return Err(format!("无法写入日志 {}：{e}", log.display()));
         }
     };
@@ -152,9 +253,8 @@ pub fn spawn(
     unsafe {
         let _ = SetHandleInformation(err_handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT);
     }
-    let audio_child = audio.as_ref().map(|a| a.read);
-    let Some(args) = build_args(audio_child.map(|h| h.0 as usize as u64)) else {
-        cleanup_all(&audio);
+    let Some(args) = build_args(audio.as_ref().map(|a| a.name.as_str())) else {
+        cleanup_all();
         return Err("无法为当前录制目标生成命令行".into());
     };
     let exe_s = exe.to_string_lossy().into_owned();
@@ -167,10 +267,7 @@ pub fn spawn(
             chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
         );
     }
-    let mut inherit: Vec<HANDLE> = vec![stdin.read, stdout.write, err_handle];
-    if let Some(h) = audio_child {
-        inherit.push(h);
-    }
+    let inherit: Vec<HANDLE> = vec![stdin.read, stdout.write, err_handle];
 
     let result = create(
         &exe_s,
@@ -183,18 +280,12 @@ pub fn spawn(
     // 子进程那一端在父进程里关掉；日志文件句柄随 `log_file` 一起关。
     close(stdin.read);
     close(stdout.write);
-    if let Some(a) = &audio {
-        close(a.read);
-    }
     drop(log_file);
     let process = match result {
         Ok(p) => p,
         Err(e) => {
             close(stdin.write);
             close(stdout.read);
-            if let Some(a) = &audio {
-                close(a.write);
-            }
             return Err(e);
         }
     };
@@ -202,11 +293,10 @@ pub fn spawn(
 
     // SAFETY: each handle is our own end of a pipe created above, not shared with
     // anything else; File takes ownership and closes it on drop.
-    let (stdin_f, stdout_f, audio_f) = unsafe {
+    let (stdin_f, stdout_f) = unsafe {
         (
             File::from_raw_handle(stdin.write.0 as _),
             File::from_raw_handle(stdout.read.0 as _),
-            audio.map(|a| File::from_raw_handle(a.write.0 as _)),
         )
     };
     let progress = Arc::new(Mutex::new(LastProgress {
@@ -232,7 +322,7 @@ pub fn spawn(
     Ok(Recorder {
         process,
         stdin: Some(stdin_f),
-        audio: audio_f,
+        audio,
         progress,
     })
 }
@@ -301,8 +391,8 @@ fn create(
 }
 
 impl Recorder {
-    /// 音频写端；录音线程拿走后写入，丢掉即 EOF。
-    pub fn take_audio(&mut self) -> Option<File> {
+    /// 音频管道服务端；录音线程拿走后等 FFmpeg 连接再写入。
+    pub fn take_audio(&mut self) -> Option<AudioPipe> {
         self.audio.take()
     }
 

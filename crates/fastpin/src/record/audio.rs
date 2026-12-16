@@ -11,10 +11,9 @@
 //!
 //! 本模块不碰任何 D3D / gpui 对象。
 
-use std::fs::File;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -30,7 +29,7 @@ use windows::Win32::System::Com::{
 };
 
 use super::mixer::{self, Mixer};
-use super::process::AUDIO_PIPE_BYTES;
+use super::process::{AUDIO_PIPE_BYTES, AudioPipe};
 
 const SYS: usize = 0;
 const MIC: usize = 1;
@@ -43,6 +42,8 @@ const REOPEN_EVERY: Duration = Duration::from_secs(1);
 struct Segment {
     tx: SyncSender<Vec<u8>>,
     started: Arc<OnceLock<Instant>>,
+    cancel: Arc<AtomicBool>,
+    done: Receiver<()>,
 }
 
 struct Ctl {
@@ -81,37 +82,64 @@ impl AudioEngine {
         self.ctl.want[MIC].store(microphone, Ordering::Relaxed);
     }
 
-    /// 新的一段：把管道写端交给写线程。
-    pub fn begin_segment(&self, pipe: File) {
+    /// 新的一段：把命名管道写端交给写线程。
+    pub fn begin_segment(&self, pipe: AudioPipe) {
         let (tx, rx) = sync_channel::<Vec<u8>>(400);
         let started = Arc::new(OnceLock::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (done_tx, done) = sync_channel::<()>(1);
         let s = started.clone();
+        let c = cancel.clone();
         let spawned = std::thread::Builder::new()
             .name("rec-audio-pipe".into())
             .spawn(move || {
-                let mut pipe = pipe;
-                let prime = vec![0u8; AUDIO_PIPE_BYTES as usize * 2];
-                if pipe.write_all(&prime).is_err() {
-                    return;
-                }
-                let _ = s.set(Instant::now());
-                while let Ok(chunk) = rx.recv() {
-                    if pipe.write_all(&chunk).is_err() {
-                        break;
+                if let Some(mut pipe) = pipe.connect(&c) {
+                    let prime = vec![0u8; AUDIO_PIPE_BYTES as usize * 2];
+                    if pipe.write_all(&prime).is_ok() {
+                        let _ = s.set(Instant::now());
+                        while let Ok(chunk) = rx.recv() {
+                            if pipe.write_all(&chunk).is_err() {
+                                break;
+                            }
+                        }
                     }
+                    // 先丢掉 `pipe` 关闭写端，FFmpeg 才能读到 EOF；再通知 end_segment。
+                    drop(pipe);
                 }
-                // 丢掉 `pipe` 即关闭写端，FFmpeg 读到 EOF。
+                let _ = done_tx.try_send(());
             });
         if spawned.is_err() {
             crate::perf::log_app("record: audio pipe thread failed to start");
             return;
         }
-        *self.ctl.segment.lock().unwrap_or_else(|e| e.into_inner()) = Some(Segment { tx, started });
+        *self.ctl.segment.lock().unwrap_or_else(|e| e.into_inner()) = Some(Segment {
+            tx,
+            started,
+            cancel,
+            done,
+        });
     }
 
-    /// 结束本段：写线程写完积压后关闭管道。
+    /// 结束本段：写线程写完积压后关闭管道，最多等 300ms 让它真正关掉写端。
     pub fn end_segment(&self) {
-        *self.ctl.segment.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let seg = self
+            .ctl
+            .segment
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(Segment {
+            tx, cancel, done, ..
+        }) = seg
+        else {
+            return;
+        };
+        // 还没连上时让 connect 的轮询尽快放弃。
+        cancel.store(true, Ordering::Relaxed);
+        drop(tx);
+        // 等写端关闭（FFmpeg 读到 EOF 才会立刻处理停止/收尾）；写线程卡在
+        // WriteFile 时不能无限等，超时后照常继续。
+        let _ = done.recv_timeout(Duration::from_millis(300));
     }
 
     fn shutdown(&mut self) {

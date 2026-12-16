@@ -475,8 +475,8 @@ fn start_segment(
     let exe = ffmpeg::exe_path()?;
     let _ = std::fs::remove_file(segment);
     let out = segment.to_string_lossy().into_owned();
-    let mut rec = process::spawn(&exe, audio.is_some(), log, |handle| {
-        cmdline::record_args(plan, handle.map(cmdline::audio_input_args), &out)
+    let mut rec = process::spawn(&exe, audio.is_some(), log, |pipe| {
+        cmdline::record_args(plan, pipe.map(cmdline::audio_input_args), &out)
     })?;
     if let (Some(engine), Some(pipe)) = (audio, rec.take_audio()) {
         engine.begin_segment(pipe);
@@ -735,6 +735,9 @@ fn run_session(rx: &Receiver<Cmd>, source: Source, cfg: &crate::config::Record) 
                 }
             }
             Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                // 先切到「保存中」并停表，让控制条立刻响应停止；FFmpeg 收尾和拼接
+                // 都在这个阶段里完成，不再让界面停留在录制中继续走表。
+                set_phase(Phase::Finalizing);
                 if let Some(e) = &engine {
                     e.end_segment();
                 }

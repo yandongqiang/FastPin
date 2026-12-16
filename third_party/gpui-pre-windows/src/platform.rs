@@ -1397,6 +1397,16 @@ impl WindowsPlatformInner {
 
     #[inline]
     fn run_foreground_task(&self) -> Option<isize> {
+        // FastPin patch: a modal Win32 loop (MessageBoxW / TrackPopupMenu / the
+        // tray popup) can pump this wake message from inside a callback that is
+        // still holding an `App` borrow. Polling foreground tasks now would run
+        // entity updates through `AsyncApp` on a borrowed `RefCell` and panic
+        // (in release `panic = "abort"` exits the whole app). Retry shortly;
+        // `wake_posted` stays set meanwhile so no duplicate wake is queued.
+        if gpui::app_is_borrowed() {
+            self.dispatcher.repost_wake_later();
+            return Some(0);
+        }
         const MAIN_TASK_TIMEOUT: u128 = 10;
 
         let start = std::time::Instant::now();

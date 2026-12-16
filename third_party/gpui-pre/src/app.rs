@@ -87,6 +87,29 @@ pub struct AppCell {
     borrow_origin: Cell<Option<(&'static std::panic::Location<'static>, &'static str)>>,
 }
 
+thread_local! {
+    /// FastPin patch: number of live `AppRef`/`AppRefMut` guards on this thread.
+    /// The Windows platform checks this before polling foreground tasks: modal
+    /// Win32 loops (`MessageBoxW`, `TrackPopupMenu`, the tray popup loop) can
+    /// dispatch the posted wake message while an `App` borrow is still held by
+    /// the callback that opened them. Running an entity update through
+    /// `AsyncApp` there would double-borrow the `RefCell` and abort the app.
+    static APP_BORROW_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// FastPin patch: whether the current thread currently holds any `App` borrow.
+pub fn app_is_borrowed() -> bool {
+    APP_BORROW_DEPTH.with(|depth| depth.get() > 0)
+}
+
+fn app_borrow_acquired() {
+    APP_BORROW_DEPTH.with(|depth| depth.set(depth.get() + 1));
+}
+
+fn app_borrow_released() {
+    APP_BORROW_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+}
+
 struct AppBorrowError {
     attempted: &'static std::panic::Location<'static>,
     kind: &'static str,
@@ -147,6 +170,7 @@ impl AppCell {
             self.borrow_origin
                 .set(Some((std::panic::Location::caller(), "shared")));
         }
+        app_borrow_acquired();
         AppRef(borrow)
     }
 
@@ -176,6 +200,7 @@ impl AppCell {
         };
         self.borrow_origin
             .set(Some((std::panic::Location::caller(), "mutable")));
+        app_borrow_acquired();
         Ok(AppRefMut(borrow))
     }
 }
@@ -186,6 +211,7 @@ pub struct AppRef<'a>(Ref<'a, App>);
 
 impl Drop for AppRef<'_> {
     fn drop(&mut self) {
+        app_borrow_released();
         if option_env!("TRACK_THREAD_BORROWS").is_some() {
             let thread_id = std::thread::current().id();
             eprintln!("dropped borrow from {thread_id:?}");
@@ -199,6 +225,7 @@ pub struct AppRefMut<'a>(RefMut<'a, App>);
 
 impl Drop for AppRefMut<'_> {
     fn drop(&mut self) {
+        app_borrow_released();
         if option_env!("TRACK_THREAD_BORROWS").is_some() {
             let thread_id = std::thread::current().id();
             eprintln!("dropped {thread_id:?}");
@@ -3875,6 +3902,32 @@ mod test {
         assert_eq!(async_app.try_update(|_| 7), None);
         drop(outer);
         assert_eq!(async_app.try_update(|_| 7), Some(7));
+    }
+
+    // FastPin patch: the platform checks this flag before polling foreground
+    // tasks, so it must track both shared and mutable guards.
+    #[gpui::test]
+    fn app_borrow_flag_tracks_guards(cx: &mut TestAppContext) {
+        assert!(!crate::app_is_borrowed());
+        let app = cx.app.clone();
+        {
+            let shared = app.borrow();
+            assert!(crate::app_is_borrowed());
+            drop(shared);
+        }
+        assert!(!crate::app_is_borrowed());
+        {
+            let mutable = app.borrow_mut();
+            assert!(crate::app_is_borrowed());
+            drop(mutable);
+        }
+        assert!(!crate::app_is_borrowed());
+        {
+            let guard = app.try_borrow_mut().expect("free borrow");
+            assert!(crate::app_is_borrowed());
+            drop(guard);
+        }
+        assert!(!crate::app_is_borrowed());
     }
 
     #[gpui::test]

@@ -306,9 +306,14 @@ impl WindowsWindowInner {
 
     fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
         if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
-            let mut runnables = self.main_receiver.clone().try_iter();
-            while let Some(Ok(runnable)) = runnables.next() {
-                WindowsDispatcher::execute_runnable(runnable);
+            // FastPin patch: leave foreground tasks queued while an `App` borrow
+            // is held (e.g. a move loop started from inside an update); they run
+            // on the next wake once the borrow is released.
+            if !gpui::app_is_borrowed() {
+                let mut runnables = self.main_receiver.clone().try_iter();
+                while let Some(Ok(runnable)) = runnables.next() {
+                    WindowsDispatcher::execute_runnable(runnable);
+                }
             }
             self.handle_paint_msg(handle)
         } else {

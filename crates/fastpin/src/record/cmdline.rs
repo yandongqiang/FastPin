@@ -438,6 +438,10 @@ pub fn common_head() -> Vec<String> {
 }
 
 /// 音频输入：FastPin 写的 48k/2ch s16le，从继承来的管道句柄读。
+///
+/// FFmpeg 9.x 不再允许把 `-thread_queue_size` 用在输入前：它会以
+/// `Option thread_queue_size ... cannot be applied to input url handle:`
+/// 拒绝整条命令并退出（`handle:` 的队列由管道与写入节奏负责）。
 pub fn audio_input_args(handle: u64) -> Vec<String> {
     vec![
         "-f".into(),
@@ -446,8 +450,6 @@ pub fn audio_input_args(handle: u64) -> Vec<String> {
         AUDIO_RATE.to_string(),
         "-ac".into(),
         AUDIO_CHANNELS.to_string(),
-        "-thread_queue_size".into(),
-        "1024".into(),
         "-handle".into(),
         handle.to_string(),
         "-i".into(),
@@ -957,7 +959,7 @@ mod tests {
             "-hide_banner -nostats -loglevel warning -progress pipe:1 -stats_period 0.5 "
         ));
         assert!(j.contains(
-            "-f s16le -ar 48000 -ac 2 -thread_queue_size 1024 -handle 1234 -i handle: -filter_complex gfxcapture="
+            "-f s16le -ar 48000 -ac 2 -handle 1234 -i handle: -filter_complex gfxcapture="
         ));
         assert!(j.contains(
             "-map [v] -map 0:a -af aresample=async=1:first_pts=0 -c:a aac -b:a 160k -c:v h264_nvenc"

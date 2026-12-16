@@ -96,6 +96,28 @@ impl WindowsDispatcher {
         runnable.run();
         gpui::profiler::save_task_timing();
     }
+
+    /// FastPin patch: re-post the foreground-task wake message shortly. Used
+    /// when the wake message arrived inside a modal loop that currently holds
+    /// an `App` borrow: running tasks then would double-borrow the app.
+    pub(crate) fn repost_wake_later(&self) {
+        let raw_handle = self.platform_window_handle.as_raw().0 as isize;
+        let validation_number = self.validation_number;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(8));
+            // SAFETY: the handle belongs to the platform window; if it was
+            // already destroyed PostMessageW simply fails and is logged.
+            unsafe {
+                PostMessageW(
+                    Some(HWND(raw_handle as _)),
+                    WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
+                    WPARAM(validation_number),
+                    LPARAM(0),
+                )
+                .log_err();
+            }
+        });
+    }
 }
 
 impl PlatformDispatcher for WindowsDispatcher {

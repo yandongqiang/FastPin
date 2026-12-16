@@ -336,6 +336,8 @@ pub fn action_wparam(action: HotkeyAction) -> usize {
         HotkeyAction::Fullscreen => 3,
         HotkeyAction::Record => 4,
         HotkeyAction::TranslateSelection => 5,
+        HotkeyAction::PinClipboard => 6,
+        HotkeyAction::PinSelection => 7,
     }
 }
 
@@ -346,6 +348,8 @@ pub fn action_from_wparam(wp: usize) -> Option<HotkeyAction> {
         3 => Some(HotkeyAction::Fullscreen),
         4 => Some(HotkeyAction::Record),
         5 => Some(HotkeyAction::TranslateSelection),
+        6 => Some(HotkeyAction::PinClipboard),
+        7 => Some(HotkeyAction::PinSelection),
         _ => None,
     }
 }
@@ -373,6 +377,8 @@ pub fn register_fallback_hotkeys(hwnd: HWND, bindings: &HotkeyBindings) {
         let _ = UnregisterHotKey(Some(hwnd), 3);
         let _ = UnregisterHotKey(Some(hwnd), 4);
         let _ = UnregisterHotKey(Some(hwnd), 5);
+        let _ = UnregisterHotKey(Some(hwnd), 6);
+        let _ = UnregisterHotKey(Some(hwnd), 7);
     }
     record_register_result("区域截图", register_one(hwnd, 1, bindings.region));
     record_register_result("仅复制", register_one(hwnd, 2, bindings.copy_only));
@@ -382,6 +388,11 @@ pub fn register_fallback_hotkeys(hwnd: HWND, bindings: &HotkeyBindings) {
         "划词翻译",
         register_one(hwnd, 5, bindings.translate_selection),
     );
+    record_register_result(
+        "贴图剪贴板内容",
+        register_one(hwnd, 6, bindings.pin_clipboard),
+    );
+    record_register_result("万能贴图", register_one(hwnd, 7, bindings.pin_selection));
 }
 
 fn register_one(hwnd: HWND, id: i32, hotkey: Hotkey) -> windows::core::Result<()> {
@@ -438,6 +449,8 @@ fn unregister_fallback_bindings(hwnd: HWND) {
         let _ = UnregisterHotKey(Some(hwnd), 3);
         let _ = UnregisterHotKey(Some(hwnd), 4);
         let _ = UnregisterHotKey(Some(hwnd), 5);
+        let _ = UnregisterHotKey(Some(hwnd), 6);
+        let _ = UnregisterHotKey(Some(hwnd), 7);
     }
 }
 

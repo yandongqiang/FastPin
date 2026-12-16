@@ -25,11 +25,14 @@ use std::time::Duration;
 
 use gpui::{
     App, AsyncApp, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementInputHandler,
-    EntityInputHandler, FocusHandle, Focusable, ImageSource, KeyBinding, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point as GpuiPoint, Render, RenderImage,
-    ScrollDelta, ScrollEvent, UTF16Selection, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowOptions, actions, canvas, div, img, prelude::*, px, size,
+    Entity, EntityInputHandler, FocusHandle, Focusable, ImageSource, KeyBinding, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point as GpuiPoint, Render,
+    RenderImage, ScrollDelta, ScrollEvent, UTF16Selection, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowHandle, WindowOptions, actions, canvas, div, img, prelude::*, px, rgb,
+    size,
 };
+use gpui_component::input::{Textarea, TextareaState};
+use gpui_component::{Sizable, Size};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -365,30 +368,139 @@ fn flatten_premultiplied_on_white(px: &mut [u8]) {
 /// 文本贴图所用墨色：白底深色字。之前误用了 `0xFFFFFFFF`，与白底合成后
 /// 整张图都是纯白（文本/文件贴图看起来像空贴图）。
 const TEXT_PIN_COLOR: u32 = 0xFF1F1F1F;
+/// 文本贴图字号（image px）与自动换行宽度范围：短文本贴合内容，长文本在
+/// 420px 内换行，语义接近一张便签而不是一条无限拉长的横条。
+const TEXT_PIN_FONT_SIZE: f64 = 18.0;
+const TEXT_PIN_MAX_WIDTH: f32 = 420.0;
+const TEXT_PIN_MIN_WIDTH: f32 = 160.0;
+const TEXT_PIN_PAD: u32 = 16;
+
+/// 贴图窗口里除了图片以外的内容形态。文本贴图用只读 `Textarea` 承载正文，
+/// 用户能直接阅读、拖选和复制；底层的栅格图仍用于复制 / 保存 / 拼接。
+enum PinContent {
+    Image,
+    Text {
+        textarea: Entity<TextareaState>,
+        line_height: f32,
+    },
+}
+
+struct TextPinInit {
+    text: String,
+    line_height: f32,
+}
 
 fn create_text_pin(cx: &mut App, text: &str) -> crate::error::Result<()> {
-    let (mut px, w, h) = crate::overlay::text_raster::rasterize(text, 18.0, TEXT_PIN_COLOR)
-        .map_err(|e| crate::error::Error::new(format!("文本贴图生成失败：{e}")))?;
+    if text.trim().is_empty() {
+        return Err(crate::error::Error::new("没有可贴图的文字"));
+    }
+    let font = crate::overlay::bubble::Font {
+        size: TEXT_PIN_FONT_SIZE,
+        bold: false,
+    };
+    let intrinsic = crate::overlay::text_raster::measure(text, font, None);
+    let content_width =
+        (intrinsic.width.ceil() as u32).clamp(TEXT_PIN_MIN_WIDTH as u32, TEXT_PIN_MAX_WIDTH as u32);
+    let laid = crate::overlay::text_raster::measure(text, font, Some(f64::from(content_width)));
+    let line_height = if laid.line_height > 0.0 {
+        laid.line_height as f32
+    } else {
+        TEXT_PIN_FONT_SIZE as f32 * 1.33
+    };
+    let (mut px, rw, rh) = crate::overlay::text_raster::rasterize_wrapped(
+        text,
+        TEXT_PIN_FONT_SIZE,
+        false,
+        TEXT_PIN_COLOR,
+        content_width as f32,
+    )
+    .map_err(|e| crate::error::Error::new(format!("文本贴图生成失败：{e}")))?;
     flatten_premultiplied_on_white(&mut px);
+    // 栅格实际宽度偶尔因 DirectWrite 取整略超排版宽度，窗口取两者较大值，
+    // 保证正文不会被裁掉。
+    let inner_w = content_width.max(rw);
+    let inner_h = rh;
+    let pad = TEXT_PIN_PAD;
+    let total_w = inner_w
+        .checked_add(pad * 2)
+        .ok_or_else(|| crate::error::Error::new("文本贴图尺寸溢出"))?;
+    let total_h = inner_h
+        .checked_add(pad * 2)
+        .ok_or_else(|| crate::error::Error::new("文本贴图尺寸溢出"))?;
+    let len = (total_w as usize)
+        .checked_mul(total_h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| crate::error::Error::new("文本贴图尺寸溢出"))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| crate::error::Error::new("文本贴图内存不足"))?;
+    out.resize(len, 255u8);
+    for row in 0..inner_h {
+        let src_start = (row as usize) * (rw as usize) * 4;
+        let src_end = src_start + (rw as usize) * 4;
+        let dst_start = (((row + pad) * total_w + pad) as usize) * 4;
+        if src_end <= px.len() && dst_start + (rw as usize) * 4 <= out.len() {
+            out[dst_start..dst_start + (rw as usize) * 4].copy_from_slice(&px[src_start..src_end]);
+        }
+    }
     let (x, y) = cursor_pos();
-    show_pin(cx, px, w, h, w * 4, x, y)
+    show_pin_inner(
+        cx,
+        out,
+        total_w,
+        total_h,
+        total_w * 4,
+        x,
+        y,
+        Some(TextPinInit {
+            text: text.to_string(),
+            line_height,
+        }),
+    )
 }
 
 /// 万能贴图入口：按剪贴板内容创建文件/图片/文本贴图，各自受「万能贴图类型」
 /// 设置控制。优先级为文件 > 图片 > 文本，与 C# 的通用粘贴行为一致。
+///
+/// 剪贴板里的文件若全部是可解码图片，直接按图片打开（资源管理器里「复制」
+/// 单张图片得到的是 `CF_HDROP`，旧实现把它当文本贴成一行路径）；其它文件 /
+/// 文件夹渲染成信息卡片。图片文件解码失败时退回信息卡片，不会让操作失败。
 pub fn create_universal_pin(cx: &mut App) -> crate::error::Result<()> {
     let mut rejected = None;
     // 剪贴板可能同时提供多种格式；被禁用的类型不应挡住已启用的类型。
     if let Some(files) = crate::codec::clipboard_files() {
-        if universal_file_enabled() {
-            let text = files
-                .iter()
-                .map(|path| path.display().to_string())
-                .collect::<Vec<_>>()
-                .join("\n");
-            return create_text_pin(cx, &text);
+        if files.iter().all(|p| crate::pin_card::is_image_path(p)) {
+            if universal_image_enabled() {
+                let (x, y) = cursor_pos();
+                let mut created = 0usize;
+                for (i, path) in files.iter().enumerate() {
+                    if let Some((px, w, h)) = crate::codec::decode_bgra(path) {
+                        let offset = (i as i32) * 24;
+                        show_pin(
+                            cx,
+                            px,
+                            w,
+                            h,
+                            w * 4,
+                            x.saturating_add(offset),
+                            y.saturating_add(offset),
+                        )?;
+                        created += 1;
+                    }
+                }
+                if created > 0 {
+                    return Ok(());
+                }
+            } else {
+                rejected = rejected.or(Some("图片贴图已在设置中关闭"));
+            }
         }
-        rejected = Some("文件贴图已在设置中关闭");
+        if universal_file_enabled() {
+            let (px, w, h) = crate::pin_card::render_file_card(&files)?;
+            let (x, y) = cursor_pos();
+            return show_pin(cx, px, w, h, w * 4, x, y);
+        }
+        rejected = rejected.or(Some("文件贴图已在设置中关闭"));
     }
     if let Some((px, w, h, stride)) = crate::codec::clipboard_bgra() {
         if universal_image_enabled() {
@@ -684,6 +796,20 @@ pub fn show_pin(
     screen_x: i32,
     screen_y: i32,
 ) -> crate::error::Result<()> {
+    show_pin_inner(cx, pixels, w, h, stride, screen_x, screen_y, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_pin_inner(
+    cx: &mut App,
+    pixels: Vec<u8>,
+    w: u32,
+    h: u32,
+    stride: u32,
+    screen_x: i32,
+    screen_y: i32,
+    text_pin: Option<TextPinInit>,
+) -> crate::error::Result<()> {
     let pin_cfg = crate::config::get().pin;
     let buf = repack_opaque(&pixels, w, h, stride);
     // Only clone the crop when an automatic export needs a background copy.
@@ -728,7 +854,23 @@ pub fn show_pin(
             window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         },
-        |_window, cx| cx.new(|cx| PinView::new(cx, id, image, permit, w, h)),
+        |window, cx| {
+            let content = match text_pin {
+                None => PinContent::Image,
+                Some(init) => {
+                    let state = cx.new(|cx| {
+                        let mut state = TextareaState::new(window, cx);
+                        state.set_value(init.text.clone(), window, cx);
+                        state
+                    });
+                    PinContent::Text {
+                        textarea: state,
+                        line_height: init.line_height,
+                    }
+                }
+            };
+            cx.new(|cx| PinView::new(cx, id, image, permit, w, h, content))
+        },
     ) {
         Ok(handle) => handle,
         Err(e) => {
@@ -1234,6 +1376,8 @@ struct Pending {
 pub struct PinView {
     id: u64,
     image: Arc<RenderImage>,
+    /// 文本贴图用原生可选中文本显示；图片贴图为 `Image`。
+    content: PinContent,
     /// Process-wide ledger reservation for this pin's pixel buffer.
     /// `replace_pixels` resizes it in place, so the old and new buffers are
     /// never counted twice; `None` only for a pin built without a reservation.
@@ -1277,10 +1421,12 @@ impl PinView {
         permit: crate::image_budget::MemoryPermit,
         w: u32,
         h: u32,
+        content: PinContent,
     ) -> Self {
         Self {
             id,
             image,
+            content,
             permit: Some(permit),
             pixel_size: (w.max(1), h.max(1)),
             zoom: 1.0,
@@ -1531,6 +1677,9 @@ impl PinView {
             self.permit = Some(permit);
         }
         self.image = image;
+        // 标注写回后底图已经包含新笔迹：文本贴图若继续显示原生文字会把
+        // 标注盖掉，因此写回后统一按图片显示。
+        self.content = PinContent::Image;
         self.pixel_size = (w.max(1), h.max(1));
         self.zoom = zoom;
         self.magnifier = None;
@@ -2537,6 +2686,58 @@ impl PinView {
             Side::Top => (along_x, h - 28.0),
         })
     }
+
+    /// 窗口主体：图片贴图直接显示像素图；文本贴图用只读 Textarea 显示，
+    /// 支持拖选与 Ctrl+C 复制选中文字。字号 / 内边距按 `zoom / scale` 换算，
+    /// 让不同 DPI 与缩放下都跟底图保持同样的物理尺寸。
+    fn content_element(&self, w: f32, h: f32, scale: f32) -> gpui::AnyElement {
+        match &self.content {
+            PinContent::Image => img(ImageSource::Render(self.image.clone()))
+                .w(px(w))
+                .h(px(h))
+                .into_any_element(),
+            PinContent::Text {
+                textarea,
+                line_height,
+            } => {
+                let view_scale = self.zoom / scale.max(0.01);
+                // Textarea XSmall 自带 4px 逻辑水平内边距、0 垂直内边距；
+                // 多行编辑器还会把右侧 10px 留作光标滚动余量并从换行宽度里
+                // 扣掉。这里提前让出这 5px/侧，换行宽度才与栅格底图一致。
+                let pad_x = (TEXT_PIN_PAD as f32 * view_scale - 9.0).max(0.0);
+                let pad_y = TEXT_PIN_PAD as f32 * view_scale;
+                div()
+                    .size_full()
+                    .bg(rgb(0xffffff))
+                    .text_color(rgb(0x1f1f1f))
+                    .px(px(pad_x))
+                    .py(px(pad_y))
+                    .child(
+                        div()
+                            .size_full()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                // 文本区负责拖选文字；不要把按下冒泡到贴图根节点
+                                // 触发整窗拖动 / 双击关闭。
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                Textarea::new(textarea)
+                                    .readonly(true)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .with_size(Size::XSmall)
+                                    .w_full()
+                                    .h_full()
+                                    .font_family("Microsoft YaHei UI")
+                                    .text_size(px(TEXT_PIN_FONT_SIZE as f32 * view_scale))
+                                    .line_height(px(line_height * view_scale))
+                                    .text_color(rgb(0x1f1f1f)),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
 }
 
 /// Repaints other pins whose chrome depends on group membership.
@@ -2791,11 +2992,7 @@ impl Render for PinView {
             .on_action(cx.listener(Self::annotate))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
-            .child(
-                img(ImageSource::Render(self.image.clone()))
-                    .w(px(w))
-                    .h(px(h)),
-            )
+            .child(self.content_element(w, h, scale))
             // Pinned at (0,0): an inset-auto abspos box sits at its static
             // flow slot, which here is below the in-flow image (y = h). The
             // canvas paints in window coordinates and never noticed, but the

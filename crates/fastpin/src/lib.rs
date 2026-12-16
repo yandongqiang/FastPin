@@ -47,6 +47,7 @@ pub(crate) mod orb_stitcher;
 pub(crate) mod overlay;
 pub(crate) mod perf;
 pub(crate) mod pin;
+pub(crate) mod pin_card;
 pub(crate) mod pin_edit;
 pub(crate) mod pin_snap;
 pub(crate) mod platform;

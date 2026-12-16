@@ -9,6 +9,7 @@ pub const VK_A: u16 = 0x41;
 pub const VK_W: u16 = 0x57;
 pub const VK_R: u16 = 0x52;
 pub const VK_T: u16 = 0x54;
+pub const VK_P: u16 = 0x50;
 
 /// fallback 模式下 RegisterHotKey 被其它程序占用而失败的记录。hook 在每次
 /// （重）注册前清零、失败时填入；设置页录制完成后取走并显示明确错误。
@@ -88,6 +89,10 @@ pub enum HotkeyAction {
     Record,
     /// 划词翻译：复制当前选中文字并翻译。
     TranslateSelection,
+    /// 贴图剪贴板内容：把剪贴板里的图片 / 文本直接贴图。
+    PinClipboard,
+    /// 贴图选中内容（万能贴图）：模拟复制其它应用里选中的内容后贴图。
+    PinSelection,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,11 +141,14 @@ pub struct HotkeyBindings {
     pub fullscreen: Hotkey,
     pub record: Hotkey,
     pub translate_selection: Hotkey,
+    pub pin_clipboard: Hotkey,
+    pub pin_selection: Hotkey,
 }
 
 impl HotkeyBindings {
     /// Defaults: Ctrl+Alt+A (region), Ctrl+Alt+W (copy only), PrtSc (fullscreen),
-    /// Ctrl+Alt+R (record), Ctrl+Alt+T (selection translate).
+    /// Ctrl+Alt+R (record), Ctrl+Alt+T (selection translate), Ctrl+Alt+P
+    /// (pin clipboard), Ctrl+Alt+Shift+P (pin selection).
     pub fn poc_defaults() -> Self {
         Self {
             region: Hotkey::new(true, true, false, false, VK_A),
@@ -148,6 +156,8 @@ impl HotkeyBindings {
             fullscreen: Hotkey::new(false, false, false, false, VK_SNAPSHOT),
             record: Hotkey::new(true, true, false, false, VK_R),
             translate_selection: Hotkey::new(true, true, false, false, VK_T),
+            pin_clipboard: Hotkey::new(true, true, false, false, VK_P),
+            pin_selection: Hotkey::new(true, true, true, false, VK_P),
         }
     }
 
@@ -168,6 +178,8 @@ impl HotkeyBindings {
             record: parse(&stored.record).unwrap_or(d.record),
             translate_selection: parse(&stored.translate_selection)
                 .unwrap_or(d.translate_selection),
+            pin_clipboard: parse(&stored.pin_clipboard).unwrap_or(d.pin_clipboard),
+            pin_selection: parse(&stored.pin_selection).unwrap_or(d.pin_selection),
         };
         let mut used: Vec<Hotkey> = Vec::new();
         for (action, default) in [
@@ -176,6 +188,8 @@ impl HotkeyBindings {
             (HotkeyAction::Fullscreen, d.fullscreen),
             (HotkeyAction::Record, d.record),
             (HotkeyAction::TranslateSelection, d.translate_selection),
+            (HotkeyAction::PinClipboard, d.pin_clipboard),
+            (HotkeyAction::PinSelection, d.pin_selection),
         ] {
             let current = bindings.binding_for(action);
             if used.contains(&current) {
@@ -202,6 +216,8 @@ impl HotkeyBindings {
             HotkeyAction::Fullscreen => self.fullscreen = hotkey,
             HotkeyAction::Record => self.record = hotkey,
             HotkeyAction::TranslateSelection => self.translate_selection = hotkey,
+            HotkeyAction::PinClipboard => self.pin_clipboard = hotkey,
+            HotkeyAction::PinSelection => self.pin_selection = hotkey,
         }
     }
 
@@ -212,6 +228,8 @@ impl HotkeyBindings {
             HotkeyAction::Fullscreen => self.fullscreen,
             HotkeyAction::Record => self.record,
             HotkeyAction::TranslateSelection => self.translate_selection,
+            HotkeyAction::PinClipboard => self.pin_clipboard,
+            HotkeyAction::PinSelection => self.pin_selection,
         }
     }
 
@@ -230,6 +248,12 @@ impl HotkeyBindings {
         }
         if self.translate_selection.matches(ev) {
             return Some(HotkeyAction::TranslateSelection);
+        }
+        if self.pin_clipboard.matches(ev) {
+            return Some(HotkeyAction::PinClipboard);
+        }
+        if self.pin_selection.matches(ev) {
+            return Some(HotkeyAction::PinSelection);
         }
         None
     }
@@ -644,6 +668,8 @@ mod tests {
             fullscreen: HotkeyBindings::poc_defaults().fullscreen,
             record: HotkeyBindings::poc_defaults().record,
             translate_selection: HotkeyBindings::poc_defaults().translate_selection,
+            pin_clipboard: HotkeyBindings::poc_defaults().pin_clipboard,
+            pin_selection: HotkeyBindings::poc_defaults().pin_selection,
         };
         for key_up in [false, true] {
             let d = decide(&b, ev(VK_A, false, false, false, false, key_up));
@@ -679,6 +705,8 @@ mod tests {
             fullscreen: Hotkey::new(true, false, false, false, VK_SNAPSHOT),
             record: HotkeyBindings::poc_defaults().record,
             translate_selection: HotkeyBindings::poc_defaults().translate_selection,
+            pin_clipboard: HotkeyBindings::poc_defaults().pin_clipboard,
+            pin_selection: HotkeyBindings::poc_defaults().pin_selection,
         };
         // 用户先松 Ctrl 再松 PrtSc：现场读到 0，但 keydown 锁存了 Ctrl。
         let latched = modifier_mask(true, false, false, false);
@@ -690,6 +718,39 @@ mod tests {
         let d_live = decide(&b, key_event_from_mask(VK_SNAPSHOT, live, true));
         assert_eq!(d_live.action, None);
         assert!(!d_live.swallow);
+    }
+
+    #[test]
+    fn pin_hotkeys_have_distinct_defaults_and_match() {
+        let defaults = HotkeyBindings::poc_defaults();
+        assert_eq!(
+            defaults.pin_clipboard,
+            Hotkey::new(true, true, false, false, VK_P)
+        );
+        assert_eq!(
+            defaults.pin_selection,
+            Hotkey::new(true, true, true, false, VK_P)
+        );
+        assert_ne!(defaults.pin_clipboard, defaults.pin_selection);
+        let clip = ev(VK_P, true, true, false, false, false);
+        assert_eq!(
+            defaults.action_for_combo(clip),
+            Some(HotkeyAction::PinClipboard)
+        );
+        let ev_selection = key_event_from_mask(VK_P, modifier_mask(true, true, true, false), false);
+        assert_eq!(
+            defaults.action_for_combo(ev_selection),
+            Some(HotkeyAction::PinSelection)
+        );
+        let stored = crate::config::Hotkeys {
+            pin_clipboard: "Ctrl+Alt+P".into(),
+            pin_selection: "Ctrl+Alt+Shift+P".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            HotkeyBindings::from_settings(&stored).action_for_combo(ev_selection),
+            Some(HotkeyAction::PinSelection)
+        );
     }
 
     #[test]

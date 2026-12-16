@@ -17,6 +17,7 @@ use gpui::{
 };
 use gpui_component::input::{Textarea, TextareaState};
 use windows::Win32::Foundation::POINT;
+use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
     VK_SHIFT, keybd_event,
@@ -44,9 +45,23 @@ thread_local! {
 /// 剪贴板里原有的内容会被覆盖成选中的文字——这和主流划词翻译工具一致，
 /// 也让用户可以直接 Ctrl+V 原文。
 pub fn copy_selection() -> Result<Option<String>> {
+    if !copy_selection_to_clipboard()? {
+        return Ok(None);
+    }
+    crate::codec::get_clipboard_text()
+}
+
+/// 只模拟一次 Ctrl+C，等目标应用把「选中的内容」写进剪贴板。
+/// 返回 `Ok(true)` 表示剪贴板确实被更新（可能包含文本、图片、富文本或
+/// `CF_HDROP` 文件列表）；`Ok(false)` 表示按了 Ctrl+C 但没有任何内容写入，
+/// 调用方可据此区分「没有选中内容」与「剪贴板里恰好是旧内容」。
+pub fn copy_selection_to_clipboard() -> Result<bool> {
     // 等用户松开热键的修饰键，避免注入的 Ctrl+C 变成 Ctrl+Alt+C（浏览器里
     // 那可能是完全不同的命令）。最多等 400 ms，之后照常取词。
     wait_for_modifier_release();
+    // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns the
+    // session-local clipboard change counter.
+    let before = unsafe { GetClipboardSequenceNumber() };
     // SAFETY: FFI only; `keybd_event` takes plain virtual-key codes and no pointers.
     unsafe {
         keybd_event(VK_CONTROL.0 as u8, 0, KEYBD_EVENT_FLAGS::default(), 0);
@@ -57,9 +72,11 @@ pub fn copy_selection() -> Result<Option<String>> {
         std::thread::sleep(Duration::from_millis(25));
         keybd_event(VK_CONTROL.0 as u8, 0, KEYEVENTF_KEYUP, 0);
     }
-    // 给目标程序一点时间处理 Ctrl+C；有的应用（浏览器、远程桌面）会慢一拍。
-    std::thread::sleep(Duration::from_millis(120));
-    crate::codec::get_clipboard_text()
+    // 给目标程序一点时间处理 Ctrl+C；有的应用（浏览器、远程桌面、资源管理器
+    // 复制文件）会慢一拍，多等一点再判断剪贴板序号。
+    std::thread::sleep(Duration::from_millis(160));
+    // SAFETY: same no-argument counter as above.
+    Ok(unsafe { GetClipboardSequenceNumber() } != before)
 }
 
 fn wait_for_modifier_release() {

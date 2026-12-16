@@ -1202,6 +1202,38 @@ fn dispatch_action(action: HotkeyAction) -> Result<()> {
         }
         return Ok(());
     }
+    // 两种贴图：直接贴剪贴板 / 先复制其它应用里的选中内容再贴。
+    // 模拟 Ctrl+C 需要等目标程序回写剪贴板，必须在进入 GPUI App 借用前完成。
+    if matches!(
+        action,
+        HotkeyAction::PinClipboard | HotkeyAction::PinSelection
+    ) {
+        if action == HotkeyAction::PinSelection {
+            match crate::selection_translate::copy_selection_to_clipboard() {
+                Ok(true) => {}
+                Ok(false) => {
+                    report_error("没有读到选中的内容。请先选中文本、图片或文件，或复制后再贴图。");
+                    return Ok(());
+                }
+                Err(e) => {
+                    report_error(&format!("读取选中内容失败：{e}"));
+                    return Ok(());
+                }
+            }
+        }
+        match with_gpui_app(crate::pin::create_universal_pin) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                crate::perf::log_app(&format!("universal pin failed: {e}"));
+                report_error(&format!("贴图失败：{e}"));
+            }
+            None => {
+                crate::perf::log_app("universal pin skipped: GPUI App busy");
+                report_error("贴图失败：程序正忙，请稍后再试。");
+            }
+        }
+        return Ok(());
+    }
     if action == HotkeyAction::Record {
         // 录制中再按一次就是停止（准备 / 倒计时中是取消）。
         if crate::record::active() {
@@ -1291,7 +1323,9 @@ fn take_shot(action: HotkeyAction) -> Result<ShotFlow> {
             Ok(ShotFlow::Finished)
         }
         // dispatch_action 已提前拦下并直接返回，不会走到截图流程。
-        HotkeyAction::TranslateSelection => unreachable!("selection translate is not a capture"),
+        HotkeyAction::TranslateSelection
+        | HotkeyAction::PinClipboard
+        | HotkeyAction::PinSelection => unreachable!("non-capture hotkey reached capture flow"),
     }
 }
 

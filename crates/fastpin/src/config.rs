@@ -117,6 +117,10 @@ pub struct Hotkeys {
     pub record: String,
     /// 划词翻译：把当前选中的文字翻译后在浮窗中显示。
     pub translate_selection: String,
+    /// 贴图剪贴板内容：直接把剪贴板里的图片 / 文本 / 文件创建为贴图。
+    pub pin_clipboard: String,
+    /// 贴图选中内容（万能贴图）：复制其它应用里选中的文本 / 图片 / 文件后贴图。
+    pub pin_selection: String,
 }
 
 impl Default for Hotkeys {
@@ -127,6 +131,8 @@ impl Default for Hotkeys {
             fullscreen: "PrtSc".into(),
             record: "Ctrl+Alt+R".into(),
             translate_selection: "Ctrl+Alt+T".into(),
+            pin_clipboard: "Ctrl+Alt+P".into(),
+            pin_selection: "Ctrl+Alt+Shift+P".into(),
         }
     }
 }
@@ -2655,6 +2661,8 @@ fn recover_hotkeys(input: Option<&serde_json::Value>) -> Hotkeys {
         "fullscreen" => fullscreen,
         "record" => record,
         "translateSelection" => translate_selection,
+        "pinClipboard" => pin_clipboard,
+        "pinSelection" => pin_selection,
     );
     out
 }

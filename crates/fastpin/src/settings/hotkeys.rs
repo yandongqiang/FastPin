@@ -39,7 +39,7 @@ impl HotkeyState {
     }
 }
 
-const HOTKEY_ROWS: [(HotkeyAction, &str, &str, &str); 5] = [
+const HOTKEY_ROWS: [(HotkeyAction, &str, &str, &str); 7] = [
     (
         HotkeyAction::Region,
         "hk-region",
@@ -69,6 +69,18 @@ const HOTKEY_ROWS: [(HotkeyAction, &str, &str, &str); 5] = [
         "hk-translate-selection",
         "划词翻译",
         "复制选中的文字并翻译，结果显示在浮窗里；原文会留在剪贴板。",
+    ),
+    (
+        HotkeyAction::PinClipboard,
+        "hk-pin-clipboard",
+        "贴图剪贴板内容",
+        "直接把剪贴板里的图片、文本或文件创建为始终可见的贴图小窗。",
+    ),
+    (
+        HotkeyAction::PinSelection,
+        "hk-pin-selection",
+        "万能贴图（选中内容）",
+        "复制其它应用中选中的文本、图片或文件，再创建为贴图；文本可阅读选择，文件显示信息卡片。",
     ),
 ];
 
@@ -105,6 +117,8 @@ impl SettingsView {
             HotkeyAction::Fullscreen => &self.settings.hotkeys.fullscreen,
             HotkeyAction::Record => &self.settings.hotkeys.record,
             HotkeyAction::TranslateSelection => &self.settings.hotkeys.translate_selection,
+            HotkeyAction::PinClipboard => &self.settings.hotkeys.pin_clipboard,
+            HotkeyAction::PinSelection => &self.settings.hotkeys.pin_selection,
         };
         match hotkey::parse(stored) {
             Some(h) => hotkey::format(h).into(),
@@ -189,6 +203,8 @@ impl SettingsView {
             HotkeyAction::Fullscreen,
             HotkeyAction::Record,
             HotkeyAction::TranslateSelection,
+            HotkeyAction::PinClipboard,
+            HotkeyAction::PinSelection,
         ]
         .into_iter()
         .find(|other| *other != action && bindings.binding_for(*other) == pressed);
@@ -212,6 +228,8 @@ impl SettingsView {
             HotkeyAction::TranslateSelection => {
                 self.settings.hotkeys.translate_selection = text.clone()
             }
+            HotkeyAction::PinClipboard => self.settings.hotkeys.pin_clipboard = text.clone(),
+            HotkeyAction::PinSelection => self.settings.hotkeys.pin_selection = text.clone(),
         }
         let saved = self.persist(cx);
         // 保存失败时 persist 已写入「设置保存失败」，磁盘上仍是旧绑定；此时若

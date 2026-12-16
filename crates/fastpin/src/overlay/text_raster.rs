@@ -319,6 +319,28 @@ pub fn rasterize_weighted(
     bold: bool,
     argb: u32,
 ) -> Result<(Vec<u8>, u32, u32)> {
+    rasterize_with_wrap(text, font_size, bold, argb, None)
+}
+
+/// 文本贴图专用：按 `wrap` 像素宽度自动换行后栅格化。`None` 保持原来的
+/// 单行（直到 16384px 上限）行为，截图标注里的文字不受影响。
+pub fn rasterize_wrapped(
+    text: &str,
+    font_size: f64,
+    bold: bool,
+    argb: u32,
+    wrap: f32,
+) -> Result<(Vec<u8>, u32, u32)> {
+    rasterize_with_wrap(text, font_size, bold, argb, Some(wrap))
+}
+
+fn rasterize_with_wrap(
+    text: &str,
+    font_size: f64,
+    bold: bool,
+    argb: u32,
+    wrap: Option<f32>,
+) -> Result<(Vec<u8>, u32, u32)> {
     let _apartment = Apartment::join();
     let dwrite = dwrite_factory()?;
     let format = text_format(&dwrite, font_size as f32, bold)?;
@@ -340,7 +362,11 @@ pub fn rasterize_weighted(
         // 换行宽度同样封顶到纹理上限；原先的 32768 px 会让单行宽过纹理，
         // 多出来的部分在栅格化时只能被裁掉。
         let max_extent = MAX_TEXT_WIDTH as f32;
-        let layout = dwrite.CreateTextLayout(text_w, &format, max_extent, max_extent)?;
+        let layout_width = wrap
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .map(|w| w.min(max_extent))
+            .unwrap_or(max_extent);
+        let layout = dwrite.CreateTextLayout(text_w, &format, layout_width, max_extent)?;
         let mut metrics = DWRITE_TEXT_METRICS::default();
         layout.GetMetrics(&mut metrics)?;
         // 预算检查必须在 WIC CreateBitmap 之前：那个调用才真正按 w*h*4 分配。
@@ -473,6 +499,24 @@ mod tests {
         let (_, rw, _) = rasterize_weighted(text, 24.0, false, 0xFFFF_FFFF).unwrap();
         let (_, bw, _) = rasterize_weighted(text, 24.0, true, 0xFFFF_FFFF).unwrap();
         assert!(bw > rw);
+    }
+
+    #[test]
+    fn wrapped_raster_is_no_wider_than_the_wrap_box_and_taller_than_one_line() {
+        let text = "FastPin 文本贴图需要按宽度自动换行，不能一直排成一条长线。";
+        let (_, single_w, single_h) =
+            rasterize_wrapped(text, 18.0, false, 0xFF1F1F1F, 10_000.0).expect("wide raster");
+        assert!(single_w > 300, "the one-line form is wide: {single_w}");
+        let (_, wrapped_w, wrapped_h) =
+            rasterize_wrapped(text, 18.0, false, 0xFF1F1F1F, 180.0).expect("wrapped raster");
+        assert!(
+            wrapped_w <= 180,
+            "wrapped text must stay inside its box: {wrapped_w}"
+        );
+        assert!(
+            wrapped_h > single_h * 2,
+            "wrapped text should span multiple lines: {wrapped_h} vs {single_h}"
+        );
     }
 
     #[test]

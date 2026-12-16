@@ -1,4 +1,5 @@
-//! 屏幕录制（P1）：区域 / 窗口 / 全屏，单显示器，MP4（H.264 + AAC）。
+//! 屏幕录制（P1）：区域 / 窗口 / 全屏，单显示器，导出 MP4（H.264 + AAC）、
+//! GIF 或动画 WebP。
 //!
 //! 架构（详见 `FastPin-录屏功能-方案.md`）：
 //!
@@ -31,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use gpui::App;
 
+use crate::config::RecordFormat;
 use clock::Clock;
 use cmdline::{Encoder, Grabber, PxRect, Quality, Source, VideoPlan};
 
@@ -94,6 +96,8 @@ pub struct Snapshot {
     pub encoder: Option<Encoder>,
     pub warning: Option<String>,
     pub area: PxRect,
+    /// 本次会话开始时的导出格式（停止后同步 / 转码用）。
+    pub format: RecordFormat,
 }
 
 enum Cmd {
@@ -345,6 +349,7 @@ pub fn start(cx: &mut App, target: Target) {
             encoder: None,
             warning: None,
             area,
+            format: cfg.format_choice(),
         },
         clock: Clock::default(),
         tx,
@@ -666,15 +671,24 @@ fn run_session(rx: &Receiver<Cmd>, source: Source, cfg: &crate::config::Record) 
 
     let finish = |segs: &segments::Segments, ended_early: Option<String>| -> Phase {
         set_phase(Phase::Finalizing);
+        let format = cfg.format_choice();
         let stem = cfg.expand_name_for(&date, &time, Some(&out_dir));
-        let out = segments::unique_output(&crate::config::extended_path(&out_dir), &stem);
+        let out = segments::unique_output(
+            &crate::config::extended_path(&out_dir),
+            &stem,
+            format.extension(),
+        );
         let duration = snapshot().map_or(Duration::ZERO, |s| s.elapsed);
-        let result = segs.finalize(&out, &mut |args| match ffmpeg::run(
+        let result = segs.finalize(&out, format, &mut |args| match ffmpeg::run(
             args,
             Duration::from_secs(600),
         ) {
             Ok((true, _, _)) => Ok(()),
-            Ok((false, _, err)) => Err(format!("合成 MP4 失败：{}", ffmpeg::last_line(&err))),
+            Ok((false, _, err)) => Err(format!(
+                "导出 {} 失败：{}",
+                format.name(),
+                ffmpeg::last_line(&err)
+            )),
             Err(e) => Err(e),
         });
         match result {

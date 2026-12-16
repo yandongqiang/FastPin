@@ -383,8 +383,13 @@ pub const ROWS: &[RowMeta] = &[
     },
     RowMeta {
         page: Page::Record,
+        title: "导出格式",
+        desc: "MP4 保留声音与完整画质；GIF / WebP 导出无声动图，会自动限制帧率和宽度以控制体积。",
+    },
+    RowMeta {
+        page: Page::Record,
         title: "保存位置",
-        desc: "录好的 MP4 保存到这里，默认是「视频\\FastPin」。",
+        desc: "录好的文件保存到这里，默认是「视频\\FastPin」。",
     },
     RowMeta {
         page: Page::Record,
@@ -1171,6 +1176,7 @@ mod tests {
             after_stop: "copyFile".into(),
             encoder: "x264".into(),
             show_frame: false,
+            format: "webp".into(),
         };
         s.appearance = "Catppuccin Latte".into();
         s.history.enabled = false;
@@ -1551,16 +1557,17 @@ mod tests {
         assert!(hits.iter().all(|r| Page::ALL.contains(&r.page)));
     }
 
-    /// 录屏页不再是「暂不支持」：12 行都能搜到并跳回录屏页，热键行在快捷键页。
+    /// 录屏页不再是「暂不支持」：13 行都能搜到并跳回录屏页，热键行在快捷键页。
     #[test]
     fn record_page_rows_are_searchable() {
         let titles: Vec<_> = rows_of(Page::Record).map(|r| r.title).collect();
-        assert_eq!(titles.len(), 12);
+        assert_eq!(titles.len(), 13);
         for t in [
             "录屏组件",
             "编码器",
             "帧率",
             "倒计时",
+            "导出格式",
             "停止后",
             "显示录制框",
         ] {

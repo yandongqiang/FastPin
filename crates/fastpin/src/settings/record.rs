@@ -3,6 +3,7 @@
 //! 旧配置无需迁移）；录屏热键在「快捷键」页。
 
 use super::*;
+use crate::config::RecordFormat;
 use crate::record::cmdline::{Encoder, Quality};
 use crate::record::ffmpeg;
 
@@ -317,6 +318,28 @@ impl SettingsView {
         )
     }
 
+    fn record_format_row(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let current = self.settings.record.format_choice();
+        self.enum_select_row(
+            cx,
+            SelectId::RecordFormat,
+            "导出格式",
+            "MP4 保留声音与完整画质；GIF / WebP 导出无声动图，会自动限制帧率和宽度以控制体积。",
+            current,
+            &RecordFormat::ALL,
+            RecordFormat::key,
+            RecordFormat::label,
+            |s, f| {
+                if s.record.format != f.key() {
+                    s.record.format = f.key().into();
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+    }
+
     fn record_after_stop_row(&self, cx: &mut Context<Self>) -> gpui::Div {
         let current = self.settings.record.after_stop.clone();
         let current_label = AFTER_STOP
@@ -395,7 +418,7 @@ impl SettingsView {
         };
         let location = widgets::stack(
             "保存位置",
-            "录好的 MP4 保存到这里，默认是「视频\\FastPin」。",
+            "录好的文件保存到这里，默认是「视频\\FastPin」。",
         )
         .child(
             div()
@@ -470,6 +493,7 @@ impl SettingsView {
             ]))
             .child(widgets::group_header("输出"))
             .child(widgets::rows(vec![
+                self.record_format_row(cx),
                 location,
                 widgets::stack(
                     "文件名模板",

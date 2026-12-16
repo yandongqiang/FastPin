@@ -650,6 +650,87 @@ pub fn remux_args(segment: &str, out: &str) -> Vec<String> {
     .to_vec()
 }
 
+/// 动图导出的帧率上限与最大宽度：录屏原尺寸可能很大，需要限制以保证可用体积。
+pub const GIF_FPS: u32 = 15;
+pub const GIF_MAX_WIDTH: u32 = 960;
+pub const WEBP_FPS: u32 = 24;
+pub const WEBP_MAX_WIDTH: u32 = 1280;
+
+fn anim_head(input: &[String]) -> Vec<String> {
+    let mut a = ["-hide_banner", "-nostats", "-loglevel", "error"]
+        .map(String::from)
+        .to_vec();
+    a.extend(input.iter().cloned());
+    a
+}
+
+fn push_all(a: &mut Vec<String>, args: &[&str]) {
+    a.extend(args.iter().map(|s| String::from(*s)));
+}
+
+fn anim_scale_filter(fps: u32, max_width: u32) -> String {
+    format!("fps={fps},scale=w='min({max_width},iw)':h=-2:flags=lanczos")
+}
+
+/// GIF 第一遍：统计调色板并写出一张 `palette` 图片。
+///
+/// `input` 是 `-i <分段>` 或 `-f concat -safe 0 -i <列表>` 参数。
+pub fn gif_palette_args(input: &[String], palette: &str) -> Vec<String> {
+    let mut a = anim_head(input);
+    a.push("-vf".into());
+    a.push(format!(
+        "{},palettegen=max_colors=256:reserve_transparent=0:stats_mode=diff",
+        anim_scale_filter(GIF_FPS, GIF_MAX_WIDTH)
+    ));
+    push_all(&mut a, &["-frames:v", "1", "-update", "1", "-y"]);
+    a.push(palette.into());
+    a
+}
+
+/// GIF 第二遍：用第一遍的调色板编码循环动图（无声）。
+pub fn gif_encode_args(input: &[String], palette: &str, out: &str) -> Vec<String> {
+    let mut a = anim_head(input);
+    a.push("-i".into());
+    a.push(palette.into());
+    a.push("-filter_complex".into());
+    a.push(format!(
+        "[0:v:0]{}[v];[v][1:v]paletteuse=dither=sierra2_4a:diff_mode=rectangle[out]",
+        anim_scale_filter(GIF_FPS, GIF_MAX_WIDTH)
+    ));
+    push_all(
+        &mut a,
+        &["-map", "[out]", "-an", "-loop", "0", "-f", "gif", "-y"],
+    );
+    a.push(out.into());
+    a
+}
+
+/// 动画 WebP：直接转码为无声循环动图。
+pub fn webp_args(input: &[String], out: &str) -> Vec<String> {
+    let mut a = anim_head(input);
+    a.push("-vf".into());
+    a.push(anim_scale_filter(WEBP_FPS, WEBP_MAX_WIDTH));
+    push_all(
+        &mut a,
+        &[
+            "-c:v",
+            "libwebp_anim",
+            "-lossless",
+            "0",
+            "-quality",
+            "75",
+            "-loop",
+            "0",
+            "-an",
+            "-f",
+            "webp",
+            "-y",
+        ],
+    );
+    a.push(out.into());
+    a
+}
+
 /// 按 `CommandLineToArgvW` / MSVCRT 的规则把一个参数写进命令行：含空白或引号时
 /// 加引号；引号前的反斜杠加倍，结尾的反斜杠在收尾引号前加倍。
 pub fn quote_arg(arg: &str, out: &mut String) {
@@ -1067,6 +1148,51 @@ mod tests {
             remux_args("s.mkv", "o.mp4.part")
                 .join(" ")
                 .contains("-i s.mkv -map 0 -c copy -movflags +faststart -f mp4 -y o.mp4.part")
+        );
+    }
+
+    #[test]
+    fn animation_export_args_cap_size_and_drop_audio() {
+        let input = vec!["-i".to_string(), "s.mkv".to_string()];
+        let pal = gif_palette_args(&input, "palette.png").join(" ");
+        assert!(pal.starts_with("-hide_banner -nostats -loglevel error -i s.mkv -vf "));
+        assert!(
+            pal.contains("fps=15,scale=w='min(960,iw)':h=-2:flags=lanczos"),
+            "{pal}"
+        );
+        assert!(
+            pal.contains("palettegen=max_colors=256:reserve_transparent=0:stats_mode=diff"),
+            "{pal}"
+        );
+        assert!(
+            pal.ends_with("-frames:v 1 -update 1 -y palette.png"),
+            "{pal}"
+        );
+
+        let gif = gif_encode_args(&input, "palette.png", "o.gif.part").join(" ");
+        assert!(gif.contains("-i s.mkv -i palette.png -filter_complex "));
+        assert!(gif.contains("[0:v:0]fps=15,scale=w='min(960,iw)':h=-2:flags=lanczos[v]"));
+        assert!(gif.contains("[v][1:v]paletteuse=dither=sierra2_4a:diff_mode=rectangle[out]"));
+        assert!(
+            gif.ends_with("-map [out] -an -loop 0 -f gif -y o.gif.part"),
+            "{gif}"
+        );
+
+        let webp = webp_args(&input, "o.webp.part").join(" ");
+        assert!(webp.contains("-i s.mkv -vf fps=24,scale=w='min(1280,iw)':h=-2:flags=lanczos"));
+        assert!(
+            webp.contains("-c:v libwebp_anim -lossless 0 -quality 75 -loop 0 -an"),
+            "{webp}"
+        );
+        assert!(webp.ends_with("-f webp -y o.webp.part"), "{webp}");
+
+        let concat_input = ["-f", "concat", "-safe", "0", "-i", "list.txt"]
+            .map(String::from)
+            .to_vec();
+        assert!(
+            gif_palette_args(&concat_input, "p.png")
+                .join(" ")
+                .contains("-f concat -safe 0 -i list.txt -vf ")
         );
     }
 }

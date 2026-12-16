@@ -448,6 +448,7 @@ impl Render for ControlBar {
             encoder: None,
             warning: None,
             area: self.area,
+            format: Default::default(),
         });
         let hotkey = crate::config::get().hotkeys.record;
         let mut main = div().flex().flex_row().items_center().gap(px(8.)).flex_1();
@@ -613,7 +614,7 @@ impl Render for ControlBar {
                 }
             }
             Phase::Finalizing => {
-                main = main.child(label("正在保存 MP4…"));
+                main = main.child(label(format!("正在保存 {}…", snap.format.name())));
             }
             Phase::Done {
                 path,

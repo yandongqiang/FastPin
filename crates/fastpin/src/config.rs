@@ -131,6 +131,61 @@ impl Default for Hotkeys {
     }
 }
 
+/// 录屏导出容器：MP4 保留音轨，GIF / WebP 为无声动图。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecordFormat {
+    #[default]
+    Mp4,
+    Gif,
+    Webp,
+}
+
+impl RecordFormat {
+    pub const ALL: [Self; 3] = [Self::Mp4, Self::Gif, Self::Webp];
+
+    /// 配置 `record.format` 里的写法；未知值归到 MP4。
+    pub fn from_key(key: &str) -> Self {
+        let key = key.trim();
+        if key.eq_ignore_ascii_case("gif") {
+            Self::Gif
+        } else if key.eq_ignore_ascii_case("webp") {
+            Self::Webp
+        } else {
+            Self::Mp4
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Gif => "gif",
+            Self::Webp => "webp",
+        }
+    }
+
+    /// 文件扩展名（不含点）。
+    pub fn extension(self) -> &'static str {
+        self.key()
+    }
+
+    /// 错误提示里的简短名称。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mp4 => "MP4",
+            Self::Gif => "GIF",
+            Self::Webp => "WebP",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mp4 => "MP4 视频（含声音）",
+            Self::Gif => "GIF 动图（无声）",
+            Self::Webp => "WebP 动图（无声）",
+        }
+    }
+}
+
 /// 「录屏」页。全部带默认值，旧配置缺这一组时按默认处理，不需要迁移。
 /// 字符串类的值保持可手改；未知值在使用处归到默认档（见 `record::cmdline`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -155,6 +210,8 @@ pub struct Record {
     pub encoder: String,
     /// 录制时在区域外画一圈录制框。
     pub show_frame: bool,
+    /// 导出格式：`mp4` / `gif` / `webp`；未知值按 `mp4`。
+    pub format: String,
 }
 
 pub const DEFAULT_RECORD_FILENAME_TEMPLATE: &str = "FastPin_Rec_{date}_{time}";
@@ -175,6 +232,7 @@ impl Default for Record {
             after_stop: "notify".into(),
             encoder: "auto".into(),
             show_frame: true,
+            format: "mp4".into(),
         }
     }
 }
@@ -197,6 +255,10 @@ impl Record {
         nearest_choice(&RECORD_COUNTDOWN_CHOICES, self.countdown)
     }
 
+    pub fn format_choice(&self) -> RecordFormat {
+        RecordFormat::from_key(&self.format)
+    }
+
     pub fn effective_template(&self) -> &str {
         let t = self.filename_template.trim();
         if t.is_empty() {
@@ -214,7 +276,10 @@ impl Record {
             .replace("{date}", date)
             .replace("{time}", time)
             .replace("{datetime}", &datetime);
-        sanitize_stem_with_budget(&expanded, stem_budget(parent, "mp4"))
+        sanitize_stem_with_budget(
+            &expanded,
+            stem_budget(parent, self.format_choice().extension()),
+        )
     }
 }
 
@@ -2613,6 +2678,7 @@ fn recover_record(input: Option<&serde_json::Value>) -> Record {
         "afterStop" => after_stop,
         "encoder" => encoder,
         "showFrame" => show_frame,
+        "format" => format,
     );
     out
 }
@@ -2877,11 +2943,21 @@ mod tests {
         assert_eq!(d.filename_template, "FastPin_Rec_{date}_{time}");
         assert_eq!(d.after_stop, "notify");
         assert_eq!(d.encoder, "auto");
+        assert_eq!(d.format, "mp4");
+        assert_eq!(d.format_choice(), RecordFormat::Mp4);
         // 一个坏值只回退它自己。
-        let s = parse(r#"{"record": {"fps": "x", "microphone": true, "encoder": "qsv"}}"#);
+        let s = parse(
+            r#"{"record": {"fps": "x", "microphone": true, "encoder": "qsv", "format": "GIF"}}"#,
+        );
         assert_eq!(s.record.fps, 30);
         assert!(s.record.microphone);
         assert_eq!(s.record.encoder, "qsv");
+        assert_eq!(s.record.format, "GIF");
+        assert_eq!(s.record.format_choice(), RecordFormat::Gif);
+        assert_eq!(RecordFormat::from_key("webp"), RecordFormat::Webp);
+        assert_eq!(RecordFormat::from_key("unknown"), RecordFormat::Mp4);
+        assert_eq!(RecordFormat::Webp.extension(), "webp");
+        assert_eq!(RecordFormat::Gif.name(), "GIF");
         // 档位归一。
         let r = Record {
             fps: 50,

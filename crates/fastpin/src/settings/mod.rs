@@ -214,6 +214,7 @@ enum SelectId {
     RecordQuality,
     RecordCountdown,
     RecordAfterStop,
+    RecordFormat,
 }
 
 pub struct SettingsView {

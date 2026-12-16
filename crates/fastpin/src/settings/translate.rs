@@ -5,6 +5,25 @@ use super::*;
 /// 合并的识别引擎下拉里「本地」选项的 id（其余选项为已保存 API 的 id）。
 const ENGINE_LOCAL_KEY: &str = "local";
 
+/// 翻译页底部的本地模型说明。把两档模型的完整存放路径（含 GGUF 文件名）
+/// 列出来，自动下载失败时用户可照此手动下载并放入。目录与文件名直接取自
+/// profile 常量，避免文案和实际下载位置脱节。
+fn local_mt_manual_install_hint() -> String {
+    let files = crate::local_mt::profile::PROFILES
+        .iter()
+        .map(|p| {
+            format!(
+                "{}：models\\translate\\{}\\{}",
+                p.label, p.model_dir, p.model.file_name
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("；");
+    format!(
+        "翻译识别引擎选「本地」时使用本机翻译模型：译文在本机生成，原文不会发到网络。轻量档（Haidass 143M）只做中英互译，首次需下载约 214 MB（llama.cpp 引擎 26 MB + 模型 188 MB）；标准档（Hy-MT3 1.8B）支持多语言，需下载约 1.9 GB。自动下载失败时可自行下载模型放到程序安装目录的下列位置（文件名须完全一致），再点「刷新」即可识别：{files}。OCR 模型在 models\\ocr，旧版下载的模型仍可继续使用；llama.cpp 引擎保存在 %LOCALAPPDATA%\\FastPin\\runtime，卸载时一并删除。本地模型质量低于云端大模型；轻量档不支持的语言会直接提示，不会改用云端。"
+    )
+}
+
 /// Translate page state: the API record form being edited and its inputs.
 pub(super) struct TranslateState {
     /// What is currently in the credential vault, so blurring the field without
@@ -764,15 +783,32 @@ impl SettingsView {
                 self.local_mt_direction_row(cx),
                 self.local_model_idle_row(cx),
             ]))
-            .child(widgets::hint(
-                "翻译识别引擎选「本地」时使用本机翻译模型：译文在本机生成，原文不会发到网络。轻量档（Haidass 143M）只做中英互译，首次需下载约 214 MB（llama.cpp 引擎 26 MB + 模型 188 MB）；标准档（Hy-MT3 1.8B）支持多语言，需下载约 1.9 GB。翻译模型保存在程序安装目录的 models\\translate 下（OCR 模型在 models\\ocr），旧版下载的模型仍可继续使用；llama.cpp 引擎保存在 %LOCALAPPDATA%\\FastPin\\runtime，卸载时一并删除。本地模型质量低于云端大模型；轻量档不支持的语言会直接提示，不会改用云端。",
-            ))
+            .child(widgets::hint(local_mt_manual_install_hint()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 手动兜底说明必须列出每档模型的目录与 GGUF 文件名，否则下载失败时
+    /// 用户无从知道该把文件放到哪里。内容取自 profile，改常量即同步。
+    #[test]
+    fn manual_install_hint_lists_every_profile_dir_and_gguf_file() {
+        let hint = local_mt_manual_install_hint();
+        for p in crate::local_mt::profile::PROFILES {
+            assert!(
+                hint.contains(&format!(
+                    "models\\translate\\{}\\{}",
+                    p.model_dir, p.model.file_name
+                )),
+                "{} missing from hint",
+                p.tier
+            );
+        }
+        assert!(hint.contains("自动下载失败"));
+        assert!(hint.contains("刷新"));
+    }
 
     #[test]
     fn engine_status_snapshot_keeps_only_renderable_fields() {

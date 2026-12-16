@@ -368,11 +368,9 @@ pub fn element_coverage(el: &Element) -> ElementCoverage {
                 })
                 .flatten(),
         },
-        Shape::Arrow { start, end, head } => {
-            arrow_coverage(el, &[*start, *end], *head, false, true)
-        }
-        Shape::PolylineArrow { points, head } => arrow_coverage(el, points, *head, false, false),
-        Shape::CurveArrow { points, head } => arrow_coverage(el, points, *head, true, false),
+        Shape::Arrow { start, end, .. } => arrow_coverage(el, &[*start, *end], false, true),
+        Shape::PolylineArrow { points, .. } => arrow_coverage(el, points, false, false),
+        Shape::CurveArrow { points, .. } => arrow_coverage(el, points, true, false),
         Shape::Pen { points } => ElementCoverage {
             fill: None,
             stroke: styled_mask(points, el.stroke_width, LineStyle::Solid, false),
@@ -519,20 +517,20 @@ pub fn element_mask(el: &Element) -> Option<CoverageMask> {
 
 /// Shaft (straight, polyline or Catmull-Rom curve) plus heads at the requested
 /// ends. `straight` keeps the QQ tapered body for the default single filled
-/// head, so existing arrows look unchanged.
-fn arrow_coverage(
-    el: &Element,
-    points: &[Point],
-    head: f64,
-    curved: bool,
-    straight: bool,
-) -> ElementCoverage {
+/// head. Every head now uses `arrow_head_geometry`, the same stroke-derived
+/// size as that straight QQ arrow, so curve / both-end / open / bar arrows no
+/// longer render with a smaller fixed head.
+fn arrow_coverage(el: &Element, points: &[Point], curved: bool, straight: bool) -> ElementCoverage {
     if straight
         && el.stroke_enabled
         && el.arrow_head == ArrowHead::Filled
-        && el.arrow_ends == ArrowEnds::End
         && let (Some(start), Some(end)) = (points.first(), points.get(1))
-        && let Some(g) = crate::overlay::editor::filled_arrow(*start, *end, el.stroke_width)
+        && let Some((tail, tip)) = match el.arrow_ends {
+            ArrowEnds::End => Some((*start, *end)),
+            ArrowEnds::Start => Some((*end, *start)),
+            _ => None,
+        }
+        && let Some(g) = crate::overlay::editor::filled_arrow(tail, tip, el.stroke_width)
     {
         return ElementCoverage {
             fill: None,
@@ -547,12 +545,12 @@ fn arrow_coverage(
     let end_frame = el
         .arrow_ends
         .has_end()
-        .then(|| head_frame(&shaft, true, head, el.stroke_width))
+        .then(|| head_frame(&shaft, true, el.stroke_width))
         .flatten();
     let start_frame = el
         .arrow_ends
         .has_start()
-        .then(|| head_frame(&shaft, false, head, el.stroke_width))
+        .then(|| head_frame(&shaft, false, el.stroke_width))
         .flatten();
     // A solid head already covers the last `len` px of the shaft, so the body
     // stops just inside the head base. That keeps the stroke's round cap from
@@ -694,7 +692,7 @@ fn head_direction(shaft: &[Point], at_end: bool) -> Option<(f64, f64)> {
     (len > 1e-6).then(|| (sum.0 / len, sum.1 / len))
 }
 
-fn head_frame(shaft: &[Point], at_end: bool, head: f64, thick: f64) -> Option<HeadFrame> {
+fn head_frame(shaft: &[Point], at_end: bool, thick: f64) -> Option<HeadFrame> {
     let tip = if at_end {
         *shaft.last()?
     } else {
@@ -702,8 +700,14 @@ fn head_frame(shaft: &[Point], at_end: bool, head: f64, thick: f64) -> Option<He
     };
     let (ux, uy) = head_direction(shaft, at_end)?;
     let (px, py) = (-uy, ux);
-    let head_len = head.max(thick * 3.2).max(10.0);
-    let half = head_len * 0.5;
+    // Same stroke-derived geometry as the straight filled arrow. Using the
+    // same caps and proportions makes every head grow with the line width and
+    // keeps all arrow variants the same size at a given width.
+    let span: f64 = shaft
+        .windows(2)
+        .map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y))
+        .sum();
+    let (_, head_len, half) = crate::overlay::editor::arrow_head_geometry(thick, span);
     let base = Point {
         x: tip.x - ux * head_len,
         y: tip.y - uy * head_len,
@@ -3167,11 +3171,12 @@ mod tests {
         ));
         assert_eq!(s.tool, Tool::Arrow);
 
-        // Each inline variant selects its tool, keeps the arrow row, and a
-        // real canvas drag still produces the matching arrow shape.
+        // Each remaining inline variant selects its tool, keeps the arrow row,
+        // and a real canvas drag still produces the matching arrow shape. The
+        // retired polyline variant is still accepted by the id map for old
+        // annotations but no longer has a button on the row.
         for (id, want) in [
             (toolbar::ARROW, Tool::Arrow),
-            (toolbar::POLYLINE_ARROW, Tool::PolylineArrow),
             (toolbar::CURVE_ARROW, Tool::CurveArrow),
         ] {
             assert!(annotate::handle_common_toolbar(
@@ -3191,7 +3196,6 @@ mod tests {
             let el = s.elements.last().unwrap();
             match want {
                 Tool::Arrow => assert!(matches!(el.shape, Shape::Arrow { .. })),
-                Tool::PolylineArrow => assert!(matches!(el.shape, Shape::PolylineArrow { .. })),
                 Tool::CurveArrow => assert!(matches!(el.shape, Shape::CurveArrow { .. })),
                 _ => unreachable!(),
             }
@@ -3425,6 +3429,112 @@ mod tests {
         assert!(
             filled_n > 100 && open_n > 100 && bar_n > 100,
             "every head must draw: {filled_n}/{open_n}/{bar_n}"
+        );
+    }
+
+    /// Every arrow variant derives its head from the same stroke-width
+    /// geometry as the straight filled arrow, not the old fixed 12 px head.
+    /// With a straight shaft of the same span the curve frame must match the
+    /// straight arrow's length and base half-width exactly.
+    #[test]
+    fn every_arrow_head_uses_the_straight_arrow_stroke_geometry() {
+        for thick in [2.0, 4.0, 8.0] {
+            let span = 100.0_f64;
+            let (_, want_len, want_half) = crate::overlay::editor::arrow_head_geometry(thick, span);
+
+            // Straight filled arrow: the QQ wedge's head base half-width and
+            // length come straight from the shared geometry.
+            let g = crate::overlay::editor::filled_arrow(
+                Point { x: 0.0, y: 0.0 },
+                Point { x: span, y: 0.0 },
+                thick,
+            )
+            .expect("straight arrow");
+            let straight_len = g.tip.x - g.left.x;
+            let straight_half = g.head_width() / 2.0;
+            assert!((straight_len - want_len).abs() < 1e-9, "straight len");
+            assert!((straight_half - want_half).abs() < 1e-9, "straight half");
+
+            // A straight two-point shaft has span == its length, so its head
+            // frame must match the straight arrow exactly at the same width.
+            let frame = head_frame(
+                &[Point { x: 0.0, y: 0.0 }, Point { x: span, y: 0.0 }],
+                true,
+                thick,
+            )
+            .expect("head frame");
+            assert!(
+                (frame.len - want_len).abs() < 1e-9,
+                "frame head len {} != straight {} at {thick}px",
+                frame.len,
+                want_len
+            );
+            let base_half =
+                (frame.left.x - frame.right.x).hypot(frame.left.y - frame.right.y) / 2.0;
+            assert!(
+                (base_half - want_half).abs() < 1e-6,
+                "frame head half {base_half} != straight {want_half} at {thick}px"
+            );
+            // The enlarged head is much bigger than the old fixed 12 px one.
+            assert!(
+                want_half > 8.0,
+                "head half {want_half} too small at {thick}px"
+            );
+        }
+    }
+
+    /// A straight filled arrow with the head on the left end must use the
+    /// same tapered QQ wedge as the right-end one: wide head at the left,
+    /// narrow tail at the right -- not a uniform shaft with a small cap.
+    #[test]
+    fn left_end_straight_filled_arrow_uses_the_right_end_tapered_wedge() {
+        let build = |ends: ArrowEnds| Element {
+            id: 25,
+            bounds: Rect::new(0.0, 0.0, 64.0, 64.0),
+            stroke: 0xFFFF_FFFF,
+            stroke_width: 4.0,
+            line_style: LineStyle::Solid,
+            shape: Shape::Arrow {
+                start: Point { x: 10.0, y: 32.0 },
+                end: Point { x: 54.0, y: 32.0 },
+                head: 12.0,
+            },
+            stroke_enabled: true,
+            fill: None,
+            arrow_ends: ends,
+            arrow_head: ArrowHead::Filled,
+            rotation: 0.0,
+        };
+        let right = element_coverage(&build(ArrowEnds::End))
+            .stroke
+            .expect("right head mask");
+        let left = element_coverage(&build(ArrowEnds::Start))
+            .stroke
+            .expect("left head mask");
+        let col_h =
+            |mask: &CoverageMask, x: i32| (0..64).filter(|&y| mask_at(mask, x, y) > 0).count();
+        // Right-end arrow: wide head near x=42, thin point tail near x=12.
+        assert!(
+            col_h(&right, 42) > col_h(&right, 12) + 8,
+            "right arrow should taper to a point at the left tail: \
+             head {} tail {}",
+            col_h(&right, 42),
+            col_h(&right, 12)
+        );
+        // Left-end arrow: wide head near x=21, thin point tail near x=52.
+        assert!(
+            col_h(&left, 21) > col_h(&left, 52) + 8,
+            "left arrow should taper to a point at the right tail: \
+             head {} tail {}",
+            col_h(&left, 21),
+            col_h(&left, 52)
+        );
+        // Same wedge, just mirrored: equal painted area.
+        assert!(
+            covered(&left) == covered(&right),
+            "left {} vs right {}",
+            covered(&left),
+            covered(&right)
         );
     }
 
@@ -3674,7 +3784,7 @@ mod tests {
                 let shaft = shaft_of(&shape);
                 let tip = *shaft.last().expect("tip");
                 let (ux, uy) = last_leg(&shaft);
-                let frame = head_frame(&shaft, true, 12.0, thick).expect("head");
+                let frame = head_frame(&shaft, true, thick).expect("head");
                 let mask = element_coverage(&head_el(shape.clone(), thick))
                     .stroke
                     .expect("arrow mask");

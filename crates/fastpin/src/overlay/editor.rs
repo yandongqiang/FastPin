@@ -2800,6 +2800,23 @@ pub fn mosaic_cells(points: &[Point], block: i32) -> Vec<(i32, i32)> {
     cells
 }
 
+/// Arrow-head geometry shared by every arrow variant: neck half-width, head
+/// length and head base half-width. Sizing the head from the stroke width is
+/// what gives the straight arrow its enlarged QQ wedge; routing curve arrows
+/// and both-end / open / bar heads through the same function keeps all arrows
+/// the same size at a given line width instead of using two unrelated rules.
+/// `span` is the shaft length, used only to cap the head on short strokes.
+pub fn arrow_head_geometry(stroke: f64, span: f64) -> (f64, f64, f64) {
+    let stroke = stroke.max(1.0);
+    // Cap the girth against the length, or a short drag yields a head that is far
+    // wider than it is long -- a T-bar rather than an arrow.
+    let neck_half = ((stroke * 1.6 + 1.5).max(4.0)).min(span * 0.12);
+    let head_half = neck_half * 1.85;
+    let mut head_len = (neck_half * 2.4).min(span * 0.28);
+    head_len = head_len.max(10.0_f64.min(span * 0.45));
+    (neck_half, head_len, head_half)
+}
+
 pub fn filled_arrow(start: Point, end: Point, stroke: f64) -> Option<FilledArrow> {
     let dx = end.x - start.x;
     let dy = end.y - start.y;
@@ -2811,13 +2828,7 @@ pub fn filled_arrow(start: Point, end: Point, stroke: f64) -> Option<FilledArrow
     let uy = dy / len;
     let px = -uy;
     let py = ux;
-    let stroke = stroke.max(1.0);
-    // Cap the girth against the length, or a short drag yields a head that is far
-    // wider than it is long -- a T-bar rather than an arrow.
-    let neck_half = ((stroke * 1.6 + 1.5).max(4.0)).min(len * 0.12);
-    let head_half = neck_half * 1.85;
-    let mut head_len = (neck_half * 2.4).min(len * 0.28);
-    head_len = head_len.max(10.0_f64.min(len * 0.45));
+    let (neck_half, head_len, head_half) = arrow_head_geometry(stroke, len);
     let neck_at = (len - head_len).max(0.0);
     let at = |along: f64, across: f64| Point {
         x: start.x + ux * along + px * across,

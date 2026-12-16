@@ -38,7 +38,6 @@ const ITEMS: &[&str] = &[
     toolbar::SELECT,
     toolbar::SHAPE,
     toolbar::ARROW_GROUP,
-    toolbar::LINE,
     toolbar::PEN,
     toolbar::HIGHLIGHTER,
     toolbar::MOSAIC,
@@ -791,13 +790,14 @@ mod tests {
             toolbar::HIGHLIGHTER,
             toolbar::SPOTLIGHT,
             toolbar::ERASER,
-            toolbar::LINE,
         ] {
             assert!(
                 annotation::visible_toolbar_items(ITEMS, &[]).contains(&id),
                 "{id} missing"
             );
         }
+        // 直线工具已下线（箭头两端设为无箭头即等价），底层 id 仍保留以兼容旧标注。
+        assert!(!annotation::visible_toolbar_items(ITEMS, &[]).contains(&toolbar::LINE));
         for id in PIN_EXCLUDED {
             assert!(
                 toolbar::PHASE1_ITEMS.contains(id),

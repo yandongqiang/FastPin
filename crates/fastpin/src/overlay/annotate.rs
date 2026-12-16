@@ -653,6 +653,21 @@ fn handle_prop_defaults(session: &mut Session, id: &str) -> bool {
     false
 }
 
+/// 属性行里画分组竖线的格子索引。竖线画在 `index` 格子左侧的空隙里
+/// （见 `toolbar::prop_group_separator_x`），不占 flex 槽位，格子顺序和点击
+/// 命中都不变。箭头行分三组：类型（直线/曲线）| 端点（左/右/两端/无）|
+/// 箭头样式（填充/空心/横杠）与线宽，故在 2、6 处各画一条；形状行沿用旧的
+/// 在 2 处一条；其余工具不分组。
+fn prop_divider_indices(tool: Tool) -> &'static [usize] {
+    if tool.is_arrow() {
+        &[2, 6]
+    } else if tool.is_shape() {
+        &[2]
+    } else {
+        &[]
+    }
+}
+
 /// The cells of the second row for `tool`. Shapes get outline/fill/width/line
 /// style; arrows get their three variants, then ends/head/width; the number
 /// tool shows its three bubble styles plus a size slider inline, so choosing a
@@ -678,16 +693,11 @@ pub fn prop_cells(tool: Tool, frame: TextFrame) -> Vec<toolbar::PropCell> {
             .map(Btn),
         );
     } else if tool.is_arrow() {
-        // Straight / polyline / curve sit inline ahead of the arrow settings,
-        // so every arrow property lives in one row and no picker is needed.
-        cells.extend(
-            [
-                toolbar::ARROW,
-                toolbar::POLYLINE_ARROW,
-                toolbar::CURVE_ARROW,
-            ]
-            .map(Btn),
-        );
+        // Straight / curve sit inline ahead of the arrow settings, so every
+        // arrow property lives in one row and no picker is needed. The old
+        // polyline variant was retired: it is kept in the id map so historical
+        // annotations still render, but it no longer ships as a button.
+        cells.extend([toolbar::ARROW, toolbar::CURVE_ARROW].map(Btn));
         cells.extend(
             [
                 toolbar::PROP_ARROW_START,
@@ -911,22 +921,24 @@ pub fn props_element<V: 'static>(
     };
     let cells = prop_cells(tool, frame);
     let mut children: Vec<AnyElement> = Vec::with_capacity(cells.len());
-    // 形状行前两个格子是矩形/椭圆；在它们与其余属性之间的空隙里画一条
-    // 竖线。分隔线绝对定位，不占 flex 槽位，所以 `prop_cell_x` 和点击
-    // 命中都不受影响。
+    // 在分组之间的空隙里画竖线：箭头行分「类型 | 端点 | 样式+线宽」三组，
+    // 形状行分「矩形/椭圆 | 其余属性」两组。分隔线绝对定位，不占 flex 槽位，
+    // 所以 `prop_cell_x` 和点击命中都不受影响。
     let mut separators: Vec<AnyElement> = Vec::new();
-    if tool.is_shape() && cells.len() > 2 {
-        let x = toolbar::prop_group_separator_x(&cells, 2);
-        separators.push(
-            div()
-                .absolute()
-                .left(px(x as f32))
-                .top(px(9.))
-                .w(px(1.))
-                .h(px(26.))
-                .bg(theme::secondary_fg().opacity(0.18))
-                .into_any_element(),
-        );
+    for &index in prop_divider_indices(tool) {
+        if index < cells.len() {
+            let x = toolbar::prop_group_separator_x(&cells, index);
+            separators.push(
+                div()
+                    .absolute()
+                    .left(px(x as f32))
+                    .top(px(9.))
+                    .w(px(1.))
+                    .h(px(26.))
+                    .bg(theme::secondary_fg().opacity(0.18))
+                    .into_any_element(),
+            );
+        }
     }
     for (i, cell) in cells.iter().enumerate() {
         match *cell {
@@ -3045,15 +3057,15 @@ mod tests {
         }
     }
 
-    /// Every arrow property lives on one row: the three variants first, then
-    /// the four end options, the three head styles and the width slider.
+    /// Every arrow property lives on one row: the two remaining variants
+    /// first, then the four end options, the three head styles and the width
+    /// slider. The retired polyline variant is no longer a button.
     #[test]
-    fn arrow_row_has_three_variants_then_ends_then_heads() {
+    fn arrow_row_has_two_variants_then_ends_then_heads() {
         assert_eq!(
             prop_cells(Tool::Arrow, TextFrame::None),
             vec![
                 PropCell::Btn(toolbar::ARROW),
-                PropCell::Btn(toolbar::POLYLINE_ARROW),
                 PropCell::Btn(toolbar::CURVE_ARROW),
                 PropCell::Btn(toolbar::PROP_ARROW_START),
                 PropCell::Btn(toolbar::PROP_ARROW_END),
@@ -3065,14 +3077,33 @@ mod tests {
                 PropCell::WidthSlider,
             ]
         );
-        // The other two arrow tools share the identical row.
-        for tool in [Tool::PolylineArrow, Tool::CurveArrow] {
-            assert_eq!(
-                prop_cells(tool, TextFrame::Rect),
-                prop_cells(Tool::Arrow, TextFrame::None),
-                "{tool:?}"
-            );
+        // The curve tool shares the identical row.
+        assert_eq!(
+            prop_cells(Tool::CurveArrow, TextFrame::Rect),
+            prop_cells(Tool::Arrow, TextFrame::None),
+        );
+    }
+
+    /// 箭头属性行按「类型 | 端点 | 样式+线宽」三组各画一条分隔：竖线落在
+    /// 索引 2（端点首格）与 6（样式首格）左侧的空隙，形状行仍只在 2 处，
+    /// 其余工具不分组。分隔不占槽位，格子数不受影响。
+    #[test]
+    fn arrow_row_dividers_group_variants_ends_and_styles() {
+        assert_eq!(prop_divider_indices(Tool::Arrow), &[2, 6]);
+        assert_eq!(prop_divider_indices(Tool::CurveArrow), &[2, 6]);
+        assert_eq!(prop_divider_indices(Tool::PolylineArrow), &[2, 6]);
+        // 分隔索引正好是第二、三组的首格，且都落在行内。
+        let cells = prop_cells(Tool::Arrow, TextFrame::None);
+        for &index in prop_divider_indices(Tool::Arrow) {
+            assert!(index > 0 && index < cells.len());
         }
+        assert_eq!(cells[2], PropCell::Btn(toolbar::PROP_ARROW_START));
+        assert_eq!(cells[6], PropCell::Btn(toolbar::PROP_HEAD_FILLED));
+        // 形状行维持旧的一条；其它工具无分隔。
+        assert_eq!(prop_divider_indices(Tool::Rect), &[2]);
+        assert_eq!(prop_divider_indices(Tool::Ellipse), &[2]);
+        assert!(prop_divider_indices(Tool::Text).is_empty());
+        assert!(prop_divider_indices(Tool::Number).is_empty());
     }
 
     /// The spotlight second row offers rect / ellipse / circle kind buttons.
@@ -3120,7 +3151,6 @@ mod tests {
         s.arrow_ends = ArrowEnds::Both;
         s.arrow_head = ArrowHead::Bar;
         for (id, want) in [
-            (toolbar::POLYLINE_ARROW, Tool::PolylineArrow),
             (toolbar::CURVE_ARROW, Tool::CurveArrow),
             (toolbar::ARROW, Tool::Arrow),
         ] {
@@ -3135,7 +3165,7 @@ mod tests {
             assert_eq!(s.arrow_head, ArrowHead::Bar, "{id} keeps the head");
             assert_eq!(
                 prop_cells(s.tool, TextFrame::Rect).len(),
-                11,
+                10,
                 "{id} keeps the row open"
             );
         }

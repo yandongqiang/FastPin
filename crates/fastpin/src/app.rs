@@ -875,10 +875,14 @@ fn boot_resident(
     // which on a windows-subsystem release build is an invisible flash exit.
     // The TaskbarCreated handler re-adds the icon after the next Explorer
     // restart, so a transient failure here is recoverable.
-    if let Err(e) = add_tray_icon(hwnd) {
-        // Degraded mode: 热键通路与托盘独立，但托盘 Exit 是主要的退出入口，
-        // 所以补注册紧急退出热键并提示用户。
-        degrade_without_tray(hwnd, &e.to_string());
+    match add_tray_icon(hwnd) {
+        Ok(()) => note_tray_available(),
+        Err(e) => {
+            // 自启动常早于 Explorer 就绪，这次失败不代表最终没有图标；降级
+            // 提示会等宽限期结束再判断，并额外安排有限次主动重试。
+            degrade_without_tray(hwnd, &e.to_string());
+            schedule_tray_retries(hwnd);
+        }
     }
     // 拖出文件的宽限期时钟由 complete() 启动，真正删除靠这里的周期 sweep。
     // 复用 GPUI 后台执行器的定时器，不新增线程；任务随 app 退出而终止。
@@ -938,70 +942,176 @@ pub fn report_error(msg: &str) {
     DIALOG_ACTIVE.store(false, Ordering::SeqCst);
 }
 
-/// 托盘不可用时统一降级：补注册紧急退出热键并给出一次性可见提示。启动和
-/// Explorer 重启（TaskbarCreated）后的重新添加失败都要走这里，否则进程会
-/// 既没有托盘图标也没有退出入口。
+/// 托盘降级提示的宽限期：覆盖 Explorer 启动、TaskbarCreated 广播与本进程的
+/// 主动重试。开机自启动经常早于 Explorer 就绪（实测 NIM_ADD 全失败 1 秒后
+/// TaskbarCreated 补加成功），所以一次失败不能立刻当成永久失败弹框。
+const TRAY_HINT_GRACE: Duration = Duration::from_secs(12);
+/// 宽限期内的主动重试次数与间隔，避免只依赖 TaskbarCreated 广播。
+const TRAY_RETRY_COUNT: usize = 4;
+const TRAY_RETRY_INTERVAL: Duration = Duration::from_millis(1500);
+
+/// 托盘可用性 + 提示闸门。纯状态机，便于单测「失败 → 恢复 → 取消提示」。
+struct TrayHintGate {
+    available: AtomicBool,
+    pending: AtomicBool,
+    shown: AtomicBool,
+}
+
+impl TrayHintGate {
+    const fn new() -> Self {
+        Self {
+            available: AtomicBool::new(false),
+            pending: AtomicBool::new(false),
+            shown: AtomicBool::new(false),
+        }
+    }
+
+    fn mark_available(&self) {
+        self.available.store(true, Ordering::SeqCst);
+    }
+
+    fn mark_unavailable(&self) {
+        self.available.store(false, Ordering::SeqCst);
+    }
+
+    /// 请求一次延迟提示；true 表示调用方应启动延迟线程。
+    fn request(&self) -> bool {
+        !self.shown.load(Ordering::SeqCst) && !self.pending.swap(true, Ordering::SeqCst)
+    }
+
+    /// 宽限期结束时裁决：期间已恢复或已弹过一次都不再弹。
+    fn should_show(&self) -> bool {
+        !self.available.load(Ordering::SeqCst) && !self.shown.swap(true, Ordering::SeqCst)
+    }
+
+    fn finish(&self) {
+        self.pending.store(false, Ordering::SeqCst);
+    }
+}
+
+static TRAY_HINT: TrayHintGate = TrayHintGate::new();
+
+fn note_tray_available() {
+    TRAY_HINT.mark_available();
+    crate::perf::log_app("tray icon available");
+}
+
+/// 托盘不可用时统一降级：立刻补注册紧急退出热键（退出入口不能等宽限期），
+/// 但可见提示延迟到宽限期结束再裁决。启动和 Explorer 重启（TaskbarCreated）
+/// 后的重新添加失败都走这里。
 fn degrade_without_tray(hwnd: HWND, reason: &str) {
     crate::perf::log_app(&format!("tray icon unavailable: {reason}"));
     eprintln!("tray icon unavailable ({reason}); continuing without it");
-    register_emergency_quit(hwnd);
-    show_tray_unavailable_hint();
+    TRAY_HINT.mark_unavailable();
+    // 只有确实没注册上才重试：RegisterHotKey 对同一 (hwnd, id) 重复注册会失败，
+    // 而失败会把 emergency_quit_registered 写成 false，令提示谎报「热键被占用」。
+    if !crate::hotkey::emergency_quit_registered() {
+        register_emergency_quit(hwnd);
+    }
+    schedule_tray_unavailable_hint();
+}
+
+/// 宽限期内主动重试 NIM_ADD，覆盖 TaskbarCreated 广播丢失 / 迟到的情况。
+/// 放 helper 线程：add_tray_icon 的 ladder 带 sleep，不能阻塞 GPUI 的 UI 线程。
+fn schedule_tray_retries(hwnd: HWND) {
+    // HWND 是裸指针包装，不是 Send；只传句柄的数值，线程内还原成同一个窗口句柄。
+    let hwnd_raw = hwnd.0 as usize;
+    let _ = std::thread::Builder::new()
+        .name("fastpin-tray-retry".into())
+        .spawn(move || {
+            // SAFETY: `hwnd_raw` 是调用方持有的有效隐藏窗口句柄的数值；窗口在
+            // 整个进程生命周期内不销毁，这里只是把它还原成 HWND 传给 Win32。
+            let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+            for attempt in 0..TRAY_RETRY_COUNT {
+                std::thread::sleep(TRAY_RETRY_INTERVAL);
+                if TRAY_HINT.available.load(Ordering::SeqCst) {
+                    break; // TaskbarCreated 已补加成功
+                }
+                match add_tray_icon(hwnd) {
+                    Ok(()) => {
+                        crate::perf::log_app(&format!("tray icon recovered on retry {attempt}"));
+                        note_tray_available();
+                        break;
+                    }
+                    Err(e) => {
+                        crate::perf::log_app(&format!("tray icon retry {attempt} failed: {e}"));
+                    }
+                }
+            }
+        });
 }
 
 /// One-time, best-effort visible notice for tray-less mode. Shown on a helper
-/// thread so it never blocks gpui startup; suppress with `FASTPIN_NO_TRAY_HINT`
-/// (e.g. automated smoke tests). Never fake an icon we do not have.
-fn show_tray_unavailable_hint() {
-    static SHOWN: AtomicBool = AtomicBool::new(false);
-    if SHOWN.swap(true, Ordering::SeqCst) || std::env::var_os("FASTPIN_NO_TRAY_HINT").is_some() {
+/// thread after the grace period so it never blocks gpui startup; suppress with
+/// `FASTPIN_NO_TRAY_HINT` (e.g. automated smoke tests). Never fake an icon we
+/// do not have — and never claim unavailability once the icon has recovered.
+fn schedule_tray_unavailable_hint() {
+    if std::env::var_os("FASTPIN_NO_TRAY_HINT").is_some() || !TRAY_HINT.request() {
         return;
     }
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("fastpin-tray-hint".into())
         .spawn(|| {
-            // 紧急退出热键本身也可能注册失败（被别的程序占用）。失败时不能再
-            // 让用户按一个根本不存在的组合键，改为明确指向任务管理器。
-            // hook 模块是 platform 的私有模块；同一份注册状态由公开模块 hotkey 持有，
-            // platform::hook::emergency_quit_registered() 也只是转发到它。
-            let quit_hint = if crate::hotkey::emergency_quit_registered() {
-                "退出程序: 按 Ctrl+Alt+Shift+Q, 或在任务管理器结束 FastPin.exe。"
-            } else {
-                "紧急退出热键被占用, 无法使用。\n\
-                 退出程序: 请在任务管理器结束 FastPin.exe。"
-            };
-            // 双通道全失败（LL hook 装不上、RegisterHotKey 兜底又被占用）时
-            // 不能再宣称「热键截图仍可用」。take 是取走即清空，这里只在构造
-            // 启动提示时调用一次；截图专属标志把「仅紧急退出键被占用」排除，
-            // 那种情况下截图热键确实仍可用，保留原文案。
-            let hotkey_detail = crate::hotkey::take_fallback_register_failure();
-            let screenshot_failed = crate::hotkey::fallback_screenshot_failed();
-            let hotkey_hint = if screenshot_failed {
-                let detail = hotkey_detail.unwrap_or_else(|| "注册失败".into());
-                format!(
-                    "热键注册失败（{detail}），截图热键不可用，请在设置中重新绑定或检查冲突软件。\n\n"
-                )
-            } else {
-                "热键截图仍可用。\n\n".to_string()
-            };
-            let text = wide(&format!(
-                "FastPin 已在后台运行，但托盘图标未能创建 \
-                 (Shell_NotifyIconW(NIM_ADD) 被系统拒绝, 0x80070005)。\n\n\
-                 {hotkey_hint}\
-                 {quit_hint}\n\
-                 详情见 %LOCALAPPDATA%\\FastPin\\logs\\app.log。\0"
-            ));
-            let title = wide("FastPin 托盘图标不可用\0");
-            // SAFETY: `text` and `title` are NUL-terminated locals that outlive the modal
-            // MessageBoxW call; no owner window is passed.
-            unsafe {
-                let _ = MessageBoxW(
-                    None,
-                    PCWSTR(text.as_ptr()),
-                    PCWSTR(title.as_ptr()),
-                    MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
-                );
+            std::thread::sleep(TRAY_HINT_GRACE);
+            if !TRAY_HINT.should_show() {
+                crate::perf::log_app("tray icon recovered within grace period; hint suppressed");
+                TRAY_HINT.finish();
+                return;
             }
+            show_tray_unavailable_hint();
+            TRAY_HINT.finish();
         });
+    if spawned.is_err() {
+        TRAY_HINT.finish();
+    }
+}
+
+/// 真正弹框（调用方已完成宽限期裁决）。MessageBoxW 是模态调用，故始终在
+/// helper 线程执行，不占用 UI 线程。
+fn show_tray_unavailable_hint() {
+    // 紧急退出热键本身也可能注册失败（被别的程序占用）。失败时不能再
+    // 让用户按一个根本不存在的组合键，改为明确指向任务管理器。
+    // hook 模块是 platform 的私有模块；同一份注册状态由公开模块 hotkey 持有，
+    // platform::hook::emergency_quit_registered() 也只是转发到它。
+    let quit_hint = if crate::hotkey::emergency_quit_registered() {
+        "退出程序: 按 Ctrl+Alt+Shift+Q, 或在任务管理器结束 FastPin.exe。"
+    } else {
+        "紧急退出热键被占用, 无法使用。\n\
+         退出程序: 请在任务管理器结束 FastPin.exe。"
+    };
+    // 双通道全失败（LL hook 装不上、RegisterHotKey 兜底又被占用）时
+    // 不能再宣称「热键截图仍可用」。take 是取走即清空，只在真正构造提示时
+    // 调用一次；截图专属标志把「仅紧急退出键被占用」排除，那种情况下截图
+    // 热键确实仍可用，保留原文案。
+    let hotkey_detail = crate::hotkey::take_fallback_register_failure();
+    let screenshot_failed = crate::hotkey::fallback_screenshot_failed();
+    let hotkey_hint = if screenshot_failed {
+        let detail = hotkey_detail.unwrap_or_else(|| "注册失败".into());
+        format!("热键注册失败（{detail}），截图热键不可用，请在设置中重新绑定或检查冲突软件。\n\n")
+    } else {
+        "热键截图仍可用。\n\n".to_string()
+    };
+    // 不写死 HRESULT：开机早期实测为 0x80004005，旧文案里的 0x80070005 是
+    // 另一台机器上的值，硬编码只会误导排查。真实错误码见 app.log 的 [tray] ladder。
+    let text = wide(&format!(
+        "FastPin 已在后台运行，但托盘图标未能创建 \
+         (系统拒绝了 Shell_NotifyIconW(NIM_ADD)，已自动重试多次)。\n\n\
+         若托盘图标仍不存在，请重启资源管理器或重新启动 FastPin。\n\n\
+         {hotkey_hint}\
+         {quit_hint}\n\
+         详情见 %LOCALAPPDATA%\\FastPin\\logs\\app.log。\0"
+    ));
+    let title = wide("FastPin 托盘图标不可用\0");
+    // SAFETY: `text` and `title` are NUL-terminated locals that outlive the modal
+    // MessageBoxW call; no owner window is passed.
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+        );
+    }
 }
 
 /// Never dispatch inline: this is reached from the LL hook chain (which Windows
@@ -1126,9 +1236,12 @@ unsafe extern "system" fn hidden_proc(
             return LRESULT(0);
         }
         if msg == taskbar_created_message() {
-            if let Err(e) = add_tray_icon(hwnd) {
+            // Explorer 重启后补加成功要立刻记账：启动早期那次失败排队的
+            // 「托盘不可用」提示据此被取消，避免图标已在托盘却仍弹错误框。
+            match add_tray_icon(hwnd) {
+                Ok(()) => note_tray_available(),
                 // 不能静默吞掉：没有托盘图标时同样需要紧急退出通路和可见提示。
-                degrade_without_tray(hwnd, &e.to_string());
+                Err(e) => degrade_without_tray(hwnd, &e.to_string()),
             }
             return LRESULT(0);
         }
@@ -1929,5 +2042,36 @@ mod tests {
             !is_stale_drag_dir(now + Duration::from_secs(1), now),
             "时钟回拨（modified 在未来）时宁可保留"
         );
+    }
+
+    /// 开机自启动早于 Explorer 就绪：NIM_ADD 失败后 TaskbarCreated 补加成功，
+    /// 宽限期结束时绝不能再弹「托盘图标不可用」。
+    #[test]
+    fn tray_hint_is_suppressed_when_icon_recovers_in_grace_period() {
+        let gate = TrayHintGate::new();
+        gate.mark_unavailable();
+        assert!(gate.request(), "失败时应安排一次延迟提示");
+        assert!(!gate.request(), "同时只允许一个延迟提示线程");
+
+        gate.mark_available(); // TaskbarCreated / 主动重试成功
+        assert!(!gate.should_show(), "图标已恢复就不能报不可用");
+        gate.finish();
+
+        gate.mark_unavailable(); // 之后 Explorer 又重启，且这次补加也失败
+        assert!(gate.request(), "恢复后再次失败仍应能安排提示");
+        assert!(gate.should_show(), "这次确实没有图标");
+        gate.finish();
+    }
+
+    /// 真正没有托盘时提示一次即可，Explorer 反复重启不该堆积弹框。
+    #[test]
+    fn tray_hint_shows_at_most_once() {
+        let gate = TrayHintGate::new();
+        gate.mark_unavailable();
+        assert!(gate.request());
+        assert!(gate.should_show());
+        gate.finish();
+        assert!(!gate.request(), "已弹过一次就不再安排");
+        assert!(!gate.should_show());
     }
 }

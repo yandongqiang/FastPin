@@ -2457,7 +2457,7 @@ impl PinView {
             cx.propagate();
             return;
         }
-        self.export(window, cx, false, true);
+        self.export(window, cx, false, true, None);
     }
 
     /// Whether this pin's group is being edited with a text draft open.
@@ -2466,7 +2466,18 @@ impl PinView {
     }
 
     fn save(&mut self, _: &SavePin, window: &mut Window, cx: &mut Context<Self>) {
-        self.export(window, cx, true, false);
+        self.save_as(window, cx);
+    }
+
+    /// 贴图右键菜单 / Ctrl+S 的「另存为」：先弹系统对话框拿显式目标，取消时
+    /// 不做任何事（贴图与标注编辑状态保持原样），选定后再进入后台合成导出。
+    fn save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = Some(crate::platform::hwnd_of(window));
+        match crate::app::prompt_save_as(owner) {
+            Ok(Some(target)) => self.export(window, cx, true, false, Some(target)),
+            Ok(None) => {}
+            Err(e) => crate::app::report_error(&format!("另存为失败：{e}")),
+        }
     }
 
     /// Composites this pin's group at its screen layout and hands the result
@@ -2477,6 +2488,7 @@ impl PinView {
         cx: &mut Context<Self>,
         write_file: bool,
         copy: bool,
+        save_as: Option<crate::app::SaveAsFile>,
     ) {
         if self.editing() {
             self.finish_edit(true, window, cx);
@@ -2507,7 +2519,10 @@ impl PinView {
             if copy {
                 flatten_gaps(&mut px, [255, 255, 255, 255]);
             }
-            crate::app::export_pin_pixels(px, w, h, write_file, copy);
+            match save_as {
+                Some(target) => crate::app::export_pin_pixels_saved_as(px, w, h, copy, target),
+                None => crate::app::export_pin_pixels(px, w, h, write_file, copy),
+            }
         });
     }
 
@@ -3461,8 +3476,8 @@ pub(crate) fn run_menu_command(cx: &mut App, id: u64, cmd: u32) {
         // The menu took the foreground; keys should reach the pin again.
         window.focus(&view.focus_handle, cx);
         match cmd {
-            CMD_COPY => view.export(window, cx, false, true),
-            CMD_SAVE => view.export(window, cx, true, false),
+            CMD_COPY => view.export(window, cx, false, true, None),
+            CMD_SAVE => view.save_as(window, cx),
             CMD_ANNOTATE => view.start_edit(window, cx),
             CMD_FINISH_EDIT => view.finish_edit(true, window, cx),
             CMD_CANCEL_EDIT => view.finish_edit(false, window, cx),

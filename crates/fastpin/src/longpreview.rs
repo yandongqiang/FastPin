@@ -10,9 +10,10 @@
 //! stitch landed in the screenshot folder before the user ever saw it.
 //!
 //! This window is that review step, reduced to what one stitched image needs:
-//! the picture, a zoom control, and the export actions. `保存并复制` keeps the
-//! historical 完成 behaviour (PNG + clipboard); `保存` and `复制` do one of the
-//! two. Closing discards the shot, matching snow-shot's Cancel.
+//! the picture, a zoom control, and the export actions. `另存为并复制` keeps the
+//! historical 完成 behaviour (file + clipboard) after asking where to save;
+//! `另存为` and `复制` do one of the two. Closing discards the shot, matching
+//! snow-shot's Cancel.
 //!
 //! Rendering needs to own the pixels (`RenderImage` wraps an `RgbaImage`), so
 //! opening the window copies the stitched buffer once. Everything after that
@@ -338,7 +339,13 @@ impl LongPreviewView {
     /// are independent so the three buttons differ only by these two flags.
     /// 文件写入在后台线程完成：只有收到写线程的回报才置 `saved`，其间显示
     /// "保存中…"，失败则由主线程显示原因（写线程自身也会弹可见错误框）。
-    fn export(&mut self, write_file: bool, copy: bool, cx: &mut Context<Self>) {
+    fn export(
+        &mut self,
+        write_file: bool,
+        copy: bool,
+        save_as: Option<crate::app::SaveAsFile>,
+        cx: &mut Context<Self>,
+    ) {
         // 写盘未回报时重复点击会预留两个不同文件名，得到重复的截图。
         if write_file && self.saving {
             return;
@@ -350,8 +357,14 @@ impl LongPreviewView {
         self.save_error = None;
         let (w, h) = self.pixel_size;
         let (tx, rx) = std::sync::mpsc::channel::<std::result::Result<(), String>>();
-        let result =
-            crate::app::export_pixels_shared_reported(pixels, w, h, w * 4, write_file, copy, tx);
+        let result = match save_as {
+            Some(target) => {
+                crate::app::export_pixels_shared_reported_to(pixels, w, h, w * 4, copy, target, tx)
+            }
+            None => {
+                crate::app::export_pixels_shared_reported(pixels, w, h, w * 4, write_file, copy, tx)
+            }
+        };
 
         // 只要启动了写盘线程就必须接收它的回报：即使同步阶段（剪贴板）失败，
         // 文件仍可能落盘成功。两种结果分开处理，不能互相覆盖。
@@ -399,24 +412,43 @@ impl LongPreviewView {
         }
     }
 
-    fn on_save(&mut self, _: &SaveLongPreview, _: &mut Window, cx: &mut Context<Self>) {
-        self.export(true, false, cx);
+    /// 「另存为」：先在系统对话框选路径，取消时什么都不做（不进入保存状态、
+    /// 不显示失败、不改变状态栏）；选定后才把显式目标交给后台写线程。
+    fn save_as(&mut self, copy: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        let owner = Some(crate::platform::hwnd_of(window));
+        match crate::app::prompt_save_as(owner) {
+            Ok(Some(target)) => self.export(true, copy, Some(target), cx),
+            Ok(None) => {}
+            Err(e) => {
+                crate::perf::log_app(&format!("long preview save as: {e}"));
+                self.save_error = Some(e.to_string());
+                crate::app::report_error(&format!("另存为失败：{e}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_save(&mut self, _: &SaveLongPreview, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_as(false, window, cx);
     }
 
     fn on_copy(&mut self, _: &CopyLongPreview, _: &mut Window, cx: &mut Context<Self>) {
-        self.export(false, true, cx);
+        self.export(false, true, None, cx);
     }
 
     fn on_save_and_copy(
         &mut self,
         _: &SaveAndCopyLongPreview,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // The file write runs on a worker thread, so `Ok` here only means the
         // job started. Keep the window open: closing on spawn success would
         // hide a later write failure and leave the user without a file.
-        self.export(true, true, cx);
+        self.save_as(true, window, cx);
     }
 
     fn on_close(&mut self, _: &CloseLongPreview, window: &mut Window, _: &mut Context<Self>) {
@@ -620,14 +652,16 @@ impl LongPreviewView {
                             this.on_copy(&CopyLongPreview, window, cx)
                         }),
                     ))
-                    .child(action_button("preview-save", "保存", false).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.on_save(&SaveLongPreview, window, cx)
-                        }),
-                    ))
                     .child(
-                        action_button("preview-save-copy", "保存并复制", true).on_mouse_down(
+                        action_button("preview-save", "另存为", false).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.on_save(&SaveLongPreview, window, cx)
+                            }),
+                        ),
+                    )
+                    .child(
+                        action_button("preview-save-copy", "另存为并复制", true).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
                                 this.on_save_and_copy(&SaveAndCopyLongPreview, window, cx)

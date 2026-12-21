@@ -42,10 +42,10 @@ use crate::overlay::{OverlayResult, show_overlay};
 use crate::perf::{PerfSession, write_perf_summary};
 use crate::platform::{
     EMERGENCY_QUIT_ID, SingleInstance, TrayCommand, WM_FASTPIN_HOTKEY, WM_FASTPIN_HOTKEY_RECORDED,
-    WM_FASTPIN_PIN_MENU, WM_FASTPIN_SETTINGS, WM_FASTPIN_TRAY_MENU, WM_TRAYICON,
-    action_from_wparam, action_wparam, add_tray_icon, handle_tray, install_ll_hook, load_app_icon,
-    register_emergency_quit, register_fallback_hotkeys, remove_tray_icon, set_dpi_aware,
-    set_hook_target, taskbar_created_message, uninstall_ll_hook, unpack_hotkey,
+    WM_FASTPIN_LONG_DOUBLE_CLICK, WM_FASTPIN_PIN_MENU, WM_FASTPIN_SETTINGS, WM_FASTPIN_TRAY_MENU,
+    WM_TRAYICON, action_from_wparam, action_wparam, add_tray_icon, handle_tray, install_ll_hook,
+    load_app_icon, register_emergency_quit, register_fallback_hotkeys, remove_tray_icon,
+    set_dpi_aware, set_hook_target, taskbar_created_message, uninstall_ll_hook, unpack_hotkey,
     unregister_fallback_hotkeys,
 };
 
@@ -296,7 +296,97 @@ pub(crate) fn capture_region_live(
 /// Pin copy / save: tight BGRA, already composited, no marks to apply. Pins
 /// start from a region crop, so their history records use the region source.
 pub(crate) fn export_pin_pixels(px: Vec<u8>, w: u32, h: u32, write_file: bool, copy: bool) {
-    export_pixels_async(px, w, h, w * 4, write_file, copy, None, "region");
+    export_pixels_async(px, w, h, w * 4, write_file, None, copy, None, "region");
+}
+
+/// Pin Save As: the path was chosen in the system dialog on the UI thread, so
+/// the background writer must replace that exact file instead of renaming it.
+pub(crate) fn export_pin_pixels_saved_as(
+    px: Vec<u8>,
+    w: u32,
+    h: u32,
+    copy: bool,
+    target: SaveAsFile,
+) {
+    export_pixels_async(px, w, h, w * 4, true, Some(target), copy, None, "region");
+}
+
+/// Explicit destination chosen in the Windows Save As dialog. The format is
+/// resolved from the selected extension (or the configured default when the
+/// dialog returns a name without one) before the writer thread starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SaveAsFile {
+    pub path: PathBuf,
+    pub format: crate::config::ImageFormat,
+}
+
+/// Runs the system Save As dialog on the UI thread and resolves the chosen
+/// path to a writer target. `Ok(None)` means the user cancelled; callers must
+/// leave the current capture/pin untouched in that case.
+pub(crate) fn prompt_save_as(owner: Option<HWND>) -> Result<Option<SaveAsFile>> {
+    let mut export = crate::config::get().screenshot.export.clone();
+    // Match auto-save: a configured WebP on a machine without the codec falls
+    // back to PNG for the default name and file type.
+    export.format = crate::codec::effective_format(export.format);
+    let dir = crate::config::screenshot_dir()?;
+    // Make sure the configured folder exists so the dialog actually opens there;
+    // auto-save creates it too, but Save As can be the first write after changing
+    // the location in Settings.
+    let _ = std::fs::create_dir_all(crate::config::extended_path(&dir));
+    let (date, time) = local_stamp();
+    let stem = export.expand_name_for(&date, &time, Some(&dir));
+    let default_name = format!("{stem}.{}", export.format.extension());
+    let Some((path, fallback)) =
+        crate::settings::system::pick_save_file(owner, &dir, &default_name, export.format)?
+    else {
+        return Ok(None);
+    };
+    resolve_save_as_path(path, fallback).map(Some)
+}
+
+fn local_stamp() -> (String, String) {
+    // Local time, not UTC: the name is for the user reading their own folder.
+    // SAFETY: GetLocalTime takes no arguments and returns a SYSTEMTIME by value.
+    let t = unsafe { GetLocalTime() };
+    (
+        format!("{:04}{:02}{:02}", t.wYear, t.wMonth, t.wDay),
+        format!("{:02}{:02}{:02}", t.wHour, t.wMinute, t.wSecond),
+    )
+}
+
+/// Picks the actual encoder from the extension the save dialog returned. A
+/// missing or unknown extension gets the configured fallback appended so the
+/// bytes and the file name never disagree. A typed `.webp` on a machine
+/// without the WIC codec is rejected rather than silently mislabeled.
+fn resolve_save_as_path(path: PathBuf, fallback: crate::config::ImageFormat) -> Result<SaveAsFile> {
+    use crate::config::ImageFormat;
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    let format = match extension.as_deref() {
+        Some("png") => ImageFormat::Png,
+        Some("jpg" | "jpeg") => ImageFormat::Jpeg,
+        Some("webp") => {
+            if crate::codec::format_available(ImageFormat::Webp) {
+                ImageFormat::Webp
+            } else {
+                return Err(Error::new(
+                    "当前系统未安装 WebP 图像扩展，无法另存为 WebP 文件",
+                ));
+            }
+        }
+        _ => {
+            let mut name = path.into_os_string();
+            name.push(".");
+            name.push(fallback.extension());
+            return Ok(SaveAsFile {
+                path: PathBuf::from(name),
+                format: fallback,
+            });
+        }
+    };
+    Ok(SaveAsFile { path, format })
 }
 
 /// Release builds are Windows-subsystem, so a shell-launched process starts with
@@ -1217,6 +1307,10 @@ unsafe extern "system" fn hidden_proc(
             }
             return LRESULT(0);
         }
+        if msg == WM_FASTPIN_LONG_DOUBLE_CLICK {
+            with_gpui_app(crate::overlay::finish_long_capture_from_gesture);
+            return LRESULT(0);
+        }
         if msg == WM_FASTPIN_HOTKEY_RECORDED {
             let hotkey = unpack_hotkey(wparam.0);
             with_gpui_app(move |cx| crate::settings::on_hotkey_recorded(cx, hotkey));
@@ -1431,7 +1525,7 @@ fn take_shot(action: HotkeyAction) -> Result<ShotFlow> {
             let export = crate::config::get().screenshot.export;
             let write_file = export.auto_save;
             let copy = export.auto_copy || !write_file;
-            export_pixels(px, cw, ch, stride, write_file, copy, "fullscreen")?;
+            export_pixels(px, cw, ch, stride, write_file, None, copy, "fullscreen")?;
             let _ = perf.write_log();
             Ok(ShotFlow::Finished)
         }
@@ -1490,6 +1584,7 @@ pub(crate) fn export_annotated_region(
                 ch,
                 stride,
                 result.write_file,
+                result.save_as.clone(),
                 result.copy,
                 marks,
                 source,
@@ -1514,6 +1609,7 @@ fn export_pixels_async(
     ch: u32,
     stride: u32,
     write_file: bool,
+    save_as: Option<SaveAsFile>,
     copy: bool,
     marks: Option<(f64, f64, Vec<Element>)>,
     source: &'static str,
@@ -1531,7 +1627,7 @@ fn export_pixels_async(
         if let Some((ox, oy, marks)) = marks {
             apply_annotations(&mut px, cw, ch, stride, ox, oy, &marks);
         }
-        if let Err(e) = export_pixels(px, cw, ch, stride, write_file, copy, source) {
+        if let Err(e) = export_pixels(px, cw, ch, stride, write_file, save_as, copy, source) {
             crate::perf::log_app(&format!("export failed: {e}"));
             // 合成 / 剪贴板失败之前只有日志文件，用户看到的是窗口一闪消失、
             // 文件也没有。弹框明确告知。写盘失败在写线程里单独上报（见下）。
@@ -1540,12 +1636,14 @@ fn export_pixels_async(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn export_pixels(
     px: Vec<u8>,
     cw: u32,
     ch: u32,
     stride: u32,
     write_file: bool,
+    save_as: Option<SaveAsFile>,
     copy: bool,
     source: &'static str,
 ) -> Result<()> {
@@ -1556,6 +1654,7 @@ fn export_pixels(
         ch,
         stride,
         write_file,
+        save_as,
         copy,
         source,
         None,
@@ -1581,6 +1680,7 @@ pub(crate) fn export_pixels_shared_reported(
         ch,
         stride,
         write_file,
+        None,
         copy,
         "region",
         Some(done.clone()),
@@ -1588,6 +1688,35 @@ pub(crate) fn export_pixels_shared_reported(
     if let Err(e) = &outcome {
         // 写线程已经回报过的结果不会被覆盖：路径预留失败时写线程根本没启动，
         // 剪贴板失败与写盘是独立的两条终态，接收方取到任意一条失败都算如实反馈。
+        let _ = done.send(Err(e.to_string()));
+    }
+    outcome
+}
+
+/// Long-preview Save As: writes to the explicit `target` chosen in the system
+/// dialog, replies on `done` with the real write outcome, and reports synchronous
+/// failures the same way as [`export_pixels_shared_reported`].
+pub(crate) fn export_pixels_shared_reported_to(
+    px: std::sync::Arc<Vec<u8>>,
+    cw: u32,
+    ch: u32,
+    stride: u32,
+    copy: bool,
+    target: SaveAsFile,
+    done: std::sync::mpsc::Sender<std::result::Result<(), String>>,
+) -> Result<()> {
+    let outcome = export_pixels_shared_with_source(
+        px,
+        cw,
+        ch,
+        stride,
+        true,
+        Some(target),
+        copy,
+        "region",
+        Some(done.clone()),
+    );
+    if let Err(e) = &outcome {
         let _ = done.send(Err(e.to_string()));
     }
     outcome
@@ -1603,18 +1732,40 @@ fn export_pixels_shared_with_source(
     ch: u32,
     stride: u32,
     write_file: bool,
+    save_as: Option<SaveAsFile>,
     copy: bool,
     source: &'static str,
     done: Option<std::sync::mpsc::Sender<std::result::Result<(), String>>>,
 ) -> Result<()> {
     if write_file {
-        let mut export = crate::config::get().screenshot.export.clone();
-        // A format this machine cannot encode falls back to PNG, so a config
-        // copied from another PC still saves the screenshot instead of failing.
-        // 设置页用同一个 effective_format 显示当前实际格式，并与这里的回退
-        // 保持一致：本机缺 WebP 时不展示质量滑块、提示实际写的是 PNG。
-        export.format = crate::codec::effective_format(export.format);
-        let (path, temp) = default_image_path(&export)?;
+        let export = crate::config::get().screenshot.export.clone();
+        // A format this machine cannot encode falls back to PNG for automatic
+        // names. Explicit Save As targets already carry the format their chosen
+        // extension needs (or were resolved to PNG by the caller).
+        let (path, temp, format, overwrite) = match save_as {
+            Some(target) => {
+                let dir = target
+                    .path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let temp = dir.join(format!(
+                    "{IMAGE_TMP_PREFIX}{}-{seq}.{}",
+                    std::process::id(),
+                    target.format.extension()
+                ));
+                (target.path, temp, target.format, true)
+            }
+            None => {
+                let mut auto = export.clone();
+                auto.format = crate::codec::effective_format(auto.format);
+                let (path, temp) = default_image_path(&auto)?;
+                (path, temp, auto.format, false)
+            }
+        };
+        let quality = export.clamped_quality();
         let px_file = px.clone();
         std::thread::spawn(move || {
             // SAFETY: CoInitializeEx on a freshly spawned thread that has no apartment yet;
@@ -1627,21 +1778,21 @@ fn export_pixels_shared_with_source(
             }
             // 先写临时文件、成功后再原子 rename：进程在写盘中途被关闭时，目标
             // 路径不会出现 0 字节或半截 PNG；残留的临时文件由启动时 sweep 清理。
-            let written = write_image_atomically(&temp, &path, |p| {
-                write_image_file(
-                    p,
-                    export.format,
-                    export.clamped_quality(),
-                    &px_file,
-                    cw,
-                    ch,
-                    stride,
-                )
-            });
+            // Save As 的目标已由系统对话框确认覆盖，必须替换用户选定的路径，
+            // 不能像自动命名那样改出 `_2` 后缀。
+            let write_temp =
+                |p: &Path| write_image_file(p, format, quality, &px_file, cw, ch, stride);
+            let written = if overwrite {
+                write_image_atomically_overwrite(&temp, &path, write_temp)
+            } else {
+                write_image_atomically(&temp, &path, write_temp)
+            };
             let published = match written {
                 Ok(p) => p,
                 Err(e) => {
-                    release_reserved_path(&path);
+                    if !overwrite {
+                        release_reserved_path(&path);
+                    }
                     crate::perf::log_app(&format!("image write failed: {e}"));
                     // 这是导出线程里的失败，用户看不到日志文件。弹窗明确告知，
                     // 同时回传给长截图预览（若有）更新状态。
@@ -1656,13 +1807,7 @@ fn export_pixels_shared_with_source(
             // byte-identical (and uses the same format/extension) without a
             // second encode. Failures here never affect the save itself.
             if let Ok(bytes) = std::fs::read(&published) {
-                crate::history::record_saved_image(
-                    &bytes,
-                    export.format.extension(),
-                    cw,
-                    ch,
-                    source,
-                );
+                crate::history::record_saved_image(&bytes, format.extension(), cw, ch, source);
             }
             // 真正写盘成功后再回报，绝不提前置「已保存」。
             if let Some(done) = &done {
@@ -1721,11 +1866,7 @@ fn default_image_path(export: &crate::config::Export) -> Result<(PathBuf, PathBu
     // 否则深 save_dir + 长文件名会在 create_dir_all / 写盘时撞上 MAX_PATH。
     let dir = crate::config::extended_path(&crate::config::screenshot_dir()?);
     std::fs::create_dir_all(&dir)?;
-    // Local time, not UTC: the name is for the user reading their own folder.
-    // SAFETY: GetLocalTime takes no arguments and returns a SYSTEMTIME by value.
-    let t = unsafe { GetLocalTime() };
-    let date = format!("{:04}{:02}{:02}", t.wYear, t.wMonth, t.wDay);
-    let time = format!("{:02}{:02}{:02}", t.wHour, t.wMinute, t.wSecond);
+    let (date, time) = local_stamp();
     // 文件名主干按目录剩余预算截断，与长路径前缀一起双保险。
     let stem = export.expand_name_for(&date, &time, Some(&dir));
     let extension = export.format.extension();
@@ -1776,6 +1917,43 @@ fn write_image_atomically(
             Err(e)
         }
     }
+}
+
+/// Save As variant of [`write_image_atomically`]: the system dialog already
+/// confirmed overwriting `target`, so publish replaces that exact path and
+/// never invents a `_2` suffix. The temp file is written and cleaned up the
+/// same way, so a failed encode still never truncates the existing target.
+fn write_image_atomically_overwrite(
+    temp: &Path,
+    target: &Path,
+    write: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
+    let temp = crate::config::extended_path(temp);
+    if let Err(e) = write(&temp) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e);
+    }
+    match publish_image_overwrite(&temp, target) {
+        Ok(published) => Ok(published),
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(e)
+        }
+    }
+}
+
+/// Replaces `target` with `temp` via rename. `std::fs::rename` maps to
+/// MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows, so the replacement is
+/// atomic and fails cleanly (leaving the old file intact) if the target is
+/// locked or read-only.
+fn publish_image_overwrite(temp: &Path, target: &Path) -> Result<PathBuf> {
+    let temp = crate::config::extended_path(temp);
+    let io_target = crate::config::extended_path(target);
+    if let Some(parent) = io_target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::rename(&temp, &io_target)?;
+    Ok(target.to_path_buf())
 }
 
 /// 把写完的临时文件发布到目标路径：目标不存在就直接 rename；若被进程外占用
@@ -1988,6 +2166,74 @@ mod tests {
         );
         assert!(!temp3.exists(), "失败后应删除临时文件");
         assert!(!missing.exists(), "失败后不应留下目标文件");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_save_as_path_picks_format_from_extension_or_fallback() {
+        use crate::config::ImageFormat;
+        let dir = std::env::temp_dir();
+        let png = resolve_save_as_path(dir.join("shot.PNG"), ImageFormat::Jpeg).unwrap();
+        assert_eq!(png.format, ImageFormat::Png);
+        assert_eq!(png.path, dir.join("shot.PNG"));
+
+        let jpg = resolve_save_as_path(dir.join("shot.jpeg"), ImageFormat::Png).unwrap();
+        assert_eq!(jpg.format, ImageFormat::Jpeg);
+
+        // Missing extension gets the configured format appended, so the bytes
+        // and the file name always agree.
+        let bare = resolve_save_as_path(dir.join("shot"), ImageFormat::Jpeg).unwrap();
+        assert_eq!(bare.format, ImageFormat::Jpeg);
+        assert_eq!(bare.path, dir.join("shot.jpg"));
+
+        let unknown = resolve_save_as_path(dir.join("shot.bmp"), ImageFormat::Png).unwrap();
+        assert_eq!(unknown.format, ImageFormat::Png);
+        assert_eq!(unknown.path, dir.join("shot.bmp.png"));
+
+        let webp = resolve_save_as_path(dir.join("shot.webp"), ImageFormat::Png);
+        if crate::codec::format_available(ImageFormat::Webp) {
+            let webp = webp.expect("WebP extension is usable when the codec exists");
+            assert_eq!(webp.format, ImageFormat::Webp);
+        } else {
+            assert!(
+                webp.is_err(),
+                "missing WebP codec must be rejected, not mislabeled"
+            );
+        }
+    }
+
+    #[test]
+    fn write_image_atomically_overwrite_replaces_the_chosen_target() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("atomic-overwrite-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let target = dir.join("chosen.png");
+        std::fs::write(&target, b"old").expect("seed existing file");
+        let temp = dir.join(format!("{IMAGE_TMP_PREFIX}{}-0.png", std::process::id()));
+
+        let published = write_image_atomically_overwrite(&temp, &target, |p| {
+            std::fs::write(p, b"new").map_err(|e| Error::new(e.to_string()))
+        })
+        .expect("overwrite publish should succeed");
+        assert_eq!(published, target, "Save As must replace the chosen path");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new".to_vec());
+        assert!(!temp.exists());
+        assert!(
+            !dir.join("chosen_2.png").exists(),
+            "no _2 suffix for Save As"
+        );
+
+        // A failed encode leaves the target untouched and cleans the temp file.
+        let temp2 = dir.join(format!("{IMAGE_TMP_PREFIX}{}-1.png", std::process::id()));
+        assert!(
+            write_image_atomically_overwrite(&temp2, &target, |_| Err(Error::new("encode failed")))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"new".to_vec());
+        assert!(!temp2.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

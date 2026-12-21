@@ -5,19 +5,21 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use windows::Win32::Foundation::ERROR_CANCELLED;
+use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
-    SIGDN_FILESYSPATH, ShellExecuteW,
+    FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+    FOS_STRICTFILETYPES, FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog,
+    IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
 
-use crate::config::shell_path;
+use crate::config::{ImageFormat, shell_path};
 use crate::error::{Error, Result};
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -493,6 +495,115 @@ pub fn pick_image(current: &Path) -> Result<Option<PathBuf>> {
         CoTaskMemFree(Some(pw.0 as *const _));
         Ok(Some(PathBuf::from(
             text.map_err(|e| Error::new(e.to_string()))?,
+        )))
+    }
+}
+
+fn save_filter_label(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "PNG 图片 (*.png)",
+        ImageFormat::Jpeg => "JPG 图片 (*.jpg;*.jpeg)",
+        ImageFormat::Webp => "WebP 图片 (*.webp)",
+    }
+}
+
+fn save_filter_pattern(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "*.png",
+        ImageFormat::Jpeg => "*.jpg;*.jpeg",
+        ImageFormat::Webp => "*.webp",
+    }
+}
+
+/// Save-as picker for screenshots, long previews and pins. `Ok(None)` is the
+/// user pressing cancel, which must not read as a failure. `owner` becomes the
+/// dialog's owner window so a topmost capture overlay cannot hide it.
+pub fn pick_save_file(
+    owner: Option<HWND>,
+    current_dir: &Path,
+    default_name: &str,
+    format: ImageFormat,
+) -> Result<Option<(PathBuf, ImageFormat)>> {
+    let formats: Vec<ImageFormat> = ImageFormat::ALL
+        .into_iter()
+        .filter(|f| crate::codec::format_available(*f))
+        .collect();
+    // Keep the wide buffers alive for as long as the COMDLG_FILTERSPEC slice
+    // points into them.
+    let filter_names: Vec<Vec<u16>> = formats
+        .iter()
+        .map(|f| wide(save_filter_label(*f)))
+        .collect();
+    let filter_specs: Vec<Vec<u16>> = formats
+        .iter()
+        .map(|f| wide(save_filter_pattern(*f)))
+        .collect();
+    let filters: Vec<COMDLG_FILTERSPEC> = filter_names
+        .iter()
+        .zip(&filter_specs)
+        .map(|(name, spec)| COMDLG_FILTERSPEC {
+            pszName: PCWSTR(name.as_ptr()),
+            pszSpec: PCWSTR(spec.as_ptr()),
+        })
+        .collect();
+
+    // SAFETY: called from gpui UI-thread handlers, a thread gpui OleInitialize'd as
+    // STA (assumed, not checked here). `filters` and the wide strings behind it
+    // outlive Show; `start` outlives SHCreateItemFromParsingName; the GetDisplayName
+    // string is copied, then freed once with CoTaskMemFree.
+    unsafe {
+        let dialog: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(
+            dialog.GetOptions()?
+                | FOS_FORCEFILESYSTEM
+                | FOS_OVERWRITEPROMPT
+                | FOS_NOCHANGEDIR
+                | FOS_PATHMUSTEXIST
+                | FOS_STRICTFILETYPES,
+        )?;
+        if !filters.is_empty() {
+            dialog.SetFileTypes(&filters)?;
+            let index = formats.iter().position(|f| *f == format).unwrap_or(0) as u32 + 1;
+            let _ = dialog.SetFileTypeIndex(index);
+        }
+        // Open where the app normally saves. A path that no longer exists just
+        // leaves the dialog at the shell default. SHCreateItemFromParsingName
+        // 同样不解析 `\\?\`，先还原成普通路径，否则初始目录会被悄悄忽略。
+        let start = wide(&shell_path(current_dir).display().to_string());
+        if let Ok(item) =
+            SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(start.as_ptr()), None)
+        {
+            let _ = dialog.SetFolder(&item);
+        }
+        let title = wide("另存为");
+        let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+        let extension = wide(format.extension());
+        let _ = dialog.SetDefaultExtension(PCWSTR(extension.as_ptr()));
+        let name = wide(default_name);
+        let _ = dialog.SetFileName(PCWSTR(name.as_ptr()));
+        if let Err(e) = dialog.Show(owner) {
+            if e.code() == ERROR_CANCELLED.to_hresult() {
+                return Ok(None);
+            }
+            return Err(e.into());
+        }
+        let pw = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        // Freed before the `?`: an early return here would leak the COM string.
+        let text = pw.to_string();
+        CoTaskMemFree(Some(pw.0 as *const _));
+        // If the dialog returned a name without an extension (rare, but possible
+        // when the user typed one and the shell did not append it), the fallback
+        // must follow the file-type filter the user actually picked.
+        let selected = dialog
+            .GetFileTypeIndex()
+            .ok()
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| formats.get(i.saturating_sub(1)).copied())
+            .unwrap_or(format);
+        Ok(Some((
+            PathBuf::from(text.map_err(|e| Error::new(e.to_string()))?),
+            selected,
         )))
     }
 }

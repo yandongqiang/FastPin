@@ -1583,7 +1583,7 @@ pub enum ClickAction {
     Complete,
     /// 复制图片到剪贴板。
     Copy,
-    /// 保存图片到文件。
+    /// 另存为图片到所选文件（弹出 Windows 保存对话框）。
     Save,
 }
 
@@ -1604,7 +1604,7 @@ impl ClickAction {
             Self::None => "无",
             Self::Complete => "完成截屏",
             Self::Copy => "复制到剪贴板",
-            Self::Save => "保存到文件",
+            Self::Save => "另存为",
         }
     }
 }

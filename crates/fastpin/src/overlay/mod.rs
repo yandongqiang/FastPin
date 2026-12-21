@@ -137,6 +137,19 @@ pub struct OverlayView {
     long_seq: u64,
 }
 
+/// Route a long-capture double-click detected by the low-level mouse hook into
+/// the live overlay view's finish path. The selection is click-through, so the
+/// overlay never receives that gesture as a normal mouse event.
+pub(crate) fn finish_long_capture_from_gesture(cx: &mut App) {
+    if let Some(handle) = OVERLAY_WINDOW.with(|s| *s.borrow()) {
+        let _ = handle.update(cx, |view, window, cx| {
+            if view.visible && view.phase == Phase::LongCapturing {
+                view.finish_long_capture(window, cx);
+            }
+        });
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
     Selecting,

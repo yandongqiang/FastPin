@@ -1,22 +1,26 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU32, Ordering};
 
 use arc_swap::ArcSwapOption;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey,
-    UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, GetDoubleClickTime, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, PostMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, GetSystemMetrics, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED,
+    MSLLHOOKSTRUCT, PostMessageW, SM_CXDOUBLECLK, SM_CYDOUBLECLK, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::hotkey::{
     Hotkey, HotkeyAction, HotkeyBindings, KeyEvent, VK_SNAPSHOT, decide, hotkey_from_mask,
     is_modifier_vk, key_event_from_mask, modifier_mask, vk_name,
 };
-use crate::platform::{WM_FASTPIN_HOTKEY, WM_FASTPIN_HOTKEY_RECORDED};
+use crate::platform::{
+    WM_FASTPIN_HOTKEY, WM_FASTPIN_HOTKEY_RECORDED, WM_FASTPIN_LONG_DOUBLE_CLICK,
+};
 
 const VK_ESCAPE: u16 = 0x1B;
 
@@ -36,6 +40,24 @@ static BINDINGS: ArcSwapOption<HotkeyBindings> = ArcSwapOption::const_empty();
 /// 修饰键再松 PrtSc，抬键现场读不到修饰键；同一时刻只有一个 PrtSc 动作在途，
 /// 单个 AtomicU8 足够，swap 保证读与清一步完成。
 static PRTSC_MODS: AtomicU8 = AtomicU8::new(0);
+
+/// Low-level mouse hook that turns a double-click on the click-through long
+/// capture selection into "finish". Armed only while a long capture runs, with
+/// the current hole rect stored separately so the callback never locks.
+static LONG_MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
+static LONG_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LONG_MOUSE_LEFT: AtomicI32 = AtomicI32::new(0);
+static LONG_MOUSE_TOP: AtomicI32 = AtomicI32::new(0);
+static LONG_MOUSE_RIGHT: AtomicI32 = AtomicI32::new(0);
+static LONG_MOUSE_BOTTOM: AtomicI32 = AtomicI32::new(0);
+static LONG_LAST_DOWN_VALID: AtomicBool = AtomicBool::new(false);
+static LONG_LAST_DOWN_TIME: AtomicU32 = AtomicU32::new(0);
+static LONG_LAST_DOWN_X: AtomicI32 = AtomicI32::new(0);
+static LONG_LAST_DOWN_Y: AtomicI32 = AtomicI32::new(0);
+/// Set when the second press of a double-click was swallowed; the matching
+/// release is swallowed too and posts the finish request, so the page never
+/// sees a half-click and the capture finishes only after the button is up.
+static LONG_PENDING_FINISH: AtomicBool = AtomicBool::new(false);
 
 pub fn set_hook_target(hwnd: HWND, bindings: HotkeyBindings) {
     TARGET.store(hwnd.0 as isize, Ordering::SeqCst);
@@ -259,6 +281,156 @@ pub fn uninstall_ll_hook() {
     }
 }
 
+/// Arms / moves the long-capture double-click detector. The rect is the current
+/// click-through hole in screen coordinates, so only a double-click inside the
+/// selection (not on the bar, which receives normal overlay events) completes.
+pub fn arm_long_double_click(rect: (i32, i32, i32, i32)) {
+    LONG_MOUSE_LEFT.store(rect.0, Ordering::SeqCst);
+    LONG_MOUSE_TOP.store(rect.1, Ordering::SeqCst);
+    LONG_MOUSE_RIGHT.store(rect.2, Ordering::SeqCst);
+    LONG_MOUSE_BOTTOM.store(rect.3, Ordering::SeqCst);
+    LONG_MOUSE_ACTIVE.store(true, Ordering::SeqCst);
+    if LONG_MOUSE_HOOK.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    LONG_LAST_DOWN_VALID.store(false, Ordering::SeqCst);
+    LONG_PENDING_FINISH.store(false, Ordering::SeqCst);
+    // SAFETY: FFI only. `long_mouse_proc` has the HOOKPROC ABI; a WH_MOUSE_LL
+    // hook may pass a null hMod with thread id 0 and is dispatched on this UI
+    // thread's message loop. The returned handle is owned via LONG_MOUSE_HOOK.
+    unsafe {
+        match SetWindowsHookExW(WH_MOUSE_LL, Some(long_mouse_proc), None, 0) {
+            Ok(h) => {
+                LONG_MOUSE_HOOK.store(h.0 as isize, Ordering::SeqCst);
+            }
+            Err(e) => {
+                crate::perf::log_app(&format!("long-capture double-click hook unavailable: {e}"));
+            }
+        }
+    }
+}
+
+/// Stops the long-capture double-click detector. Idempotent and safe to call
+/// from every long-capture teardown path.
+pub fn disarm_long_double_click() {
+    LONG_MOUSE_ACTIVE.store(false, Ordering::SeqCst);
+    LONG_LAST_DOWN_VALID.store(false, Ordering::SeqCst);
+    LONG_PENDING_FINISH.store(false, Ordering::SeqCst);
+    let h = LONG_MOUSE_HOOK.swap(0, Ordering::SeqCst);
+    if h != 0 {
+        // SAFETY: `h` was swapped out of LONG_MOUSE_HOOK (nonzero, from a
+        // successful SetWindowsHookExW), so it is unhooked exactly once.
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(h as *mut _));
+        }
+    }
+}
+
+/// Whether `(x, y)` lies inside the half-open rect.
+fn point_in_rect(x: i32, y: i32, left: i32, top: i32, right: i32, bottom: i32) -> bool {
+    x >= left && x < right && y >= top && y < bottom
+}
+
+/// One press sample for the double-click test.
+#[derive(Clone, Copy)]
+struct ClickSample {
+    time: u32,
+    x: i32,
+    y: i32,
+}
+
+/// Second click test: within the system double-click time and the system
+/// double-click rectangle around the first press.
+fn is_double_click(
+    prev: ClickSample,
+    now: ClickSample,
+    interval_ms: u32,
+    cx: i32,
+    cy: i32,
+) -> bool {
+    let dx = (i64::from(now.x) - i64::from(prev.x)).abs();
+    let dy = (i64::from(now.y) - i64::from(prev.y)).abs();
+    now.time.wrapping_sub(prev.time) <= interval_ms
+        && dx <= i64::from(cx.max(1))
+        && dy <= i64::from(cy.max(1))
+}
+
+/// Low-level mouse hook for the long-capture double-click gesture.
+///
+/// # Safety
+/// WH_MOUSE_LL callback, called only by the OS on the installing thread. For
+/// `code >= 0` (HC_ACTION) `lparam` points to an MSLLHOOKSTRUCT valid for this call.
+unsafe extern "system" fn long_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: caller contract documented above; the OS supplies a valid
+    // MSLLHOOKSTRUCT for lparam on HC_ACTION, valid for this call only.
+    unsafe {
+        if code >= 0 && lparam.0 != 0 {
+            let msg = wparam.0 as u32;
+            if msg == WM_LBUTTONUP && LONG_PENDING_FINISH.swap(false, Ordering::SeqCst) {
+                // SAFETY: FFI only; PostMessageW takes any HWND value and fails
+                // harmlessly if the hidden target is gone.
+                let _ = PostMessageW(
+                    Some(hook_target()),
+                    WM_FASTPIN_LONG_DOUBLE_CLICK,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+                return LRESULT(1);
+            }
+            if LONG_MOUSE_ACTIVE.load(Ordering::SeqCst)
+                && (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK)
+            {
+                let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                // Synthetic input belongs to the app (e.g. Copy/selection
+                // automation), never to this gesture.
+                if (info.flags & LLMHF_INJECTED) == 0 {
+                    let left = LONG_MOUSE_LEFT.load(Ordering::SeqCst);
+                    let top = LONG_MOUSE_TOP.load(Ordering::SeqCst);
+                    let right = LONG_MOUSE_RIGHT.load(Ordering::SeqCst);
+                    let bottom = LONG_MOUSE_BOTTOM.load(Ordering::SeqCst);
+                    if point_in_rect(info.pt.x, info.pt.y, left, top, right, bottom) {
+                        let interval = GetDoubleClickTime();
+                        let cx = GetSystemMetrics(SM_CXDOUBLECLK);
+                        let cy = GetSystemMetrics(SM_CYDOUBLECLK);
+                        let prev_valid = LONG_LAST_DOWN_VALID.load(Ordering::SeqCst);
+                        let double = msg == WM_LBUTTONDBLCLK
+                            || (prev_valid
+                                && is_double_click(
+                                    ClickSample {
+                                        time: LONG_LAST_DOWN_TIME.load(Ordering::SeqCst),
+                                        x: LONG_LAST_DOWN_X.load(Ordering::SeqCst),
+                                        y: LONG_LAST_DOWN_Y.load(Ordering::SeqCst),
+                                    },
+                                    ClickSample {
+                                        time: info.time,
+                                        x: info.pt.x,
+                                        y: info.pt.y,
+                                    },
+                                    interval,
+                                    cx,
+                                    cy,
+                                ));
+                        if double {
+                            LONG_LAST_DOWN_VALID.store(false, Ordering::SeqCst);
+                            LONG_PENDING_FINISH.store(true, Ordering::SeqCst);
+                            // Swallow the second press; its release posts the
+                            // finish request and is swallowed too.
+                            return LRESULT(1);
+                        }
+                        LONG_LAST_DOWN_VALID.store(true, Ordering::SeqCst);
+                        LONG_LAST_DOWN_TIME.store(info.time, Ordering::SeqCst);
+                        LONG_LAST_DOWN_X.store(info.pt.x, Ordering::SeqCst);
+                        LONG_LAST_DOWN_Y.store(info.pt.y, Ordering::SeqCst);
+                    } else {
+                        LONG_LAST_DOWN_VALID.store(false, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+        CallNextHookEx(None, code, wparam, lparam)
+    }
+}
+
 /// Action hook for the capture hotkeys.
 ///
 /// # Safety
@@ -461,4 +633,73 @@ pub fn unregister_fallback_hotkeys(hwnd: HWND) {
         let _ = UnregisterHotKey(Some(hwnd), EMERGENCY_QUIT_ID);
     }
     crate::hotkey::note_emergency_quit_registered(false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ClickSample, is_double_click, point_in_rect};
+
+    fn at(time: u32, x: i32, y: i32) -> ClickSample {
+        ClickSample { time, x, y }
+    }
+
+    #[test]
+    fn rect_hit_test_is_half_open() {
+        assert!(point_in_rect(10, 20, 10, 20, 30, 40));
+        assert!(point_in_rect(29, 39, 10, 20, 30, 40));
+        assert!(!point_in_rect(30, 20, 10, 20, 30, 40));
+        assert!(!point_in_rect(10, 40, 10, 20, 30, 40));
+        assert!(!point_in_rect(9, 20, 10, 20, 30, 40));
+    }
+
+    #[test]
+    fn double_click_needs_both_time_and_distance() {
+        // Within 500 ms and 4 px in both axes: a double click.
+        assert!(is_double_click(
+            at(1000, 100, 200),
+            at(1200, 104, 196),
+            500,
+            4,
+            4
+        ));
+        // Too late.
+        assert!(!is_double_click(
+            at(1000, 100, 200),
+            at(1501, 100, 200),
+            500,
+            4,
+            4
+        ));
+        // Too far on either axis.
+        assert!(!is_double_click(
+            at(1000, 100, 200),
+            at(1100, 105, 200),
+            500,
+            4,
+            4
+        ));
+        assert!(!is_double_click(
+            at(1000, 100, 200),
+            at(1100, 100, 205),
+            500,
+            4,
+            4
+        ));
+        // Tick wrap-around still counts as recent.
+        assert!(is_double_click(
+            at(u32::MAX - 50, 10, 10),
+            at(20, 10, 10),
+            500,
+            4,
+            4
+        ));
+        // Degenerate system metrics are treated as at least one pixel.
+        assert!(is_double_click(
+            at(1000, 10, 10),
+            at(1100, 11, 10),
+            500,
+            0,
+            0
+        ));
+    }
 }

@@ -4,9 +4,10 @@ mod tray;
 pub(crate) mod tray_menu;
 
 pub use hook::{
-    EMERGENCY_QUIT_ID, action_from_wparam, action_wparam, apply_bindings, hook_target,
-    install_ll_hook, register_emergency_quit, register_fallback_hotkeys, set_hook_target,
-    start_recording, stop_recording, uninstall_ll_hook, unpack_hotkey, unregister_fallback_hotkeys,
+    EMERGENCY_QUIT_ID, action_from_wparam, action_wparam, apply_bindings, arm_long_double_click,
+    disarm_long_double_click, hook_target, install_ll_hook, register_emergency_quit,
+    register_fallback_hotkeys, set_hook_target, start_recording, stop_recording, uninstall_ll_hook,
+    unpack_hotkey, unregister_fallback_hotkeys,
 };
 pub use instance::SingleInstance;
 pub use tray::{
@@ -46,6 +47,9 @@ pub const WM_FASTPIN_PIN_MENU: u32 = WM_APP + 4;
 /// out our popup's modal loop — which is what leaves explorer's "busy" cursor
 /// (hourglass) stuck on screen for the whole menu.
 pub const WM_FASTPIN_TRAY_MENU: u32 = WM_APP + 5;
+/// Posted by the long-capture mouse hook when the user double-clicks inside
+/// the click-through selection; the overlay then finishes the stitch.
+pub const WM_FASTPIN_LONG_DOUBLE_CLICK: u32 = WM_APP + 6;
 /// Overlay-interactive sentinel. The value is fixed by the vendored gpui patch
 /// (`Window::on_app_ready_sentinel`) — changing it here alone breaks the T7 mark.
 pub const WM_APP_READY_SENTINEL: u32 = WM_APP + 32;

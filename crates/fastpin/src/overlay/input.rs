@@ -306,8 +306,9 @@ impl OverlayView {
                 true
             }
             ClickAction::Save => {
-                self.export_selection_and_finish(true, false, window, cx);
-                true
+                self.save(window, cx);
+                // Cancelling the Save As dialog leaves the overlay open.
+                !self.visible
             }
         }
     }
@@ -589,6 +590,7 @@ impl OverlayView {
         Some(OverlayResult {
             confirmed: true,
             write_file,
+            save_as: None,
             copy,
             x: x as u32,
             y: y as u32,
@@ -611,9 +613,10 @@ impl OverlayView {
             cx.notify();
             return;
         }
-        // The C# build ignores Enter mid-capture: 完成 on the bar is the only
-        // way out with pixels, so a stray Enter cannot end a scroll early.
+        // Mid-capture Enter finishes the stitch (same as the completed bar's 完成
+        // button); Esc / right-click still cancel.
         if self.phase == Phase::LongCapturing {
+            self.finish_long_capture(window, cx);
             return;
         }
         self.confirm(window, cx);

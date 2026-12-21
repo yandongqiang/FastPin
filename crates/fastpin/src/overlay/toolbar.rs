@@ -548,7 +548,7 @@ pub fn label(id: &str) -> &'static str {
         LONG_CAPTURE => "长截图",
         RECORD => "录屏",
         PIN => "钉住",
-        SAVE => "保存",
+        SAVE => "另存为",
         COMPLETE => "完成",
         CANCEL => "取消",
         PROP_STROKE => "线框开关",
@@ -1487,6 +1487,7 @@ mod tests {
         for id in PHASE1_ITEMS {
             assert!(!label(id).is_empty(), "{id}");
         }
+        assert_eq!(label(SAVE), "另存为");
     }
 
     /// OCR / 表格 / 公式三个老 id 现在共享「识别」标签，且表格 / 公式

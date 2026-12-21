@@ -410,7 +410,7 @@ pub const ROWS: &[RowMeta] = &[
     RowMeta {
         page: Page::Output,
         title: "保存位置",
-        desc: "工具栏的保存按钮把导出的图片写到这里。",
+        desc: "自动保存把截图写到这里，也是「另存为」对话框的默认目录。",
     },
     RowMeta {
         page: Page::Output,

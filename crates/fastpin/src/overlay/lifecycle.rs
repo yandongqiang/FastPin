@@ -3,7 +3,7 @@
 use super::*;
 
 /// 完成 / Enter 按「输出」页的两个独立开关决定是否写文件与复制；
-/// 工具栏的保存按钮另有语义，只写文件、不复制（见 `save`）。
+/// 工具栏的「另存为」按钮总是弹出系统保存对话框、只写文件、不复制（见 `save`）。
 fn complete_export_flags() -> (bool, bool) {
     let export = crate::config::get().screenshot.export;
     (export.auto_save, export.auto_copy)
@@ -34,6 +34,9 @@ thread_local! {
 pub(crate) struct OverlayResult {
     pub confirmed: bool,
     pub write_file: bool,
+    /// Explicit destination from the Save As dialog. `None` keeps the automatic
+    /// screenshot-folder naming used by 完成/自动保存.
+    pub save_as: Option<crate::app::SaveAsFile>,
     pub copy: bool,
     pub x: u32,
     pub y: u32,
@@ -46,6 +49,7 @@ pub(super) fn empty_result() -> OverlayResult {
     OverlayResult {
         confirmed: false,
         write_file: false,
+        save_as: None,
         copy: false,
         x: 0,
         y: 0,
@@ -411,17 +415,31 @@ impl OverlayView {
     }
 
     pub(super) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
         let Some(mut result) = self.result_from_current() else {
             return;
         };
+        // Ask for the destination before touching the overlay: cancelling the
+        // system dialog must keep the selection and annotations on screen.
+        let save_as = match crate::app::prompt_save_as(Some(crate::platform::hwnd_of(window))) {
+            Ok(Some(target)) => target,
+            Ok(None) => return,
+            Err(e) => {
+                crate::app::report_error(&format!("另存为失败：{e}"));
+                return;
+            }
+        };
         result.copy = false;
         result.write_file = true;
+        result.save_as = Some(save_as);
         let source = self.capture_source();
         if let Some(cap) = self.cap.as_ref() {
             crate::app::export_annotated_region(cx, cap, &result, source);
         }
-        // 「保存」即结束本次截图：不 finish 的话覆盖层保持可见、BUSY 不清，
-        // 用户随后点「完成」会再导出一次同一张图，写两份文件。
+        // 「另存为」即结束本次截图：不 finish 的话覆盖层保持可见、BUSY 不清，
+        // 用户随后点「完成」会再导出一次同一张图，写两份文件。取消已在上面返回。
         self.finish(empty_result(), window, cx);
     }
 

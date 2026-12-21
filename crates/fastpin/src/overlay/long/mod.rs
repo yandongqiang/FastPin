@@ -427,6 +427,14 @@ fn should_clear_long_passthrough(captured_seq: u64, current_seq: u64, new_sessio
 /// long-capture bar clickable, and stops painting the stale freeze over the
 /// page the user is scrolling.
 pub(super) fn set_long_passthrough(hwnd: HWND, rect: Option<RECT>) {
+    // The selection is click-through, so the overlay itself never sees a
+    // double-click inside it. Keep the low-level mouse hook armed with exactly
+    // the click-through hole: any clear/disarm path turns it off, and moving
+    // the hole (preview/hover growth, bar relocation) updates its rect.
+    match rect {
+        Some(r) => crate::platform::arm_long_double_click((r.left, r.top, r.right, r.bottom)),
+        None => crate::platform::disarm_long_double_click(),
+    }
     // SAFETY: `hwnd` is the overlay window (a stale handle just makes the calls fail).
     // `full` is handed to SetWindowRgn, which owns it on success; `hole` and a rejected
     // `full` are deleted here, so no region leaks or is freed twice.
@@ -538,6 +546,31 @@ fn focus_window_under(overlay: HWND, pt: POINT) -> Option<HWND> {
 }
 
 impl OverlayView {
+    /// Recomputes the click-through hole from the bar's current *real* height
+    /// (preview and hover preview can make it hundreds of logical pixels tall)
+    /// and applies it, together with the double-click detector's rect. Every
+    /// place that changes the bar's layout calls this so the button row can
+    /// never end up inside the click-through region.
+    pub(super) fn refresh_long_passthrough(&self, window: &Window) -> Option<RECT> {
+        let state = self.long.as_ref()?;
+        let scale = window.scale_factor().max(0.01);
+        let est_w = bar::long_bar_est_width(&state.status, scale);
+        let (pos, bar_h) = self.long_bar_placement(scale, est_w, self.active_monitor_rect());
+        let hole = RECT {
+            left: state.abs_x,
+            top: state.abs_y,
+            right: state.abs_x + state.w as i32,
+            bottom: state.abs_y + state.h as i32,
+        };
+        let rect = hole_clear_of_bar(
+            hole,
+            self.origin_y + pos.y.floor() as i32,
+            self.origin_y + (pos.y + bar_h).ceil() as i32,
+        );
+        set_long_passthrough(crate::platform::hwnd_of(window), Some(rect));
+        Some(rect)
+    }
+
     /// Enters scrolling capture on the current selection (the C#
     /// `LongCapture_Click`): the toolbar swaps for the long-capture bar, the
     /// selection turns click-through so the app beneath can scroll, and a poll
@@ -708,19 +741,6 @@ impl OverlayView {
         if let Some(state) = self.long.as_mut() {
             state.hover.set_enabled(true);
         }
-        let (bar, bar_h) =
-            self.long_bar_placement(window.scale_factor(), 0.0, self.active_monitor_rect());
-        let rect = hole_clear_of_bar(
-            RECT {
-                left: abs_x,
-                top: abs_y,
-                right: abs_x + result.w as i32,
-                bottom: abs_y + result.h as i32,
-            },
-            self.origin_y + bar.y as i32,
-            self.origin_y + (bar.y + bar_h).ceil() as i32,
-        );
-        set_long_passthrough(crate::platform::hwnd_of(window), Some(rect));
         let center = POINT {
             x: abs_x + result.w as i32 / 2,
             y: abs_y + result.h as i32 / 2,
@@ -743,6 +763,7 @@ impl OverlayView {
                 }
             }
         }
+        self.refresh_long_passthrough(window);
         self.spawn_long_poll(session_gen, cx);
         cx.notify();
     }
@@ -808,10 +829,18 @@ impl OverlayView {
                     })
                     .unwrap_or(LONG_POLL);
                 cx.background_executor().timer(interval).await;
-                match this.update(cx, |this, cx| this.long_tick(session_gen, cx)) {
-                    Ok(true) => {}
-                    // View gone, session over, or the cap stopped the polling.
-                    _ => break,
+                let keep_going = cx.update(|cx| {
+                    let Some(handle) = OVERLAY_WINDOW.with(|s| *s.borrow()) else {
+                        return false;
+                    };
+                    handle
+                        .update(cx, |this, window, cx| {
+                            this.long_tick(session_gen, window, cx)
+                        })
+                        .unwrap_or(false)
+                });
+                if !keep_going {
+                    break;
                 }
             }
         })
@@ -826,7 +855,7 @@ impl OverlayView {
     /// context is single-threaded, so the staging `Map` cannot move), then
     /// applies the verdict of the previous frame. All of normalize, gray, SAD,
     /// stitch and the diag write happen on the worker (P1-01).
-    fn long_tick(&mut self, session_gen: u64, cx: &mut Context<Self>) -> bool {
+    fn long_tick(&mut self, session_gen: u64, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let started = Instant::now();
         // A device reset invalidates the live WGC session and the capture
         // generation. Stop the session with a visible reason instead of
@@ -863,7 +892,7 @@ impl OverlayView {
             match polled {
                 Poll::Empty => break,
                 Poll::Done(done) => {
-                    if !self.apply_long_done(done, cx) {
+                    if !self.apply_long_done(done, window, cx) {
                         return false;
                     }
                 }
@@ -916,6 +945,7 @@ impl OverlayView {
                 }
             }
             cx.notify();
+            self.refresh_long_passthrough(window);
         }
         let Some(state) = self.long.as_mut() else {
             return false;
@@ -1135,7 +1165,7 @@ impl OverlayView {
 
     /// Applies one finished worker result. Returns false when polling must
     /// stop (the session ended or the worker refused the frame).
-    fn apply_long_done(&mut self, done: Done, cx: &mut Context<Self>) -> bool {
+    fn apply_long_done(&mut self, done: Done, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(state) = self.long.as_mut() else {
             return false;
         };
@@ -1145,7 +1175,8 @@ impl OverlayView {
         if !state.gate.accept(&done) {
             return true;
         }
-        match done.outcome {
+        let mut layout_changed = false;
+        let keep_going = match done.outcome {
             Outcome::Discarded => true,
             Outcome::Stopped { reason } => {
                 // Every hard stop is surfaced: the bar keeps the last frame
@@ -1190,6 +1221,7 @@ impl OverlayView {
                     && let Some(image) = render_image(&buf, w, h)
                 {
                     state.preview = Some((image, w, h));
+                    layout_changed = true;
                 }
                 // New rows confirm that scrolling works, whether they came
                 // from auto-scroll or from the user's own wheel. 横向传入的是
@@ -1287,7 +1319,14 @@ impl OverlayView {
                 cx.notify();
                 true
             }
+        };
+        if layout_changed && keep_going {
+            // A taller thumbnail can push the bar against the selection or
+            // switch it to the other side of the selection; re-cut the hole
+            // with the new placement so 完成 stays clickable.
+            self.refresh_long_passthrough(window);
         }
+        keep_going
     }
 
     /// Captures one fresh frame of the long-capture region, preferring the
@@ -1345,7 +1384,7 @@ impl OverlayView {
     /// the two axes from ever mixing their pixel rows. This is the only path
     /// to a horizontal session, and it stops auto-scroll: the user is taking
     /// over the wheel again.
-    fn switch_long_axis(&mut self, cx: &mut Context<Self>) {
+    fn switch_long_axis(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((ax, ay, w, h, next)) = self.long.as_ref().map(|s| {
             (
                 s.abs_x,
@@ -1416,6 +1455,7 @@ impl OverlayView {
             state.status = long_status_hint(next);
         }
         crate::perf::log_diag(&format!("long-capture: axis switched to {}", next.label()));
+        self.refresh_long_passthrough(window);
         cx.notify();
     }
 
@@ -1431,7 +1471,7 @@ impl OverlayView {
     /// folder, so the user sees the stitch before it lands anywhere — snow-shot
     /// does the same with its `ImageStitchingWindow` and treats closing that
     /// window without saving as discarding the result.
-    fn finish_long_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn finish_long_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mut state) = self.long.take() else {
             return;
         };
@@ -1493,6 +1533,7 @@ impl OverlayView {
         if self.long.take().is_none() {
             return;
         }
+        crate::platform::disarm_long_double_click();
         // 捕获被中止会话的序号：下面的清洞任务被推迟执行，届时新会话可能
         // 已经调用 set_long_passthrough(Some(rect))。用序号把旧任务挡掉。
         let seq = self.long_seq;

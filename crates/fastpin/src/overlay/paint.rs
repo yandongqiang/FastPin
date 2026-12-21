@@ -106,7 +106,7 @@ pub(super) fn color_picker_label(
 /// 与信息栏一样是纯 UI，不参与导出图像。
 pub(super) fn shortcut_hints_bar(phase: Phase) -> impl IntoElement {
     let text = if phase == Phase::LongCapturing {
-        "Enter 完成 · Esc 取消 · 滚动栏切换方向/自动"
+        "Enter 完成 · 双击选区完成 · Esc 取消 · 滚动栏切换方向/自动"
     } else {
         "Enter 完成 · Esc 取消 · 右键菜单"
     };

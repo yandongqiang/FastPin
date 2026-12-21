@@ -1025,7 +1025,7 @@ impl SettingsView {
         };
         let location = widgets::stack(
             "保存位置",
-            "工具栏的保存按钮把截图写到这里，扩展名跟随下方格式。",
+            "自动保存把截图写到这里，也是「另存为」对话框的默认目录。",
         )
         .child(
             div()

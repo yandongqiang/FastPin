@@ -28,7 +28,6 @@ pub(crate) mod gpu_lifecycle;
 pub(crate) mod gpui_bridge;
 pub(crate) mod hdr;
 pub(crate) mod history;
-pub(crate) mod history_window;
 pub(crate) mod hotkey;
 pub(crate) mod hoverpreview;
 pub(crate) mod image_budget;

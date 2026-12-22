@@ -326,7 +326,7 @@ impl SettingsView {
             .child(widgets::control(
                 widgets::button("pin-goto-toolbar", "打开截屏设置").on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| this.go_page(Page::Screenshot, cx)),
+                    cx.listener(|this, _, window, cx| this.go_page(Page::Screenshot, window, cx)),
                 ),
             )),
         );

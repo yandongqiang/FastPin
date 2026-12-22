@@ -243,7 +243,7 @@ impl SettingsView {
                         )
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| this.go_page(page, cx)),
+                            cx.listener(move |this, _, window, cx| this.go_page(page, window, cx)),
                         )
                     })),
             )
@@ -403,7 +403,7 @@ impl SettingsView {
                 .hover(|s| s.bg(widgets::accent_soft()));
             el = el.on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| this.go_page(meta.page, cx)),
+                cx.listener(move |this, _, window, cx| this.go_page(meta.page, window, cx)),
             );
             items.push(el.into_any_element());
         }

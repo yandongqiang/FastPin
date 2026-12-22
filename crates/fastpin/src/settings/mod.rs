@@ -33,9 +33,9 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AsyncApp, Bounds, Context, CursorStyle, Entity, Focusable, FontWeight, ImageSource,
-    MouseButton, RenderImage, SharedString, Subscription, Window, WindowBounds, WindowHandle,
-    WindowOptions, canvas, deferred, div, img, prelude::*, px, size,
+    App, AsyncApp, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
+    ImageSource, MouseButton, RenderImage, SharedString, Subscription, Window, WindowBounds,
+    WindowHandle, WindowOptions, canvas, deferred, div, img, prelude::*, px, size,
 };
 
 use crate::config::{CloudApi, RecognitionProvider, Settings};
@@ -147,6 +147,7 @@ fn bind_keys(cx: &mut App) {
         return;
     }
     cx.bind_keys(text_input::key_bindings());
+    cx.bind_keys(history::key_bindings());
     KEYS_BOUND.with(|b| b.set(true));
 }
 
@@ -239,6 +240,9 @@ pub struct SettingsView {
     open_select: Option<SelectId>,
     autostart: bool,
     search: Entity<TextInput>,
+    /// Focus target for the window root, used to route the History page's
+    /// keyboard shortcuts while its gallery is visible.
+    focus_handle: FocusHandle,
     /// The global reset asks for a second click; a single stray press must not
     /// wipe every setting.
     confirm_reset_all: bool,
@@ -306,6 +310,7 @@ impl SettingsView {
             open_select: None,
             autostart: system::autostart_enabled(),
             search,
+            focus_handle: cx.focus_handle(),
             confirm_reset_all: false,
             hotkeys: HotkeyState::new(),
             updater: UpdateState::new(),
@@ -333,7 +338,7 @@ impl SettingsView {
         self.status_error = true;
     }
 
-    fn go_page(&mut self, page: Page, cx: &mut Context<Self>) {
+    fn go_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
         self.open_select = None;
         self.screenshot.customize_panel_open = false;
@@ -341,9 +346,11 @@ impl SettingsView {
         self.translate.http_warn_confirm = false;
         // Leaving/entering a page disarms any pending destructive confirmation.
         self.history.disarm_confirms();
-        self.data.confirm_clear = false;
         self.search.update(cx, |input, cx| input.set_text("", cx));
         if self.page == Page::History {
+            // Keep keyboard shortcuts (Ctrl+C / Delete / Ctrl+A / F5) routed to
+            // the gallery as soon as the page opens.
+            window.focus(&self.focus_handle, cx);
             // Load records + decode thumbnails on entry so the grid is never a
             // blank page. Refreshing again is harmless (sequence-guarded).
             self.reload_history(cx);
@@ -409,6 +416,15 @@ impl Render for SettingsView {
             .size_full()
             .bg(widgets::page_bg())
             .text_color(theme::primary_fg())
+            .track_focus(&self.focus_handle)
+            .when(
+                self.page == Page::History && !searching && !search_focused,
+                |el| el.key_context(history::KEY_CONTEXT),
+            )
+            .on_action(cx.listener(Self::history_action_copy))
+            .on_action(cx.listener(Self::history_action_delete))
+            .on_action(cx.listener(Self::history_action_refresh))
+            .on_action(cx.listener(Self::history_action_select_all))
             .child(self.titlebar(search_focused))
             .child(
                 div()

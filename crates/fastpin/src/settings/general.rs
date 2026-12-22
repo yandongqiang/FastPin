@@ -7,9 +7,6 @@ pub(super) const LANGUAGES: [(&str, &str); 3] =
 
 /// Data page state.
 pub(super) struct DataState {
-    /// 数据页「清空历史」的两击确认。与历史页的 `HistoryState::confirm_clear`
-    /// 分开，避免两个页面的状态串到一起。
-    pub(super) confirm_clear: bool,
     /// Sizes for the Data page, sampled when the window opens and after a
     /// cleanup — never on every frame.
     data_bytes: u64,
@@ -20,7 +17,6 @@ impl DataState {
     pub(super) fn new() -> Self {
         let (data_bytes, log_bytes) = SettingsView::storage_sizes();
         Self {
-            confirm_clear: false,
             data_bytes,
             log_bytes,
         }

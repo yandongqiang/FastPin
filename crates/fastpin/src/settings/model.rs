@@ -767,19 +767,9 @@ pub const ROWS: &[RowMeta] = &[
         desc: "历史图片是保存截图的独立副本，删除记录不影响原截图。",
     },
     RowMeta {
-        page: Page::Data,
-        title: "浏览历史",
-        desc: "打开历史窗口，查看、复制或删除以往截图。",
-    },
-    RowMeta {
-        page: Page::Data,
-        title: "清空历史",
-        desc: "删除所有历史记录；此操作不可撤销。",
-    },
-    RowMeta {
         page: Page::History,
         title: "历史图片",
-        desc: "打开独立历史窗口，查看、复制或删除已保存的截图。",
+        desc: "浏览、批量复制或删除已保存的截图历史。",
     },
     // 关于
     RowMeta {
@@ -1220,8 +1210,6 @@ mod tests {
             "占用上限",
             "始终保留",
             "历史目录",
-            "浏览历史",
-            "清空历史",
         ] {
             assert!(titles.contains(&title), "Data page lost '{title}'");
         }

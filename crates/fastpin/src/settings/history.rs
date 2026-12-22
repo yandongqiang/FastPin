@@ -2,6 +2,42 @@
 
 use super::*;
 
+use std::collections::HashSet;
+use std::path::Path;
+
+use crate::image_budget::BUDGET;
+use gpui::{KeyBinding, actions};
+use image::GenericImageView;
+
+actions!(
+    settings_history,
+    [
+        CopySelectedHistory,
+        DeleteSelectedHistory,
+        RefreshHistory,
+        SelectAllHistory
+    ]
+);
+
+/// Key context active while the History page is showing (and the search box is
+/// not focused), so the gallery shortcuts only fire there.
+pub(super) const KEY_CONTEXT: &str = "SettingsHistory";
+
+/// Gallery shortcuts for the embedded history page. Registered once with the
+/// settings window's other key bindings.
+pub(super) fn key_bindings() -> Vec<KeyBinding> {
+    let context = Some(KEY_CONTEXT);
+    vec![
+        KeyBinding::new("ctrl-c", CopySelectedHistory, context),
+        KeyBinding::new("delete", DeleteSelectedHistory, context),
+        KeyBinding::new("ctrl-a", SelectAllHistory, context),
+        KeyBinding::new("f5", RefreshHistory, context),
+    ]
+}
+
+/// Thumbnail decode cap shared by the embedded history gallery.
+const THUMB_SIZE: u32 = 200;
+
 /// 「历史图片」内嵌页的呈现方式。会话内状态即可，不需要持久化。
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum HistoryViewMode {
@@ -14,9 +50,8 @@ enum HistoryViewMode {
 
 /// History page state: the embedded gallery grid.
 pub(super) struct HistoryState {
-    /// Embedded "历史图片" gallery state. The standalone Page::History renders
-    /// the same grid as the dedicated gallery window, so the images are visible
-    /// the moment the user opens the nav option instead of a near-empty page.
+    /// Embedded "历史图片" gallery state. Images are visible the moment the user
+    /// opens the nav option instead of a near-empty page.
     records: Vec<HistoryRecord>,
     thumbs: HashMap<String, Option<Arc<RenderImage>>>,
     /// Modification time (unix millis) of the image each cached thumb was built
@@ -30,7 +65,14 @@ pub(super) struct HistoryState {
     /// Incremented on every history status change so an older auto-fade timer
     /// cannot clear a newer message.
     status_seq: u64,
-    selected: Option<String>,
+    /// All currently selected record ids. Display order always comes from
+    /// `records`, so range selection is deterministic.
+    selected: HashSet<String>,
+    /// Id the last plain/Ctrl/Shift pick started from, used as the fixed end of
+    /// a Shift+click range.
+    selection_anchor: Option<String>,
+    /// Re-entrancy guard for background copy and batch delete.
+    busy: bool,
     /// Destructive history actions ask for a second click, matching the global
     /// reset pattern: the first click arms, the second performs the action.
     confirm_delete: bool,
@@ -61,7 +103,9 @@ impl HistoryState {
             status: SharedString::default(),
             index_error: None,
             status_seq: 0,
-            selected: None,
+            selected: HashSet::new(),
+            selection_anchor: None,
+            busy: false,
             confirm_delete: false,
             confirm_clear: false,
             filter: "all".to_string(),
@@ -89,6 +133,91 @@ fn history_matches_filter(source: &str, filter: &str) -> bool {
     filter == "all" || source == filter
 }
 
+/// Contiguous slice of `ids` between the anchor and the clicked row, inclusive.
+/// Works in both directions; an unknown anchor degrades to the clicked row.
+fn range_ids(ids: &[String], anchor: Option<&str>, clicked: &str) -> Vec<String> {
+    let Some(anchor) = anchor else {
+        return vec![clicked.to_string()];
+    };
+    let (Some(start), Some(end)) = (
+        ids.iter().position(|id| id == anchor),
+        ids.iter().position(|id| id == clicked),
+    ) else {
+        return vec![clicked.to_string()];
+    };
+    let (lo, hi) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    ids[lo..=hi].to_vec()
+}
+
+/// Pure selection transition for one left-click. Plain click replaces the
+/// selection, Ctrl+click toggles one item, Shift+click extends from the anchor.
+/// Anchors are ids (not indices) so a refresh that inserts newer records at the
+/// top does not silently move the range.
+fn apply_pick(
+    ids: &[String],
+    clicked: &str,
+    anchor: Option<&str>,
+    ctrl: bool,
+    shift: bool,
+    current: &HashSet<String>,
+) -> (HashSet<String>, Option<String>) {
+    if shift && anchor.is_some() {
+        return (
+            range_ids(ids, anchor, clicked).into_iter().collect(),
+            anchor.map(str::to_string),
+        );
+    }
+    if ctrl {
+        let mut next = current.clone();
+        if !next.remove(clicked) {
+            next.insert(clicked.to_string());
+        }
+        return (next, Some(clicked.to_string()));
+    }
+    let mut next = HashSet::new();
+    next.insert(clicked.to_string());
+    (next, Some(clicked.to_string()))
+}
+
+/// Status text always reports the multi-selection count, then any operation
+/// result, so feedback never hides the count.
+fn selection_status_text(count: usize, status: &str) -> SharedString {
+    match (count, status.is_empty()) {
+        (0, _) => status.into(),
+        (_, true) => format!("已选 {count} 张").into(),
+        (_, false) => format!("已选 {count} 张 · {status}").into(),
+    }
+}
+
+/// Decodes a stored image into a small GPUI thumb. Stored files are real RGBA
+/// images (not the BGRA screenshot buffers), so the R and B channels are swapped
+/// for GPUI's B8G8R8A8 atlas.
+#[allow(clippy::chunks_exact_to_as_chunks)]
+fn load_thumb(path: &Path) -> Option<Arc<RenderImage>> {
+    // 三重检查（文件大小 / 头部尺寸 / 解码后尺寸）统一由
+    // `codec::decode_image_budgeted` 完成，和水印、剪贴板解码共用一套规则。
+    let decoded = crate::codec::decode_image_budgeted(path)?;
+    let thumb = image::DynamicImage::ImageRgba8(decoded).thumbnail(THUMB_SIZE, THUMB_SIZE);
+    let (w, h) = thumb.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    BUDGET.checked_dims(w as u64, h as u64).ok()?;
+    let src = thumb.to_rgba8();
+    // 输出缓冲也走统一预算，缩略图路径不再使用无界 `into_raw()`。
+    let mut rgba = BUDGET.alloc_rgba(w as u64, h as u64).ok()?;
+    rgba.copy_from_slice(src.as_raw());
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let frame = image::RgbaImage::from_raw(w, h, rgba)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(frame)])))
+}
+
 /// Height of a `thumb_w`-wide preview for an image of `width × height`.
 /// 极端比例做 clamp，避免过高/过宽的图片把瀑布流列撑得失衡。
 fn thumb_height(thumb_w: f32, width: u32, height: u32) -> f32 {
@@ -113,10 +242,45 @@ fn gallery_geometry(inner_w: f32) -> (usize, f32) {
 /// Modification time of a history image in unix millis, used to decide whether
 /// a cached thumbnail is still valid. `None` means the file could not be
 /// inspected and forces a fresh decode.
-fn history_file_mtime(path: &PathBuf) -> Option<u64> {
+fn history_file_mtime(path: &Path) -> Option<u64> {
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
     let duration = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
     Some(duration.as_millis() as u64)
+}
+
+/// 缓存命中判定（纯函数，便于单测）：必须同时有占位、记录过成功解码时的
+/// mtime、且文件 mtime 未变。失败留下的 `None` 没有 mtime，必然返回 false，
+/// 下一次刷新会重新尝试。
+fn thumb_cache_hit(
+    has_placeholder: bool,
+    cached_mtime: Option<u64>,
+    current_mtime: Option<u64>,
+) -> bool {
+    has_placeholder && current_mtime.is_some() && cached_mtime == current_mtime
+}
+
+/// 写入一次后台解码结果。失败时只保留 `None` 占位（避免同一批次里反复排队），
+/// 但**不写** `thumb_mtime`：文件可能正被写入，瞬时失败不该靠一个"有效"
+/// 的 mtime 变成永久空白，直到用户等到 mtime 变化才恢复。
+fn apply_thumb_result(
+    thumbs: &mut HashMap<String, Option<Arc<RenderImage>>>,
+    mtimes: &mut HashMap<String, u64>,
+    id: String,
+    mtime: Option<u64>,
+    thumb: Option<Arc<RenderImage>>,
+) {
+    match thumb {
+        Some(image) => {
+            if let Some(m) = mtime {
+                mtimes.insert(id.clone(), m);
+            }
+            thumbs.insert(id, Some(image));
+        }
+        None => {
+            mtimes.remove(&id);
+            thumbs.insert(id, None);
+        }
+    }
 }
 
 impl SettingsView {
@@ -207,10 +371,6 @@ impl SettingsView {
         }
     }
 
-    fn open_history(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        crate::history_window::show_history_window(cx);
-    }
-
     /// Build the store for the effective history directory (config override or
     /// the default `capture_history` folder).
     fn history_store(&self) -> Option<HistoryStore> {
@@ -253,13 +413,17 @@ impl SettingsView {
                 }
             },
         }
+        let live_ids: HashSet<&str> = self.history.records.iter().map(|r| r.id.as_str()).collect();
+        self.history
+            .selected
+            .retain(|id| live_ids.contains(id.as_str()));
         if self
             .history
-            .selected
-            .as_ref()
-            .is_some_and(|id| !self.history.records.iter().any(|r| &r.id == id))
+            .selection_anchor
+            .as_deref()
+            .is_some_and(|id| !live_ids.contains(id))
         {
-            self.history.selected = None;
+            self.history.selection_anchor = None;
         }
         self.load_history_thumbs_async(cx);
         cx.notify();
@@ -334,9 +498,11 @@ impl SettingsView {
         for r in &self.history.records {
             let path = store.image_path(r);
             let mtime = history_file_mtime(&path);
-            let cached = self.history.thumbs.contains_key(&r.id)
-                && self.history.thumb_mtime.get(&r.id).copied() == mtime
-                && mtime.is_some();
+            let cached = thumb_cache_hit(
+                self.history.thumbs.contains_key(&r.id),
+                self.history.thumb_mtime.get(&r.id).copied(),
+                mtime,
+            );
             if !cached {
                 jobs.push((r.id.clone(), path));
             }
@@ -351,7 +517,7 @@ impl SettingsView {
                     jobs.into_iter()
                         .map(|(id, path)| {
                             let mtime = history_file_mtime(&path);
-                            let thumb = crate::history_window::load_thumb(&path);
+                            let thumb = load_thumb(&path);
                             (id, mtime, thumb)
                         })
                         .collect::<Vec<_>>()
@@ -360,10 +526,13 @@ impl SettingsView {
             this.update(cx, |this, cx| {
                 if this.history.thumb_seq == seq {
                     for (id, mtime, thumb) in decoded {
-                        if let Some(m) = mtime {
-                            this.history.thumb_mtime.insert(id.clone(), m);
-                        }
-                        this.history.thumbs.insert(id, thumb);
+                        apply_thumb_result(
+                            &mut this.history.thumbs,
+                            &mut this.history.thumb_mtime,
+                            id,
+                            mtime,
+                            thumb,
+                        );
                     }
                     cx.notify();
                 }
@@ -373,9 +542,101 @@ impl SettingsView {
         .detach();
     }
 
-    fn history_selected_record(&self) -> Option<&HistoryRecord> {
-        let id = self.history.selected.as_ref()?;
-        self.history.records.iter().find(|r| &r.id == id)
+    /// Selected records in display order (newest first), never in click order.
+    fn history_selected_records(&self) -> Vec<&HistoryRecord> {
+        self.history
+            .records
+            .iter()
+            .filter(|r| self.history.selected.contains(&r.id))
+            .collect()
+    }
+
+    /// First selected row in display order, used by「打开文件夹」so only one
+    /// image is revealed.
+    fn history_first_selected_record(&self) -> Option<&HistoryRecord> {
+        self.history
+            .records
+            .iter()
+            .find(|r| self.history.selected.contains(&r.id))
+    }
+
+    fn history_pick(&mut self, clicked: &str, ctrl: bool, shift: bool, cx: &mut Context<Self>) {
+        // Range selection follows what the gallery shows, so a source filter
+        // never sweeps hidden rows into the selection.
+        let ids: Vec<String> = self
+            .history
+            .records
+            .iter()
+            .filter(|r| history_matches_filter(&r.source, &self.history.filter))
+            .map(|r| r.id.clone())
+            .collect();
+        let (selected, anchor) = apply_pick(
+            &ids,
+            clicked,
+            self.history.selection_anchor.as_deref(),
+            ctrl,
+            shift,
+            &self.history.selected,
+        );
+        self.history.selected = selected;
+        self.history.selection_anchor = anchor;
+        self.history.status = SharedString::default();
+        // Picking a different set must not leave a pending delete armed for the
+        // previous item.
+        self.history.confirm_delete = false;
+        cx.notify();
+    }
+
+    /// Ctrl+A / Select All: every record matching the current source filter.
+    fn history_select_all(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self
+            .history
+            .records
+            .iter()
+            .filter(|r| history_matches_filter(&r.source, &self.history.filter))
+            .map(|r| r.id.clone())
+            .collect();
+        self.history.selection_anchor = ids.first().cloned();
+        self.history.selected = ids.into_iter().collect();
+        self.history.status = SharedString::default();
+        self.history.confirm_delete = false;
+        cx.notify();
+    }
+
+    pub(super) fn history_action_copy(
+        &mut self,
+        _: &CopySelectedHistory,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.history_copy_selected(cx);
+    }
+
+    pub(super) fn history_action_delete(
+        &mut self,
+        _: &DeleteSelectedHistory,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.history_delete_selected(cx);
+    }
+
+    pub(super) fn history_action_refresh(
+        &mut self,
+        _: &RefreshHistory,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reload_history(cx);
+    }
+
+    pub(super) fn history_action_select_all(
+        &mut self,
+        _: &SelectAllHistory,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.history_select_all(cx);
     }
 
     /// Set a history status line. Transient messages fade after a few seconds;
@@ -407,55 +668,201 @@ impl SettingsView {
     }
 
     fn history_copy_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(record) = self.history_selected_record().cloned() else {
+        if self.history.busy {
+            return;
+        }
+        let records: Vec<HistoryRecord> = self
+            .history_selected_records()
+            .into_iter()
+            .cloned()
+            .collect();
+        if records.is_empty() {
             self.set_history_status("请先选择一张图片", false, cx);
             return;
-        };
+        }
         let Some(store) = self.history_store() else {
+            self.set_history_status("历史目录不可用", false, cx);
             return;
         };
-        let path = store.image_path(&record);
-        match crate::codec::decode_bgra(&path) {
-            Some((bgra, w, h)) => match crate::codec::set_clipboard_dib(&bgra, w, h, w * 4) {
-                Ok(()) => self.set_history_status("已复制到剪贴板", false, cx),
-                Err(e) => self.set_history_status(format!("复制失败：{e}"), false, cx),
-            },
-            None => self.set_history_status("图片解码失败", false, cx),
+        self.history.confirm_delete = false;
+        self.history.confirm_clear = false;
+
+        // 多选：复制图片文件本身（CF_HDROP），像资源管理器复制多文件一样，
+        // 粘贴到聊天/文档时会成为多张图片而不是一张扁平位图。
+        if records.len() > 1 {
+            let paths: Vec<PathBuf> = records
+                .iter()
+                .map(|r| store.image_path(r))
+                .filter(|p| p.is_file())
+                .collect();
+            let wanted = records.len();
+            if paths.is_empty() {
+                self.set_history_status("选中的图片文件不存在", false, cx);
+                return;
+            }
+            let count = paths.len();
+            let missing = wanted.saturating_sub(count);
+            self.history.busy = true;
+            self.set_history_status("正在复制…", true, cx);
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            std::thread::spawn(move || {
+                // SAFETY: CoInitializeEx on a freshly spawned thread with no apartment yet;
+                // the reserved argument is None.
+                unsafe {
+                    let _ = windows::Win32::System::Com::CoInitializeEx(
+                        None,
+                        windows::Win32::System::Com::COINIT_MULTITHREADED,
+                    );
+                }
+                let status = match crate::codec::set_clipboard_files(&paths) {
+                    Ok(()) if missing == 0 => format!("已复制 {count} 张图片到剪贴板"),
+                    Ok(()) => format!("已复制 {count} 张图片到剪贴板（{missing} 张文件已不存在）"),
+                    Err(e) => format!("复制失败：{e}"),
+                };
+                let _ = tx.send(status);
+            });
+            cx.spawn(async move |this, cx: &mut AsyncApp| {
+                let status = loop {
+                    match rx.try_recv() {
+                        Ok(status) => break status,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            break "复制失败：后台任务中断".to_string();
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(50))
+                                .await;
+                        }
+                    }
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.history.busy = false;
+                    this.set_history_status(status, false, cx);
+                });
+            })
+            .detach();
+            return;
         }
+
+        // 单张保留原行为：解码为 DIB 后复制图片内容。完整解码 + DIB 组装都在
+        // 后台线程，大图不会卡住 UI 线程。
+        let path = store.image_path(&records[0]);
+        self.history.busy = true;
+        self.set_history_status("正在复制…", true, cx);
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            // SAFETY: CoInitializeEx on a freshly spawned thread with no apartment yet;
+            // the reserved argument is None.
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
+            }
+            let status = match crate::codec::decode_bgra(&path) {
+                Some((bgra, w, h)) => match crate::codec::set_clipboard_dib(&bgra, w, h, w * 4) {
+                    Ok(()) => "已复制到剪贴板".to_string(),
+                    Err(e) => format!("复制失败：{e}"),
+                },
+                None => "图片解码失败".to_string(),
+            };
+            let _ = tx.send(status);
+        });
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let status = loop {
+                match rx.try_recv() {
+                    Ok(status) => break status,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        break "复制失败：后台任务中断".to_string();
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                    }
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.history.busy = false;
+                this.set_history_status(status, false, cx);
+            });
+        })
+        .detach();
     }
 
     fn history_delete_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.history.selected.clone() else {
+        if self.history.busy {
+            return;
+        }
+        let ids: Vec<String> = self
+            .history_selected_records()
+            .into_iter()
+            .map(|r| r.id.clone())
+            .collect();
+        if ids.is_empty() {
             self.set_history_status("请先选择一张图片", false, cx);
             return;
-        };
+        }
         // Two-click confirmation: deletion is a two-phase, irreversible commit.
         if !self.history.confirm_delete {
             self.history.confirm_delete = true;
             self.history.confirm_clear = false;
-            self.set_history_status("再次点击「删除」以确认删除这张图片", true, cx);
+            let msg = if ids.len() > 1 {
+                format!("再次点击「删除」以确认删除这 {} 张图片", ids.len())
+            } else {
+                "再次点击「删除」以确认删除这张图片".to_string()
+            };
+            self.set_history_status(msg, true, cx);
             return;
         }
         self.history.confirm_delete = false;
-        let removed = match self.history_store() {
-            Some(store) => store.remove(&id).map_err(|e| e.to_string()),
-            None => Err("历史目录不可用".to_string()),
+        let Some(store) = self.history_store() else {
+            self.set_history_status("历史目录不可用", false, cx);
+            return;
         };
-        match removed {
-            Ok(()) => {
-                self.set_history_status("已删除", false, cx);
-                self.history.selected = None;
-                self.reload_history(cx);
+        self.history.busy = true;
+        let mut removed = Vec::new();
+        let mut failures = Vec::new();
+        for id in &ids {
+            match store.remove(id) {
+                Ok(()) => removed.push(id.clone()),
+                Err(e) => failures.push(format!("{id}：{e}")),
             }
-            Err(e) => self.set_history_status(
-                format!("删除失败：{e}。若为索引损坏，图片仍在磁盘。"),
-                false,
-                cx,
-            ),
         }
+        for id in &removed {
+            self.history.selected.remove(id);
+        }
+        if self
+            .history
+            .selection_anchor
+            .as_ref()
+            .is_some_and(|id| removed.contains(id))
+        {
+            self.history.selection_anchor = None;
+        }
+        self.history.busy = false;
+        self.reload_history(cx);
+        let status = if failures.is_empty() {
+            if removed.len() > 1 {
+                format!("已删除 {} 张", removed.len())
+            } else {
+                "已删除".to_string()
+            }
+        } else {
+            format!(
+                "已删除 {} 张，失败 {} 张：{}",
+                removed.len(),
+                failures.len(),
+                failures.join("；")
+            )
+        };
+        self.set_history_status(status, false, cx);
     }
 
     fn history_clear(&mut self, cx: &mut Context<Self>) {
+        if self.history.busy {
+            return;
+        }
         // Two-click confirmation: clearing wipes every record irreversibly.
         if !self.history.confirm_clear {
             self.history.confirm_clear = true;
@@ -466,8 +873,9 @@ impl SettingsView {
         self.history.confirm_clear = false;
         match self.history_store_clear() {
             Ok(()) => {
+                self.history.selected.clear();
+                self.history.selection_anchor = None;
                 self.set_history_status("已清空历史", false, cx);
-                self.history.selected = None;
                 self.reload_history(cx);
             }
             Err(msg) => self.set_history_status(msg, false, cx),
@@ -482,15 +890,21 @@ impl SettingsView {
         self.history.confirm_delete = false;
         self.history.confirm_clear = false;
         // A filtered-out selection must not stay selected.
-        if let Some(id) = self.history.selected.clone() {
-            let visible = self
-                .history
-                .records
-                .iter()
-                .any(|r| r.id == id && history_matches_filter(&r.source, &self.history.filter));
-            if !visible {
-                self.history.selected = None;
-            }
+        let visible: HashSet<String> = self
+            .history
+            .records
+            .iter()
+            .filter(|r| history_matches_filter(&r.source, &self.history.filter))
+            .map(|r| r.id.clone())
+            .collect();
+        self.history.selected.retain(|id| visible.contains(id));
+        if self
+            .history
+            .selection_anchor
+            .as_ref()
+            .is_some_and(|id| !visible.contains(id))
+        {
+            self.history.selection_anchor = None;
         }
         cx.notify();
     }
@@ -500,7 +914,7 @@ impl SettingsView {
             self.set_history_status("历史目录不可用", false, cx);
             return;
         };
-        let selected = self.history_selected_record().cloned();
+        let selected = self.history_first_selected_record().cloned();
         let had_selection = selected.is_some();
         match store.folder_target(selected.as_ref()) {
             crate::history::HistoryFolderTarget::Reveal(path) => match system::reveal_file(&path) {
@@ -517,9 +931,7 @@ impl SettingsView {
         }
     }
 
-    /// Shared low-level history operations. Both the Data page and the embedded
-    /// History page call these so the actual logic lives in one place; each
-    /// caller keeps its own status channel and confirmation behaviour.
+    /// Low-level history helpers shared by the Data page and History page.
     fn history_dir(&self) -> std::result::Result<PathBuf, String> {
         self.settings
             .history
@@ -531,23 +943,6 @@ impl SettingsView {
         crate::history::HistoryStore::new(self.history_dir()?)
             .clear()
             .map_err(|e| format!("清空历史失败：{e}"))
-    }
-
-    /// Data-page "清空截图历史" button. Uses the Data page's status line and
-    /// the same two-click confirmation as the History page.
-    fn clear_history(&mut self, cx: &mut Context<Self>) {
-        if !self.data.confirm_clear {
-            self.data.confirm_clear = true;
-            self.ok("再次点击「清空」以确认清空全部历史记录");
-            cx.notify();
-            return;
-        }
-        self.data.confirm_clear = false;
-        match self.history_store_clear() {
-            Ok(()) => self.ok("截图历史已清空"),
-            Err(e) => self.fail(e),
-        }
-        cx.notify();
     }
 
     /// Data-page "打开历史目录" button. Uses the Data page's status line.
@@ -731,27 +1126,6 @@ impl SettingsView {
                     ),
                 ),
         );
-        let actions = widgets::row("浏览历史", "打开历史窗口，查看、复制或删除以往截图。").child(
-            widgets::control(
-                widgets::button("hist-open-window", "查看历史").on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| this.open_history(window, cx)),
-                ),
-            ),
-        );
-        let clear_label = if self.data.confirm_clear {
-            "再次点击清空"
-        } else {
-            "清空"
-        };
-        let clear =
-            widgets::row("清空历史", "删除所有历史记录；此操作不可撤销。").child(widgets::control(
-                widgets::danger_button("hist-clear", clear_label).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| this.clear_history(cx)),
-                ),
-            ));
-
         vec![
             widgets::row("记录截图历史", "保存截图时自动留存一份副本到历史目录。").child(
                 widgets::control(widgets::toggle("hist-enabled", h.enabled).on_mouse_down(
@@ -771,12 +1145,10 @@ impl SettingsView {
                 ),
             ),
             location,
-            actions,
-            clear,
         ]
     }
 
-    /// 视图切换按钮（宫格 / 列表），当前模式高亮。样式与独立历史窗口一致。
+    /// 视图切换按钮（宫格 / 列表），当前模式高亮。
     fn history_view_toggle(
         &self,
         id: &'static str,
@@ -834,7 +1206,7 @@ impl SettingsView {
         const ROW_THUMB_W: f32 = 80.0;
         const ROW_PAD: f32 = 8.0;
 
-        let selected = self.history.selected.as_ref() == Some(&record.id);
+        let selected = self.history.selected.contains(&record.id);
         let id = record.id.clone();
         let thumb = self.history.thumbs.get(&record.id).and_then(|t| t.clone());
         // 小缩略图按原图比例缩放，限制在合理区间避免把行撑得过高/过矮。
@@ -844,8 +1216,9 @@ impl SettingsView {
             (ROW_THUMB_W * record.height as f32 / record.width as f32).clamp(44.0, 80.0)
         };
 
-        div()
+        let mut row = div()
             .id(("settings-history-row", index))
+            .relative()
             .w_full()
             .flex()
             .flex_row()
@@ -868,77 +1241,96 @@ impl SettingsView {
             .hover(|s| s.border_color(theme::accent_hover()))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.history.selected = Some(id.clone());
-                    this.history.status = SharedString::default();
-                    cx.notify();
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    this.history_pick(&id, event.modifiers.control, event.modifiers.shift, cx);
                 }),
-            )
-            .child(
+            );
+        if selected {
+            row = row.child(
                 div()
-                    .flex_none()
-                    .w(px(ROW_THUMB_W))
-                    .h(px(thumb_h))
-                    .rounded(theme::radius_sm())
-                    .bg(theme::muted())
+                    .absolute()
+                    .top(px(4.))
+                    .right(px(4.))
+                    .h(px(18.))
+                    .min_w(px(18.))
+                    .px(px(4.))
+                    .rounded(theme::radius_full())
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(match thumb {
-                        Some(image) => img(ImageSource::Render(image))
-                            .w(px(ROW_THUMB_W))
-                            .h(px(thumb_h))
-                            .object_fit(gpui::ObjectFit::Contain)
-                            .rounded(theme::radius_sm())
-                            .into_any_element(),
-                        None => div()
-                            .w(px(ROW_THUMB_W))
-                            .h(px(thumb_h))
-                            .rounded(theme::radius_sm())
-                            .bg(theme::muted())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child("无预览")
-                            .into_any_element(),
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::primary_fg())
-                            .child(crate::history::format_utc(record.created_ms)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme::secondary_fg())
-                            .child(format!("{} × {}", record.width, record.height)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme::secondary_fg())
-                            .child(model::human_size(record.bytes)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme::secondary_fg())
-                            .child(crate::history::source_label(&record.source)),
-                    ),
-            )
+                    .bg(theme::accent())
+                    .text_color(theme::on_accent())
+                    .text_size(px(11.))
+                    .child("✓"),
+            );
+        }
+        row.child(
+            div()
+                .flex_none()
+                .w(px(ROW_THUMB_W))
+                .h(px(thumb_h))
+                .rounded(theme::radius_sm())
+                .bg(theme::muted())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(match thumb {
+                    Some(image) => img(ImageSource::Render(image))
+                        .w(px(ROW_THUMB_W))
+                        .h(px(thumb_h))
+                        .object_fit(gpui::ObjectFit::Contain)
+                        .rounded(theme::radius_sm())
+                        .into_any_element(),
+                    None => div()
+                        .w(px(ROW_THUMB_W))
+                        .h(px(thumb_h))
+                        .rounded(theme::radius_sm())
+                        .bg(theme::muted())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child("无预览")
+                        .into_any_element(),
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::primary_fg())
+                        .child(crate::history::format_utc(record.created_ms)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme::secondary_fg())
+                        .child(format!("{} × {}", record.width, record.height)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme::secondary_fg())
+                        .child(model::human_size(record.bytes)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme::secondary_fg())
+                        .child(crate::history::source_label(&record.source)),
+                ),
+        )
     }
 
-    /// Embedded history gallery. This renders the *same* grid as the standalone
-    /// history window so clicking "历史图片" in the nav shows the actual captured
-    /// images — not a near-empty action page that looks like "nothing loaded".
+    /// Embedded history gallery. Clicking "历史图片" in the nav shows the actual
+    /// captured images — not a near-empty action page that looks like "nothing
+    /// loaded" — with multi-select, batch copy/delete, shortcuts, and the
+    /// recently-closed-pin restore strip all in one place.
     pub(super) fn page_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
         const PAD: f32 = 12.0;
 
@@ -1124,43 +1516,67 @@ impl SettingsView {
                 );
 
             for ((x, y), record, i) in placements {
-                let selected = self.history.selected.as_ref() == Some(&record.id);
+                let selected = self.history.selected.contains(&record.id);
                 let id = record.id.clone();
                 let thumb = self.history.thumbs.get(&record.id).and_then(|t| t.clone());
                 let thumb_h = thumb_height(thumb_w, record.width, record.height);
+                let mut card = div()
+                    .id(("settings-history-card", i))
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(card_w))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(PAD))
+                    .rounded(theme::radius_lg())
+                    .cursor(CursorStyle::PointingHand)
+                    .bg(if selected {
+                        theme::selection_wash()
+                    } else {
+                        theme::elevated_surface()
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        theme::accent()
+                    } else {
+                        theme::border()
+                    })
+                    .hover(|s| s.border_color(theme::accent_hover()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            this.history_pick(
+                                &id,
+                                event.modifiers.control,
+                                event.modifiers.shift,
+                                cx,
+                            );
+                        }),
+                    );
+                if selected {
+                    card = card.child(
+                        div()
+                            .absolute()
+                            .top(px(6.))
+                            .right(px(6.))
+                            .h(px(18.))
+                            .min_w(px(18.))
+                            .px(px(4.))
+                            .rounded(theme::radius_full())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(theme::accent())
+                            .text_color(theme::on_accent())
+                            .text_size(px(11.))
+                            .child("✓"),
+                    );
+                }
                 grid = grid.child(
-                    div()
-                        .id(("settings-history-card", i))
-                        .absolute()
-                        .left(px(x))
-                        .top(px(y))
-                        .w(px(card_w))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .p(px(PAD))
-                        .rounded(theme::radius_lg())
-                        .cursor(CursorStyle::PointingHand)
-                        .bg(if selected {
-                            theme::selection_wash()
-                        } else {
-                            theme::elevated_surface()
-                        })
-                        .border_1()
-                        .border_color(if selected {
-                            theme::accent()
-                        } else {
-                            theme::border()
-                        })
-                        .hover(|s| s.border_color(theme::accent_hover()))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.history.selected = Some(id.clone());
-                                this.history.status = SharedString::default();
-                                cx.notify();
-                            }),
-                        )
+                    card
                         // 缩略图宽度跟随列宽，高度按原图比例（record.width/height）计算。
                         .child(
                             div()
@@ -1195,11 +1611,42 @@ impl SettingsView {
             grid
         };
 
+        let selected_count = self.history.selected.len();
+        let copy_label: SharedString = if selected_count > 1 {
+            format!("复制 {selected_count} 张").into()
+        } else {
+            "复制".into()
+        };
+        let delete_label: SharedString = if self.history.confirm_delete {
+            if selected_count > 1 {
+                format!("再次点击删除 {selected_count} 张").into()
+            } else {
+                "再次点击删除".into()
+            }
+        } else if selected_count > 1 {
+            format!("删除 {selected_count} 张").into()
+        } else {
+            "删除".into()
+        };
+        let status_text = selection_status_text(selected_count, self.history.status.as_ref());
+        let status_is_hint = status_text.is_empty();
+        let status_text: SharedString = if status_is_hint {
+            "Ctrl+C 复制 · Delete 删除 · Ctrl+A 全选 · F5 刷新".into()
+        } else {
+            status_text
+        };
+        let status_color = if status_is_hint || self.history.status.is_empty() {
+            theme::secondary_fg()
+        } else {
+            theme::accent()
+        };
+
         div()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(12.))
+            .child(self.closed_pins_section(cx))
             .child(
                 div()
                     .flex()
@@ -1227,6 +1674,7 @@ impl SettingsView {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(8.))
                     // 宫格 / 列表切换：选中项用强调色高亮。
@@ -1253,34 +1701,18 @@ impl SettingsView {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| this.reload_history(cx)),
                     ))
-                    .child(
-                        widgets::button("hist-open-window", "独立窗口打开").on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| this.open_history(window, cx)),
-                        ),
-                    )
                     .child(widgets::button("hist-folder", "打开文件夹").on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| this.history_open_folder(cx)),
                     ))
-                    .child(widgets::button("hist-copy", "复制").on_mouse_down(
+                    .child(widgets::button("hist-copy", copy_label).on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| this.history_copy_selected(cx)),
                     ))
-                    .child(
-                        widgets::button(
-                            "hist-delete",
-                            if self.history.confirm_delete {
-                                "再次点击删除"
-                            } else {
-                                "删除"
-                            },
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.history_delete_selected(cx)),
-                        ),
-                    )
+                    .child(widgets::button("hist-delete", delete_label).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.history_delete_selected(cx)),
+                    ))
                     .child(
                         widgets::button(
                             "hist-clear",
@@ -1299,21 +1731,90 @@ impl SettingsView {
             .child(
                 div()
                     .text_size(px(11.))
-                    .text_color(if self.history.status.is_empty() {
-                        theme::secondary_fg()
-                    } else {
-                        theme::accent()
-                    })
-                    .child(self.history.status.clone()),
+                    .text_color(status_color)
+                    .child(status_text),
             )
             .child(gallery)
             .into_any_element()
+    }
+
+    /// 「关闭历史保留数量」对应的恢复入口：列出最近关闭的贴图，点击即恢复。
+    /// 这是原独立历史窗口里唯一无法在历史图片网格中替代的能力，因而并回此页。
+    fn closed_pins_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // 轻量快照：避免每次 render 深拷贝最多 200 条、每条约 100KB 的缩略图。
+        let records = crate::pin::closed_pin_summaries();
+        if records.is_empty() {
+            return div();
+        }
+        let buttons: Vec<gpui::Stateful<gpui::Div>> = records
+            .iter()
+            .rev()
+            .take(8)
+            .map(|(id, size)| {
+                let id = *id;
+                let label: SharedString = format!("恢复 {}×{}", size.0, size.1).into();
+                div()
+                    .id(("restore-closed-pin", id))
+                    .flex_none()
+                    .h(px(26.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .rounded(theme::radius())
+                    .bg(theme::elevated_surface())
+                    .border_1()
+                    .border_color(theme::border())
+                    .text_size(px(12.))
+                    .cursor(CursorStyle::PointingHand)
+                    .child(label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            let status = match crate::pin::restore_closed_pin(cx, id) {
+                                Ok(()) => "已恢复关闭的贴图".to_string(),
+                                Err(e) => format!("恢复贴图失败：{e}"),
+                            };
+                            this.set_history_status(status, false, cx);
+                        }),
+                    )
+            })
+            .collect();
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::secondary_fg())
+                    .child("最近关闭的贴图"),
+            )
+            .children(buttons)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR: AtomicU64 = AtomicU64::new(0);
+
+    /// Scratch directory under target/ with an atomic counter: parallel tests
+    /// never race on the same case dir (and %TEMP% is blocked by the sandbox).
+    fn scratch() -> PathBuf {
+        let n = TEST_DIR.fetch_add(1, Ordering::Relaxed);
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("settings-history-tests")
+            .join(format!("case-{}-{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
 
     #[test]
     fn history_thumb_height_follows_aspect_ratio_with_clamp() {
@@ -1376,5 +1877,165 @@ mod tests {
             "saved_to_file"
         ));
         assert!(!history_matches_filter("clipboard", "copied_to_clipboard"));
+    }
+
+    /// Guards the whole "show a past image" path: a real PNG on disk must turn
+    /// into a GPUI thumbnail, including the B/R swap the atlas expects.
+    #[test]
+    fn stored_png_decodes_into_a_bgra_thumbnail() {
+        let dir = scratch();
+        let path = dir.join("image.png");
+        image::RgbaImage::from_pixel(240, 160, image::Rgba([10, 20, 200, 255]))
+            .save(&path)
+            .unwrap();
+
+        let thumb = load_thumb(&path).expect("thumbnail decodes");
+        let bytes = thumb.as_bytes(0).expect("RenderImage carries the frame");
+        assert_eq!(&bytes[..4], &[200, 20, 10, 255]);
+    }
+
+    /// 文件正被写入时的解码失败是瞬时的：失败分支只能留占位，不能记 mtime，
+    /// 否则下一次刷新会把它当成有效缓存，缩略图永久空白。
+    #[test]
+    fn a_failed_thumbnail_decode_stays_retryable() {
+        let dir = scratch();
+        let path = dir.join("image.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 255]))
+            .save(&path)
+            .unwrap();
+        let mtime = history_file_mtime(&path).expect("mtime");
+        let id = "retry-me".to_string();
+
+        let mut thumbs: HashMap<String, Option<Arc<RenderImage>>> = HashMap::new();
+        let mut mtimes = HashMap::new();
+
+        // 第一次失败：占位在，mtime 不在，缓存判定必须为假。
+        apply_thumb_result(&mut thumbs, &mut mtimes, id.clone(), Some(mtime), None);
+        assert!(thumbs.contains_key(&id), "占位保留");
+        assert!(thumbs[&id].is_none());
+        assert!(!mtimes.contains_key(&id), "失败不能记 mtime");
+        assert!(
+            !thumb_cache_hit(
+                thumbs.contains_key(&id),
+                mtimes.get(&id).copied(),
+                Some(mtime)
+            ),
+            "失败后必须重试"
+        );
+
+        // 重试成功：这次才写 mtime，下次刷新才能命中缓存。
+        let decoded = load_thumb(&path).expect("decodes");
+        apply_thumb_result(
+            &mut thumbs,
+            &mut mtimes,
+            id.clone(),
+            Some(mtime),
+            Some(decoded),
+        );
+        assert!(thumbs[&id].is_some());
+        assert_eq!(mtimes.get(&id).copied(), Some(mtime), "成功才记 mtime");
+        assert!(thumb_cache_hit(
+            thumbs.contains_key(&id),
+            mtimes.get(&id).copied(),
+            Some(mtime)
+        ));
+    }
+
+    /// 头部声明超大画布但文件只有几十字节的图片必须在解码前被拒绝：
+    /// `image::open` 会按头部尺寸分配，panic=abort 下会直接结束进程。
+    #[test]
+    fn huge_header_image_is_rejected_before_decoding() {
+        let dir = scratch();
+        let path = dir.join("bomb.bmp");
+        // 54 字节 BMP：BITMAPINFOHEADER 声明 20000×1（超过 MAX_SIDE），
+        // 但完全没有像素数据。load_thumb 只该读头部就拒绝。
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"BM");
+        bytes.extend_from_slice(&54u32.to_le_bytes()); // file size
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        bytes.extend_from_slice(&54u32.to_le_bytes()); // pixel offset
+        bytes.extend_from_slice(&40u32.to_le_bytes()); // DIB header size
+        bytes.extend_from_slice(&20_000u32.to_le_bytes()); // width
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // height
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // planes
+        bytes.extend_from_slice(&24u16.to_le_bytes()); // bits per pixel
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // image size
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // x ppm
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // y ppm
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // colors used
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // important colors
+        assert_eq!(bytes.len(), 54);
+        std::fs::write(&path, &bytes).unwrap();
+
+        assert!(BUDGET.checked_dims(20_000, 1).is_err());
+        assert!(load_thumb(&path).is_none());
+    }
+
+    fn ids(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("id-{i}")).collect()
+    }
+
+    #[test]
+    fn plain_click_replaces_selection_and_moves_anchor() {
+        let ids = ids(4);
+        let initial: HashSet<String> = ["id-0", "id-1"].into_iter().map(str::to_string).collect();
+        let (next, anchor) = apply_pick(&ids, "id-3", Some("id-0"), false, false, &initial);
+        assert_eq!(next, HashSet::from(["id-3".to_string()]));
+        assert_eq!(anchor.as_deref(), Some("id-3"));
+    }
+
+    #[test]
+    fn ctrl_click_toggles_one_item_and_keeps_the_rest() {
+        let ids = ids(4);
+        let initial: HashSet<String> = ["id-0", "id-1"].into_iter().map(str::to_string).collect();
+        let (off, anchor) = apply_pick(&ids, "id-0", Some("id-1"), true, false, &initial);
+        assert_eq!(off, HashSet::from(["id-1".to_string()]));
+        assert_eq!(anchor.as_deref(), Some("id-0"));
+        let (on, _) = apply_pick(&ids, "id-2", anchor.as_deref(), true, false, &off);
+        assert_eq!(on, HashSet::from(["id-1".to_string(), "id-2".to_string()]));
+    }
+
+    #[test]
+    fn shift_click_selects_inclusive_range_in_either_direction() {
+        let ids = ids(5);
+        assert_eq!(
+            range_ids(&ids, Some("id-1"), "id-3"),
+            vec!["id-1".to_string(), "id-2".to_string(), "id-3".to_string()]
+        );
+        // Either direction yields the same contiguous slice in display order.
+        assert_eq!(
+            range_ids(&ids, Some("id-3"), "id-1"),
+            vec!["id-1".to_string(), "id-2".to_string(), "id-3".to_string()]
+        );
+        // Ctrl+Shift keeps the range semantics: the anchor stays put.
+        let (selected, anchor) =
+            apply_pick(&ids, "id-3", Some("id-1"), true, true, &HashSet::new());
+        assert_eq!(selected.len(), 3);
+        assert_eq!(anchor.as_deref(), Some("id-1"));
+    }
+
+    #[test]
+    fn shift_click_without_a_live_anchor_acts_like_a_plain_click() {
+        let ids = ids(3);
+        assert_eq!(range_ids(&ids, None, "id-2"), vec!["id-2".to_string()]);
+        assert_eq!(
+            range_ids(&ids, Some("gone"), "id-1"),
+            vec!["id-1".to_string()]
+        );
+        let (selected, anchor) = apply_pick(&ids, "id-2", None, false, true, &HashSet::new());
+        assert_eq!(selected, HashSet::from(["id-2".to_string()]));
+        assert_eq!(anchor.as_deref(), Some("id-2"));
+    }
+
+    #[test]
+    fn status_always_shows_selection_count() {
+        assert_eq!(selection_status_text(0, ""), "");
+        assert_eq!(selection_status_text(0, "已删除 1 张"), "已删除 1 张");
+        assert_eq!(selection_status_text(3, ""), "已选 3 张");
+        assert_eq!(
+            selection_status_text(2, "复制失败：x"),
+            "已选 2 张 · 复制失败：x"
+        );
     }
 }

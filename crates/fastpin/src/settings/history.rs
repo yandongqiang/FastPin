@@ -496,14 +496,24 @@ impl SettingsView {
     }
 
     fn history_open_folder(&mut self, cx: &mut Context<Self>) {
-        // Always open the history root — consistent with the gallery window and
-        // with CitePix. Per-record discovery stays in the dedicated gallery.
-        let result = self
-            .history_dir()
-            .and_then(|dir| system::open_folder(&dir).map_err(|e| format!("打开失败：{e}")));
-        match result {
-            Ok(()) => self.set_history_status("已打开历史目录", false, cx),
-            Err(e) => self.set_history_status(e, false, cx),
+        let Some(store) = self.history_store() else {
+            self.set_history_status("历史目录不可用", false, cx);
+            return;
+        };
+        let selected = self.history_selected_record().cloned();
+        let had_selection = selected.is_some();
+        match store.folder_target(selected.as_ref()) {
+            crate::history::HistoryFolderTarget::Reveal(path) => match system::reveal_file(&path) {
+                Ok(()) => self.set_history_status("已在文件夹中定位图片", false, cx),
+                Err(e) => self.set_history_status(format!("定位失败：{e}"), false, cx),
+            },
+            crate::history::HistoryFolderTarget::OpenDir(dir) => match system::open_folder(&dir) {
+                Ok(()) if had_selection => {
+                    self.set_history_status("图片文件不存在，已打开历史目录", false, cx)
+                }
+                Ok(()) => self.set_history_status("已打开历史目录", false, cx),
+                Err(e) => self.set_history_status(format!("打开失败：{e}"), false, cx),
+            },
         }
     }
 

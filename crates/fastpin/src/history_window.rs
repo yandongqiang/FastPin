@@ -568,7 +568,7 @@ impl HistoryWindowView {
             .collect()
     }
 
-    /// First selected row, used by "打开文件夹" where only one folder makes sense.
+    /// First selected row, used by "打开文件夹" so only one image is revealed.
     fn first_selected_record(&self) -> Option<&HistoryRecord> {
         self.records.iter().find(|r| self.selected.contains(&r.id))
     }
@@ -794,16 +794,26 @@ impl HistoryWindowView {
     }
 
     fn on_open_folder(&mut self, cx: &mut Context<Self>) {
-        let dir = match self.first_selected_record() {
-            Some(r) => self.store.image_path(r).parent().map(PathBuf::from),
-            None => Some(self.store.root().to_path_buf()),
-        };
-        if let Some(dir) = dir
-            && let Err(e) = crate::settings::system::open_folder(&dir)
-        {
-            self.status = format!("打开失败：{e}").into();
-            cx.notify();
+        let selected = self.first_selected_record();
+        let had_selection = selected.is_some();
+        match self.store.folder_target(selected) {
+            crate::history::HistoryFolderTarget::Reveal(path) => {
+                match crate::settings::system::reveal_file(&path) {
+                    Ok(()) => self.status = "已在文件夹中定位图片".into(),
+                    Err(e) => self.status = format!("定位失败：{e}").into(),
+                }
+            }
+            crate::history::HistoryFolderTarget::OpenDir(dir) => {
+                match crate::settings::system::open_folder(&dir) {
+                    Ok(()) if had_selection => {
+                        self.status = "图片文件不存在，已打开历史目录".into();
+                    }
+                    Ok(()) => self.status = "已打开历史目录".into(),
+                    Err(e) => self.status = format!("打开失败：{e}").into(),
+                }
+            }
         }
+        cx.notify();
     }
 
     /// Title bar: "历史图片" + count chip.

@@ -254,6 +254,15 @@ impl Index {
     }
 }
 
+/// Target of a history view's「打开文件夹」action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryFolderTarget {
+    /// Open the containing folder and select this image file.
+    Reveal(PathBuf),
+    /// Open the history root (no usable selection).
+    OpenDir(PathBuf),
+}
+
 /// Retention knobs, mirrored from config into the store so the store itself
 /// stays independent of the settings cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -435,6 +444,23 @@ impl HistoryStore {
     pub fn image_path(&self, record: &HistoryRecord) -> PathBuf {
         self.image_path_checked(record)
             .unwrap_or_else(|_| self.records_dir().join("__invalid_record__"))
+    }
+
+    /// Resolve what the history views'「打开文件夹」button should open.
+    ///
+    /// A selected record whose image still exists is revealed (Explorer
+    /// `/select`) so the exact capture is highlighted. With no selection —
+    /// including a corrupt index where records cannot be read — fall back to
+    /// opening the history root, which is also how users inspect images left
+    /// on disk.
+    pub fn folder_target(&self, selected: Option<&HistoryRecord>) -> HistoryFolderTarget {
+        if let Some(record) = selected
+            && let Ok(path) = self.image_path_checked(record)
+            && path.is_file()
+        {
+            return HistoryFolderTarget::Reveal(path);
+        }
+        HistoryFolderTarget::OpenDir(self.root().to_path_buf())
     }
 
     /// Two-phase removal: commit the record's disappearance to the index,
@@ -867,6 +893,25 @@ mod tests {
         assert_eq!(rec.width, 320);
         assert_eq!(rec.height, 240);
         assert_eq!(std::fs::read(store.image_path(&rec)).unwrap(), png);
+    }
+
+    #[test]
+    fn folder_target_reveals_selected_image_and_falls_back_to_root() {
+        let root = scratch();
+        let store = HistoryStore::new(root.clone());
+        let root_target = HistoryFolderTarget::OpenDir(root.clone());
+        assert_eq!(store.folder_target(None), root_target);
+
+        let rec = sample(&store, 10, 10);
+        let image = store.image_path(&rec);
+        assert_eq!(
+            store.folder_target(Some(&rec)),
+            HistoryFolderTarget::Reveal(image.clone())
+        );
+
+        // A missing image file must not strand the button: open the root.
+        std::fs::remove_file(&image).unwrap();
+        assert_eq!(store.folder_target(Some(&rec)), root_target);
     }
 
     #[test]

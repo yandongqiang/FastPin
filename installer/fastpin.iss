@@ -13,7 +13,7 @@
 
 // release.yml injects /DAppVersion=<tag>; the fallback matches Cargo.toml.
 #ifndef AppVersion
-#define AppVersion "0.3.0"
+#define AppVersion "0.9.0"
 #endif
 
 [Setup]

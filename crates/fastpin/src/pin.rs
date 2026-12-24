@@ -837,7 +837,7 @@ fn show_pin_inner(
         origin: GpuiPoint::new(px(screen_x as f32), px(screen_y as f32)),
         size: size(px(w as f32), px(h as f32)),
     };
-    let handle = match cx.open_window(
+    let handle = match cx.open_window_sync(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             // With the system titlebar on, `attach_to_screen` re-reads the

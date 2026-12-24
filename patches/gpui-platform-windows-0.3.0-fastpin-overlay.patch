@@ -1,0 +1,461 @@
+diff -ruN --strip-trailing-cr -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.toml.orig -x examples -x UPSTREAM.md a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2026-12-24 16:10:27.507300400 +0800
++++ b/Cargo.toml	2026-12-24 16:10:27.637723500 +0800
+@@ -188,6 +188,20 @@
+     "Win32_UI_Input_Pointer",
+ ]
+ 
++# FastPin overlay patch: the patched-in GPU APIs cross the crate boundary into
++# applications that compile against `windows` 0.61, so the patched trait
++# methods use a renamed 0.61 dependency; the COM pointers themselves are the
++# same objects, converted via `as_raw`/`from_raw` where the 0.62 renderer
++# needs them.
++[target.'cfg(target_os = "windows")'.dependencies.windows61]
++package = "windows"
++version = "0.61"
++features = [
++    "Win32_Foundation",
++    "Win32_Graphics_Direct3D11",
++    "Win32_Graphics_Dxgi",
++]
++
+ [target.'cfg(target_os = "windows")'.dependencies.windows-core]
+ version = "0.62"
+ 
+diff -ruN --strip-trailing-cr -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.toml.orig -x examples -x UPSTREAM.md a/src/dispatcher.rs b/src/dispatcher.rs
+--- a/src/dispatcher.rs	2026-12-24 16:10:27.529731400 +0800
++++ b/src/dispatcher.rs	2026-12-24 16:10:27.617022500 +0800
+@@ -96,6 +96,28 @@
+         runnable.run();
+         gpui::profiler::save_task_timing();
+     }
++
++    /// FastPin patch: re-post the foreground-task wake message shortly. Used
++    /// when the wake message arrived inside a modal loop that currently holds
++    /// an `App` borrow: running tasks then would double-borrow the app.
++    pub(crate) fn repost_wake_later(&self) {
++        let raw_handle = self.platform_window_handle.as_raw().0 as isize;
++        let validation_number = self.validation_number;
++        std::thread::spawn(move || {
++            std::thread::sleep(Duration::from_millis(8));
++            // SAFETY: the handle belongs to the platform window; if it was
++            // already destroyed PostMessageW simply fails and is logged.
++            unsafe {
++                PostMessageW(
++                    Some(HWND(raw_handle as _)),
++                    WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
++                    WPARAM(validation_number),
++                    LPARAM(0),
++                )
++                .log_err();
++            }
++        });
++    }
+ }
+ 
+ impl PlatformDispatcher for WindowsDispatcher {
+diff -ruN --strip-trailing-cr -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.toml.orig -x examples -x UPSTREAM.md a/src/events.rs b/src/events.rs
+--- a/src/events.rs	2026-12-24 16:10:27.533021800 +0800
++++ b/src/events.rs	2026-12-24 16:10:27.615992500 +0800
+@@ -30,6 +30,9 @@
+ pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_GPUI_KEYBOARD_LAYOUT_CHANGED + 1;
+ pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
+ pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_DISPLAYS_CHANGED + 1;
++// FastPin overlay patch: sent from the vsync thread before DirectX devices are
++// recreated, so the app can release device-dependent state on the main thread.
++pub(crate) const WM_GPUI_GPU_RESET_BEGIN: u32 = WM_GPUI_PRESENTABILITY_CHANGED + 1;
+ 
+ const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+ 
+@@ -165,6 +168,8 @@
+             }
+             #[cfg(feature = "d3d11")]
+             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
++            // FastPin overlay patch: WM_APP + 32 — overlay input-ready sentinel.
++            0x8020 => self.handle_app_ready_sentinel(),
+             _ => None,
+         };
+         if let Some(n) = handled {
+@@ -301,9 +306,14 @@
+ 
+     fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
+         if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
+-            let mut runnables = self.main_receiver.clone().try_iter();
+-            while let Some(Ok(runnable)) = runnables.next() {
+-                WindowsDispatcher::execute_runnable(runnable);
++            // FastPin patch: leave foreground tasks queued while an `App` borrow
++            // is held (e.g. a move loop started from inside an update); they run
++            // on the next wake once the borrow is released.
++            if !gpui::app_is_borrowed() {
++                let mut runnables = self.main_receiver.clone().try_iter();
++                while let Some(Ok(runnable)) = runnables.next() {
++                    WindowsDispatcher::execute_runnable(runnable);
++                }
+             }
+             self.handle_paint_msg(handle)
+         } else {
+@@ -1365,6 +1375,18 @@
+         Some(0)
+     }
+ 
++    // FastPin overlay patch: overlay input-ready sentinel (WM_APP + 32), used
++    // as the T7 perf mark. Re-borrowed each time so the callback stays
++    // registered across invocations.
++    fn handle_app_ready_sentinel(&self) -> Option<isize> {
++        let callback = self.state.callbacks.app_ready_sentinel.take();
++        if let Some(mut callback) = callback {
++            callback();
++            self.state.callbacks.app_ready_sentinel.set(Some(callback));
++        }
++        Some(0)
++    }
++
+     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
+         self.state.direct_manipulation.on_pointer_hit_test(wparam);
+         None
+diff -ruN --strip-trailing-cr -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.toml.orig -x examples -x UPSTREAM.md a/src/graphics.rs b/src/graphics.rs
+--- a/src/graphics.rs	2026-12-24 16:10:27.538642600 +0800
++++ b/src/graphics.rs	2026-12-24 16:10:27.611592000 +0800
+@@ -29,6 +29,28 @@
+             match *self {}
+         }
+ 
++        pub(crate) fn device_monitor_with_reset_begin(
++            &self,
++            _on_reset_begin: impl FnMut() + Send + 'static,
++            _on_recovered: impl Fn(&Self) + Send + 'static,
++        ) -> fn() -> Result<()> {
++            match *self {}
++        }
++
++        pub(crate) fn adapter_luid(&self) -> Option<(u32, i32)> {
++            match *self {}
++        }
++
++        pub(crate) fn with_gpu_context(
++            &self,
++            _f: &mut dyn FnMut(
++                &windows61::Win32::Graphics::Direct3D11::ID3D11Device,
++                &windows61::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
++            ),
++        ) -> bool {
++            match *self {}
++        }
++
+         pub(crate) fn uses_direct_composition(&self) -> bool {
+             match *self {}
+         }
+@@ -77,6 +99,17 @@
+         pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
+             match *self {}
+         }
++
++        pub(crate) fn set_background_swap_chain(
++            &self,
++            _swap: Option<&windows::Win32::Graphics::Dxgi::IDXGISwapChain1>,
++        ) -> Result<()> {
++            match *self {}
++        }
++
++        pub(crate) fn wait_for_commit_completion(&self) -> Result<()> {
++            match *self {}
++        }
+     }
+ }
+ pub(crate) const WINDOWING_REQUIRES_D3D11: &str = "Windows windowing requires the `d3d11` feature";
+diff -ruN --strip-trailing-cr -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.toml.orig -x examples -x UPSTREAM.md a/src/platform.rs b/src/platform.rs
+--- a/src/platform.rs	2026-12-24 16:10:27.542172200 +0800
++++ b/src/platform.rs	2026-12-24 16:10:27.605806500 +0800
+@@ -6,7 +6,7 @@
+     rc::{Rc, Weak},
+     sync::{
+         Arc,
+-        atomic::{AtomicBool, Ordering},
++        atomic::{AtomicBool, AtomicU64, Ordering},
+     },
+ };
+ 
+@@ -85,6 +85,9 @@
+     validation_number: usize,
+     main_receiver: PriorityQueueReceiver<RunnableVariant>,
+     dispatcher: Arc<WindowsDispatcher>,
++    // FastPin overlay patch: increments each time DirectX devices are swapped
++    // in after a reset. Capture keys its shared-device caches to this.
++    gpu_generation: Arc<AtomicU64>,
+ }
+ 
+ pub(crate) struct WindowsPlatformState {
+@@ -115,6 +118,13 @@
+     system_wake: Cell<Option<Box<dyn FnMut()>>>,
+     low_power_mode_change: Cell<Option<Box<dyn FnMut()>>>,
+     displays_changed: Cell<Option<Box<dyn FnMut()>>>,
++    // FastPin overlay patch: runs on the main thread before DirectX devices are
++    // recreated after a device reset, so the overlay can park its freeze frame.
++    gpu_reset_begin: Cell<Option<Box<dyn FnMut()>>>,
++    // FastPin overlay patch: runs on the main thread after the new device set
++    // is installed, with the bumped generation, so the overlay can rebuild and
++    // re-publish its freeze frame.
++    gpu_reset_end: Cell<Option<Box<dyn FnMut(u64)>>>,
+ }
+ 
+ impl WindowsPlatformState {
+@@ -427,27 +437,44 @@
+         let graphics = GraphicsSession::new(self.disable_direct_composition)?;
+         let platform_window: SafeHwnd = self.handle.into();
+         let validation_number = WPARAM(self.inner.validation_number);
+-        let device_monitor = graphics.device_monitor(move |recovered| {
+-            // The UI thread must finish installing this borrowed snapshot before the
+-            // monitor resumes. Posting the pointer instead would outlive the borrow.
+-            unsafe {
+-                SendMessageW(
+-                    platform_window.as_raw(),
+-                    WM_GPUI_GPU_DEVICE_LOST,
+-                    Some(validation_number),
+-                    Some(LPARAM(std::ptr::from_ref(recovered) as isize)),
+-                );
+-            }
+-            std::thread::sleep(std::time::Duration::from_millis(200));
+-            unsafe {
+-                SendMessageW(
+-                    platform_window.as_raw(),
+-                    WM_GPUI_FORCE_UPDATE_WINDOW,
+-                    Some(validation_number),
+-                    None,
+-                );
+-            }
+-        });
++        let reset_begin_window = platform_window;
++        let reset_begin_validation_number = validation_number;
++        let device_monitor = graphics.device_monitor_with_reset_begin(
++            move || {
++                // FastPin overlay patch: let the app release device-dependent state
++                // (e.g. the DirectComposition freeze frame) before the new device set
++                // exists.
++                unsafe {
++                    SendMessageW(
++                        reset_begin_window.as_raw(),
++                        WM_GPUI_GPU_RESET_BEGIN,
++                        Some(reset_begin_validation_number),
++                        Some(LPARAM(0)),
++                    );
++                }
++            },
++            move |recovered| {
++                // The UI thread must finish installing this borrowed snapshot before the
++                // monitor resumes. Posting the pointer instead would outlive the borrow.
++                unsafe {
++                    SendMessageW(
++                        platform_window.as_raw(),
++                        WM_GPUI_GPU_DEVICE_LOST,
++                        Some(validation_number),
++                        Some(LPARAM(std::ptr::from_ref(recovered) as isize)),
++                    );
++                }
++                std::thread::sleep(std::time::Duration::from_millis(200));
++                unsafe {
++                    SendMessageW(
++                        platform_window.as_raw(),
++                        WM_GPUI_FORCE_UPDATE_WINDOW,
++                        Some(validation_number),
++                        None,
++                    );
++                }
++            },
++        );
+         *self.inner.state.graphics.borrow_mut() = Some(graphics);
+         self.begin_vsync_thread(device_monitor);
+         Ok(())
+@@ -592,6 +619,65 @@
+             .set(Some(callback));
+     }
+ 
++    // FastPin overlay patch: GPU introspection and lifecycle hooks. The
++    // callback/device types come from the renamed `windows61` dependency so
++    // they unify with applications compiled against `windows` 0.61; the COM
++    // pointers are borrowed across via as_raw/from_raw with ManuallyDrop so
++    // no reference counts change.
++    fn gpu_generation(&self) -> u64 {
++        self.inner.gpu_generation.load(Ordering::SeqCst)
++    }
++
++    fn adapter_luid(&self) -> Option<(u32, i32)> {
++        self.inner
++            .state
++            .graphics
++            .borrow()
++            .as_ref()
++            .and_then(|graphics| graphics.adapter_luid())
++    }
++
++    fn with_gpu_context(
++        &self,
++        f: &mut dyn FnMut(
++            &windows61::Win32::Graphics::Direct3D11::ID3D11Device,
++            &windows61::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
++        ),
++    ) -> bool {
++        self.inner
++            .state
++            .graphics
++            .borrow()
++            .as_ref()
++            .is_some_and(|graphics| graphics.with_gpu_context(f))
++    }
++
++    fn on_gpu_reset_begin(&self, callback: Box<dyn FnMut()>) {
++        self.inner
++            .state
++            .callbacks
++            .gpu_reset_begin
++            .set(Some(callback));
++    }
++
++    fn on_gpu_reset_end(&self, callback: Box<dyn FnMut(u64)>) {
++        self.inner
++            .state
++            .callbacks
++            .gpu_reset_end
++            .set(Some(callback));
++    }
++
++    fn release_gpu_devices(&self) {
++        if self.inner.state.graphics.borrow().is_some()
++            && !self.raw_window_handles.read().is_empty()
++        {
++            log::warn!("release_gpu_devices ignored: windows are still open");
++            return;
++        }
++        self.detach_gpu();
++    }
++
+     fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {}
+ 
+     fn thermal_state(&self) -> ThermalState {
+@@ -1196,6 +1282,7 @@
+                 .main_receiver
+                 .take()
+                 .context("missing main receiver")?,
++            gpu_generation: Arc::new(AtomicU64::new(0)),
+         }))
+     }
+ 
+@@ -1243,9 +1330,9 @@
+             | WM_GPUI_KEYBOARD_LAYOUT_CHANGED
+             | WM_GPUI_DISPLAYS_CHANGED => self.handle_gpui_events(msg, wparam, lparam),
+             #[cfg(feature = "d3d11")]
+-            WM_GPUI_FORCE_UPDATE_WINDOW | WM_GPUI_GPU_DEVICE_LOST => {
+-                self.handle_gpui_events(msg, wparam, lparam)
+-            }
++            WM_GPUI_FORCE_UPDATE_WINDOW
++            | WM_GPUI_GPU_DEVICE_LOST
++            | WM_GPUI_GPU_RESET_BEGIN => self.handle_gpui_events(msg, wparam, lparam),
+             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
+             WM_DISPLAYCHANGE => self.handle_display_change(handle),
+             WM_QUERYENDSESSION => Some(1),
+@@ -1276,6 +1363,8 @@
+             WM_GPUI_DISPLAYS_CHANGED => self.handle_displays_changed(),
+             #[cfg(feature = "d3d11")]
+             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
++            #[cfg(feature = "d3d11")]
++            WM_GPUI_GPU_RESET_BEGIN => self.handle_gpu_reset_begin(),
+             _ => unreachable!(),
+         }
+     }
+@@ -1329,6 +1418,16 @@
+ 
+     #[inline]
+     fn run_foreground_task(&self) -> Option<isize> {
++        // FastPin patch: a modal Win32 loop (MessageBoxW / TrackPopupMenu / the
++        // tray popup) can pump this wake message from inside a callback that is
++        // still holding an `App` borrow. Polling foreground tasks now would run
++        // entity updates through `AsyncApp` on a borrowed `RefCell` and panic
++        // (in release `panic = "abort"` exits the whole app). Retry shortly;
++        // `wake_posted` stays set meanwhile so no duplicate wake is queued.
++        if gpui::app_is_borrowed() {
++            self.dispatcher.repost_wake_later();
++            return Some(0);
++        }
+         const MAIN_TASK_TIMEOUT: u128 = 10;
+ 
+         let start = std::time::Instant::now();
+@@ -1459,6 +1558,29 @@
+         }
+         self.state.graphics.replace(Some(graphics.clone()));
+         self.broadcast_recovery_message(WM_GPUI_GPU_DEVICE_LOST, lparam);
++        // FastPin overlay patch: bump on the main thread next to the device swap
++        // so observers can key caches to the new device set.
++        let generation = self
++            .gpu_generation
++            .fetch_add(1, Ordering::SeqCst)
++            .wrapping_add(1);
++        // FastPin overlay patch: tell the app the new device set is live so it
++        // can rebuild and re-publish the DirectComposition freeze frame.
++        self.with_callback(
++            |callbacks| &callbacks.gpu_reset_end,
++            |callback| callback(generation),
++        );
++        Some(0)
++    }
++
++    // FastPin overlay patch: the vsync thread signals that device recreation is
++    // about to start, before any GPU work touches the new device set.
++    #[cfg(feature = "d3d11")]
++    fn handle_gpu_reset_begin(&self) -> Option<isize> {
++        self.with_callback(
++            |callbacks| &callbacks.gpu_reset_begin,
++            |callback| callback(),
++        );
+         Some(0)
+     }
+ 
+diff -ruN --strip-trailing-cr -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.toml.orig -x examples -x UPSTREAM.md a/src/window.rs b/src/window.rs
+--- a/src/window.rs	2026-12-24 16:10:27.552888200 +0800
++++ b/src/window.rs	2026-12-24 16:10:27.613924100 +0800
+@@ -417,6 +417,8 @@
+     pub(crate) close: Cell<Option<Box<dyn FnOnce()>>>,
+     pub(crate) hit_test_window_control: Cell<Option<Box<dyn FnMut() -> Option<WindowControlArea>>>>,
+     pub(crate) appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
++    // FastPin overlay patch: overlay input-ready sentinel (WM_APP + 32).
++    pub(crate) app_ready_sentinel: Cell<Option<Box<dyn FnMut()>>>,
+ }
+ 
+ struct WindowCreateContext {
+@@ -1085,6 +1087,38 @@
+         self.inner.hwnd
+     }
+ 
++    // FastPin overlay patch: DirectComposition freeze-frame plumbing. The
++    // swap-chain type comes from the renamed `windows61` dependency to unify
++    // with applications compiled against `windows` 0.61; the COM pointer is
++    // borrowed across via as_raw/from_raw with ManuallyDrop so no reference
++    // counts change.
++    fn set_background_swap_chain(
++        &self,
++        swap: Option<&windows61::Win32::Graphics::Dxgi::IDXGISwapChain1>,
++    ) -> anyhow::Result<()> {
++        use windows61::core::Interface as _;
++        let swap = swap.map(|swap| {
++            std::mem::ManuallyDrop::new(unsafe {
++                windows::Win32::Graphics::Dxgi::IDXGISwapChain1::from_raw(swap.as_raw())
++            })
++        });
++        self.state
++            .renderer
++            .borrow()
++            .set_background_swap_chain(swap.as_deref())
++    }
++
++    fn wait_for_commit_completion(&self) -> anyhow::Result<()> {
++        self.state.renderer.borrow().wait_for_commit_completion()
++    }
++
++    fn on_app_ready_sentinel(&self, callback: Box<dyn FnMut()>) {
++        self.state
++            .callbacks
++            .app_ready_sentinel
++            .set(Some(callback));
++    }
++
+     fn gpu_specs(&self) -> Option<GpuSpecs> {
+         self.state.renderer.borrow().gpu_specs().log_err()
+     }

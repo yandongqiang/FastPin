@@ -78,7 +78,7 @@ pub fn open(cx: &mut App) {
     }
 
     let bounds = Bounds::centered(None, size(px(1000.), px(720.)), cx);
-    let opened = cx.open_window(
+    let opened = cx.open_window_sync(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             // The component title bar draws itself over the whole client area

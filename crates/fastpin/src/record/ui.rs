@@ -73,7 +73,7 @@ pub(super) fn open(cx: &mut App, area: PxRect, show_frame: bool) {
         origin: GpuiPoint::new(px(area.x as f32), px(area.bottom() as f32)),
         size: size(px(BAR_W), px(BAR_H)),
     };
-    let opened = cx.open_window(
+    let opened = cx.open_window_sync(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,

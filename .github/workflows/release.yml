@@ -49,7 +49,7 @@ jobs:
           # GPLv3 §6 source offer / build instructions and Apache-2.0 text for
           # the vendored GPUI code (the README's attribution list has the rest).
           Copy-Item README.md $dir
-          Copy-Item third_party/gpui-pre/LICENSE-APACHE $dir
+          Copy-Item third_party/gpui/LICENSE-APACHE $dir
           New-Item -ItemType Directory -Force "$dir/models/ocr" | Out-Null
           Copy-Item models/ocr/*.onnx, models/ocr/*.txt "$dir/models/ocr"
           # Appearance themes are loaded at runtime by ThemeRegistry from themes\

@@ -133,10 +133,10 @@ pub fn show_long_preview(cx: &mut App, pixels: Vec<u8>, w: u32, h: u32) {
 
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     // Keep an Arc for the failure path. The view gets its own clone, so when
-    // `open_window` fails and drops it, `try_unwrap` below recovers the buffer
+    // `open_window_sync` fails and drops it, `try_unwrap` below recovers the buffer
     // without copying a possibly huge stitch.
     let view_pixels = pixels.clone();
-    let opened = cx.open_window(
+    let opened = cx.open_window_sync(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             focus: true,

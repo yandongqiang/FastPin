@@ -127,8 +127,8 @@ fn install_gpu_lifecycle(cx: &App) {
         drop_gpu_resources();
         drop_freeze_swapchain();
     });
-    // Patched gpui-pre hook: fires after the platform swapped in the new
-    // device set and bumped `gpu_generation()`, before windows are repainted.
+    // Patched gpui hook: fires after the platform swapped in the new device
+    // set and bumped `gpu_generation()`, before windows are repainted.
     cx.on_gpu_reset_end(|generation| {
         let _ = crate::gpu_lifecycle::note_device_recreated(generation);
     });
@@ -943,7 +943,7 @@ fn boot_resident(
     install_gpu_lifecycle(cx);
     // Tray-resident: closing the settings window (possibly the only window)
     // must not quit the process. The tray Exit menu is this app's only quit
-    // path. gpui-pre 0.3.9: Explicit quit mode instead of the 0.2.2 patch's
+    // path. gpui 0.3.0: Explicit quit mode instead of the 0.2.2 patch's
     // set_quit_on_last_window_close(false).
     cx.set_quit_mode(QuitMode::Explicit);
     let hwnd = create_hidden_overlapped_window()?;

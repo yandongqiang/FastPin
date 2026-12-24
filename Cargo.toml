@@ -36,8 +36,11 @@ strip = true
 panic = "abort"
 
 [patch.crates-io]
-gpui-pre = { path = "third_party/gpui-pre" }
-gpui-pre-windows = { path = "third_party/gpui-pre-windows" }
+# FastPin overlay patch: vendored gpui ecosystem crates carrying the GPU
+# lifecycle / DirectComposition freeze-frame / borrow-guard patches.
+gpui = { path = "third_party/gpui" }
+gpui_platform_windows = { path = "third_party/gpui-platform-windows" }
+gpui_renderer_d3d11 = { path = "third_party/gpui-renderer-d3d11" }
 # ort-sys 2.0.0-rc.13 unconditionally unwraps dylib symlink/copy operations in
 # its build script; on a fresh CI runner the destination dirs are missing and
 # fs::copy fails with code 3, aborting the build. This vendored copy makes the

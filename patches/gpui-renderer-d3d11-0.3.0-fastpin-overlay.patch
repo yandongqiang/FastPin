@@ -1,0 +1,230 @@
+diff -ruN --strip-trailing-cr -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.toml.orig -x examples -x UPSTREAM.md a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2026-12-24 16:10:28.406256700 +0800
++++ b/Cargo.toml	2026-12-24 16:10:28.507462600 +0800
+@@ -109,6 +109,17 @@
+     "Win32_Graphics_Dxgi_Common",
+ ]
+ 
++# FastPin overlay patch: bridge the app-facing GPU context API (windows 0.61
++# signatures) across the renderer's own windows 0.62 COM pointers.
++[target.'cfg(target_os = "windows")'.dependencies.windows61]
++package = "windows"
++version = "0.61"
++features = [
++    "Win32_Foundation",
++    "Win32_Graphics_Direct3D11",
++    "Win32_Graphics_Dxgi",
++]
++
+ [target.'cfg(target_os = "windows")'.build-dependencies.find-msvc-tools]
+ version = "0.1.11"
+ 
+diff -ruN --strip-trailing-cr -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.toml.orig -x examples -x UPSTREAM.md a/src/directx_devices.rs b/src/directx_devices.rs
+--- a/src/directx_devices.rs	2026-12-24 16:10:28.428941900 +0800
++++ b/src/directx_devices.rs	2026-12-24 16:10:28.496566300 +0800
+@@ -70,6 +70,17 @@
+             device_context,
+         })
+     }
++
++    // FastPin overlay patch: GPU introspection used by the app-facing
++    // with_gpu_context/adapter_luid API.
++    pub(crate) fn adapter_luid(&self) -> Option<(u32, i32)> {
++        let desc = unsafe { self.adapter.GetDesc() }.ok()?;
++        Some((desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart))
++    }
++
++    pub(crate) fn is_available(&self) -> bool {
++        unsafe { self.device.GetDeviceRemovedReason() }.is_ok()
++    }
+ }
+ 
+ #[inline]
+diff -ruN --strip-trailing-cr -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.toml.orig -x examples -x UPSTREAM.md a/src/directx_renderer.rs b/src/directx_renderer.rs
+--- a/src/directx_renderer.rs	2026-12-24 16:10:28.430101800 +0800
++++ b/src/directx_renderer.rs	2026-12-24 16:10:28.501289300 +0800
+@@ -153,8 +153,13 @@
+ 
+ struct DirectComposition {
+     comp_device: IDCompositionDevice,
++    // Held so the HWND composition target and visual tree stay alive.
++    #[allow(dead_code)]
+     comp_target: IDCompositionTarget,
+-    comp_visual: IDCompositionVisual,
++    #[allow(dead_code)]
++    root_visual: IDCompositionVisual,
++    freeze_visual: IDCompositionVisual,
++    ui_visual: IDCompositionVisual,
+ }
+ 
+ impl DirectXRendererDevices {
+@@ -320,6 +325,25 @@
+         result.ok().context("Presenting swap chain failed")
+     }
+ 
++    // FastPin overlay patch: app-facing freeze-frame plumbing.
++    pub fn set_background_swap_chain(
++        &self,
++        swap: Option<&IDXGISwapChain1>,
++    ) -> Result<()> {
++        let composition = self
++            .direct_composition
++            .as_ref()
++            .context("DirectComposition is disabled")?;
++        composition.set_freeze_swap_chain(swap)
++    }
++
++    pub fn wait_for_commit_completion(&self) -> Result<()> {
++        if let Some(composition) = self.direct_composition.as_ref() {
++            composition.wait_for_commit_completion()?;
++        }
++        Ok(())
++    }
++
+     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+         try_to_recover_from_device_lost(|| {
+             self.handle_device_lost_impl(directx_devices)
+@@ -1083,23 +1107,63 @@
+     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
+         let comp_device = get_comp_device(dxgi_device)?;
+         let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
+-        let comp_visual = unsafe { comp_device.CreateVisual() }?;
++        let root_visual = unsafe { comp_device.CreateVisual() }?;
++        let freeze_visual = unsafe { comp_device.CreateVisual() }?;
++        let ui_visual = unsafe { comp_device.CreateVisual() }?;
++
++        unsafe {
++            // FastPin overlay patch — z-order, with an explicit reference visual
++            // so the intent reads literally: the UI goes IN FRONT OF the
++            // freeze frame.
++            //
++            // Do not pass None here. With referenceVisual = NULL the meaning
++            // of insertAbove inverts — per AddVisual's docs, TRUE means
++            // "above no sibling, therefore rendered BELOW all of them".
++            // Passing (freeze, false, None) + (ui, true, None) reads like
++            // "freeze behind, UI on top" but actually puts the opaque freeze
++            // frame on top, hiding every piece of overlay UI.
++            root_visual.AddVisual(&freeze_visual, false, None::<&IDCompositionVisual>)?;
++            root_visual.AddVisual(&ui_visual, true, Some(&freeze_visual))?;
++            comp_target.SetRoot(&root_visual)?;
++            comp_device.Commit()?;
++        }
+ 
+         Ok(Self {
+             comp_device,
+             comp_target,
+-            comp_visual,
++            root_visual,
++            freeze_visual,
++            ui_visual,
+         })
+     }
+ 
+     pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
+         unsafe {
+-            self.comp_visual.SetContent(swap_chain)?;
+-            self.comp_target.SetRoot(&self.comp_visual)?;
++            self.ui_visual.SetContent(swap_chain)?;
+             self.comp_device.Commit()?;
+         }
+         Ok(())
+     }
++
++    // FastPin overlay patch: the freeze frame is a second DComp visual that
++    // sits BELOW the GPUI UI visual. Capture renders its still frame into a
++    // dedicated swap chain and parks it here so the overlay draws on top of
++    // it while real GPUI frames are suspended.
++    pub fn set_freeze_swap_chain(&self, swap_chain: Option<&IDXGISwapChain1>) -> Result<()> {
++        unsafe {
++            match swap_chain {
++                Some(swap) => self.freeze_visual.SetContent(swap)?,
++                None => self.freeze_visual.SetContent(None::<&windows::core::IUnknown>)?,
++            }
++            self.comp_device.Commit()?;
++        }
++        Ok(())
++    }
++
++    pub fn wait_for_commit_completion(&self) -> Result<()> {
++        unsafe { self.comp_device.WaitForCommitCompletion()? };
++        Ok(())
++    }
+ }
+ 
+ impl DirectXGlobalElements {
+diff -ruN --strip-trailing-cr -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.toml.orig -x examples -x UPSTREAM.md a/src/gpui_renderer_d3d11.rs b/src/gpui_renderer_d3d11.rs
+--- a/src/gpui_renderer_d3d11.rs	2026-12-24 16:10:28.431117400 +0800
++++ b/src/gpui_renderer_d3d11.rs	2026-12-24 16:10:28.495534500 +0800
+@@ -74,12 +74,64 @@
+         Arc::ptr_eq(&self.invalidate_devices, &other.invalidate_devices)
+     }
+ 
++    // FastPin overlay patch: GPU introspection used by the app-facing
++    // with_gpu_context/adapter_luid API. The callback types come from the
++    // renamed `windows61` dependency so they unify with applications that
++    // compile against `windows` 0.61; the COM pointers are borrowed across via
++    // as_raw/from_raw with ManuallyDrop so no reference counts change.
++    pub fn adapter_luid(&self) -> Option<(u32, i32)> {
++        self.devices.adapter_luid()
++    }
++
++    pub fn is_available(&self) -> bool {
++        self.devices.is_available()
++    }
++
++    pub fn with_gpu_context(
++        &self,
++        f: &mut dyn FnMut(
++            &windows61::Win32::Graphics::Direct3D11::ID3D11Device,
++            &windows61::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
++        ),
++    ) -> bool {
++        if !self.devices.is_available() {
++            return false;
++        }
++        let device_raw = windows::core::Interface::as_raw(&self.devices.device);
++        let context_raw = windows::core::Interface::as_raw(&self.devices.device_context);
++        // `from_raw` transfers ownership of the reference (no AddRef) and the
++        // wrapper releases it on drop, so pin them for the duration of the
++        // borrow and let the platform's own references keep the objects alive.
++        let device = std::mem::ManuallyDrop::new(unsafe {
++            <windows61::Win32::Graphics::Direct3D11::ID3D11Device as windows61::core::Interface>::from_raw(device_raw)
++        });
++        let context = std::mem::ManuallyDrop::new(unsafe {
++            <windows61::Win32::Graphics::Direct3D11::ID3D11DeviceContext as windows61::core::Interface>::from_raw(
++                context_raw,
++            )
++        });
++        f(&device, &context);
++        true
++    }
++
+     /// Returns a check for the frame thread. On device loss the callback receives
+     /// the replacement session snapshot to install before drawing again.
+     pub fn device_monitor(
+         &self,
+         on_recovered: impl Fn(&D3D11Session) + Send + 'static,
+     ) -> impl FnMut() -> Result<()> + Send + 'static {
++        self.device_monitor_with_reset_begin(|| {}, on_recovered)
++    }
++
++    /// FastPin overlay patch: like [`Self::device_monitor`], but calls
++    /// `on_reset_begin` before the replacement devices are created so the app
++    /// can release device-dependent state (e.g. DirectComposition freeze frame)
++    /// on the main thread.
++    pub fn device_monitor_with_reset_begin(
++        &self,
++        mut on_reset_begin: impl FnMut() + Send + 'static,
++        on_recovered: impl Fn(&D3D11Session) + Send + 'static,
++    ) -> impl FnMut() -> Result<()> + Send + 'static {
+         let mut graphics = self.clone();
+         move || {
+             let device_lost = unsafe { graphics.devices.device.GetDeviceRemovedReason() };
+@@ -91,6 +143,7 @@
+ 
+             // Recreating the device too soon after loss can leave windows blank.
+             std::thread::sleep(Duration::from_millis(350));
++            on_reset_begin();
+             graphics.devices = try_to_recover_from_device_lost(|| {
+                 DirectXDevices::new()
+                     .context("Failed to recreate new DirectX devices after device lost")

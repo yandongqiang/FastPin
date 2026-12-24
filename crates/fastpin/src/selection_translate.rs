@@ -114,7 +114,7 @@ pub fn open(cx: &mut App, source: String) {
     }
 
     let bounds = gpui::Bounds::centered(None, size(px(440.), px(300.)), cx);
-    let opened = cx.open_window(
+    let opened = cx.open_window_sync(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             focus: true,

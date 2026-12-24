@@ -458,7 +458,7 @@ fn open_toolbar(cx: &mut App, group: u64, bbox: IRect) -> Option<WindowHandle<Pi
         size: size(px(w as f32), px(h as f32)),
     };
     let handle = cx
-        .open_window(
+        .open_window_sync(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: None,

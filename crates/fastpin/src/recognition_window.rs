@@ -848,7 +848,7 @@ pub fn show_recognition_window(text: String, crop: Crop, cx: &mut App) {
     }
 
     let bounds = Bounds::centered(None, size(px(760.), px(560.)), cx);
-    let opened = cx.open_window(
+    let opened = cx.open_window_sync(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             focus: true,

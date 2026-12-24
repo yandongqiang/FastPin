@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerate the vendored gpui-pre deltas. Run from the repo root.
+# Regenerate the vendored gpui deltas. Run from the repo root.
 set -euo pipefail
 
 regen() {
@@ -36,5 +36,6 @@ regen() {
     echo "wrote $OUT ($ADDED added, $REMOVED removed)"
 }
 
-regen gpui-pre-0.3.14 gpui-pre-0.3.14 third_party/gpui-pre
-regen gpui-pre-windows-0.3.14 gpui-pre-windows-0.3.14 third_party/gpui-pre-windows
+regen gpui-0.3.0 gpui-0.3.0 third_party/gpui
+regen gpui-platform-windows-0.3.0 gpui_platform_windows-0.3.0 third_party/gpui-platform-windows
+regen gpui-renderer-d3d11-0.3.0 gpui_renderer_d3d11-0.3.0 third_party/gpui-renderer-d3d11

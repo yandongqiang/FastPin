@@ -71,7 +71,7 @@ fn open(cx: &mut App, initial: Option<(Arc<Vec<u8>>, u32, u32, String)>) {
 
     let bounds = Bounds::centered(None, size(px(1020.), px(720.)), cx);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let opened = cx.open_window(
+    let opened = cx.open_window_sync(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             focus: true,

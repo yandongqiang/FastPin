@@ -61,7 +61,7 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\COPYRIGHT.snow-shot"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\third_party\gpui-pre\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\third_party\gpui\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 ; OCR 模型放在 {app}\models\ocr；不要递归，避免把本地开发时的翻译模型打进安装包。
 Source: "..\models\ocr\*.onnx"; DestDir: "{app}\models\ocr"; Flags: ignoreversion
 Source: "..\models\ocr\*.txt"; DestDir: "{app}\models\ocr"; Flags: ignoreversion

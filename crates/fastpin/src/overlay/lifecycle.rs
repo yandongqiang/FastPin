@@ -140,7 +140,7 @@ fn show_overlay_inner(
         size: size(px(cap.width as f32), px(cap.height as f32)),
     };
     let handle = cx
-        .open_window(
+        .open_window_sync(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: None,

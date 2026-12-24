@@ -56,8 +56,8 @@ pub const WM_APP_READY_SENTINEL: u32 = WM_APP + 32;
 
 /// Native Win32 HWND of a gpui window.
 ///
-/// Replaces the gpui 0.2.2 patch's `Window::win32_hwnd`. gpui-pre 0.3.9 does
-/// not expose the raw handle from the `Window` wrapper, but `Window` implements
+/// Replaces the gpui 0.2.2 patch's `Window::win32_hwnd`. gpui 0.3.0 does not
+/// expose the raw handle from the `Window` wrapper, but `Window` implements
 /// `HasWindowHandle`, whose raw handle on Windows is the HWND as an isize.
 pub fn hwnd_of(window: &gpui::Window) -> windows::Win32::Foundation::HWND {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};

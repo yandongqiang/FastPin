@@ -522,6 +522,26 @@ fn error_message(json: &str, key: &str) -> Option<String> {
     (!msg.is_empty()).then_some(msg)
 }
 
+/// 非 2xx 响应的统一错误文案。这个传输层同时服务翻译、云端 OCR、表格与
+/// Markdown 识别，所以不能写成「翻译失败」——否则 OCR 走云端 API 失败时，
+/// 用户会误以为本地翻译被调用或翻译配置出了问题。带功能名的标题由各调用方
+/// 自己加（结果面板标题 / 状态栏前缀）。
+///
+/// 5xx 视为服务端暂时不可用：除了原文的错误详情，再给一条可操作建议
+/// （稍后重试或更换该功能使用的 API / 模型），避免用户只能反复点击。
+fn request_failure_message(status: u32, provider_message: Option<&str>) -> String {
+    let detail = provider_message
+        .filter(|m| !m.is_empty())
+        .map(|m| format!("：{m}"))
+        .unwrap_or_default();
+    let hint = if (500..600).contains(&status) {
+        " 服务端暂时不可用，请稍后重试；若持续出现，请在 设置 → 云服务 中更换该功能使用的 API 或模型。"
+    } else {
+        ""
+    };
+    format!("云端请求失败（HTTP {status}）{detail}{hint}")
+}
+
 /// Closes on every path, including the error returns below.
 struct Handle(*mut c_void);
 
@@ -582,8 +602,8 @@ pub(crate) fn post_json(
     post_json_with(url, api_key, body, ms, ms)
 }
 
-/// 图片输入（表格识别 / 云端视觉翻译）专用：连接阶段仍限 15 秒，接收阶段
-/// 用完整的视觉预算，避免服务器还在推理时被判成连接超时。
+/// 图片输入（云端 OCR / 表格 / Markdown / 云端视觉翻译）专用：连接阶段仍限
+/// 15 秒，接收阶段用完整的视觉预算，避免服务器还在推理时被判成连接超时。
 pub(crate) fn post_json_vision(
     url: &str,
     api_key: &str,
@@ -671,8 +691,8 @@ fn post_json_with(
             0,
         ));
         if connect.0.is_null() {
-            // 连不上翻译接口，多为代理或 DNS 问题，提示稍后重试。
-            return Err(Error::new("无法连接到翻译服务器，请稍后重试"));
+            // 连不上云端接口，多为代理或 DNS 问题，提示稍后重试。
+            return Err(Error::new("无法连接到云端服务，请稍后重试"));
         }
 
         let verb = nul_terminated("POST");
@@ -692,7 +712,7 @@ fn post_json_with(
         ));
         if request.0.is_null() {
             // 会话与连接都有效却建不出请求，按瞬时故障提示重试。
-            return Err(Error::new("无法创建翻译请求，请稍后重试"));
+            return Err(Error::new("无法创建云端请求，请稍后重试"));
         }
 
         let header_w: Vec<u16> = headers.encode_utf16().collect();
@@ -725,15 +745,16 @@ fn post_json_with(
         if !(200..300).contains(&status) {
             // 401 只报状态码会丢掉"API Key 无效"这类真正原因。附上服务端
             // error.message（已去敏、截断），HTML 错误页等无法解析的情况则
-            // 退回原来的简短状态码提示。
-            let detail = String::from_utf8_lossy(&payload);
-            let detail = error_message(&detail, api_key)
-                .map(|m| format!("：{m}"))
-                .unwrap_or_default();
-            return Err(Error::new(format!("翻译失败（HTTP {status}）{detail}")));
+            // 退回简短状态码提示。
+            let payload_text = String::from_utf8_lossy(&payload);
+            let provider_message = error_message(&payload_text, api_key);
+            return Err(Error::new(request_failure_message(
+                status,
+                provider_message.as_deref(),
+            )));
         }
         String::from_utf8(payload)
-            .map_err(|_| Error::new("翻译接口返回的内容不是有效的 UTF-8 文本。"))
+            .map_err(|_| Error::new("云端接口返回的内容不是有效的 UTF-8 文本。"))
     }
 }
 
@@ -1054,6 +1075,34 @@ mod tests {
         assert!(error_message("<html>502 Bad Gateway</html>", "").is_none());
         assert!(error_message(r#"{"error":{}}"#, "").is_none());
         assert!(error_message("{", "").is_none());
+    }
+
+    #[test]
+    fn http_failures_are_not_misattributed_to_translation() {
+        // OCR 走云端 API 收到 503 时不能显示「翻译失败」：传输层是多功能共用的。
+        let ocr = request_failure_message(
+            503,
+            Some("content safety screening is temporarily unavailable"),
+        );
+        assert!(
+            ocr.starts_with("云端请求失败（HTTP 503）：content safety screening"),
+            "{ocr}"
+        );
+        assert!(!ocr.contains("翻译"), "{ocr}");
+        assert!(ocr.contains("稍后重试"), "{ocr}");
+        assert!(ocr.contains("设置 → 云服务"), "{ocr}");
+
+        // 4xx 是请求/配置问题，不追加“稍后重试”的误导建议，但保留服务端原因。
+        let unauthorized = request_failure_message(401, Some("Incorrect API key"));
+        assert_eq!(unauthorized, "云端请求失败（HTTP 401）：Incorrect API key");
+        assert!(!unauthorized.contains("翻译"), "{unauthorized}");
+        assert!(!unauthorized.contains("稍后重试"), "{unauthorized}");
+
+        // 没有可解析详情（HTML 错误页等）时退回简短状态码。
+        let empty = request_failure_message(502, None);
+        assert!(empty.starts_with("云端请求失败（HTTP 502）"), "{empty}");
+        assert!(!empty.contains("："), "{empty}");
+        assert!(empty.contains("稍后重试"), "{empty}");
     }
 
     #[test]
